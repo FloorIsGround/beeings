@@ -2,6 +2,8 @@ package dev.beechat;
 
 import dev.beechat.brain.BeeBrain;
 import dev.beechat.brain.LlmBrain;
+import dev.beechat.network.BeePayloads;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestServerContext;
@@ -37,6 +39,13 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
 
     @Override
     public void runTest(ClientGameTestContext context) {
+        // The test framework renders a frame per tick; with vsync on and an idle or locked screen the driver can hold
+        // each frame for up to a second, so the suite crawled at ~1 tick/s. Test-only: never block on the display.
+        context.runOnClient(client -> {
+            client.options.getEnableVsync().setValue(false);
+            client.options.getMaxFps().setValue(260);
+            client.options.getInactivityFpsLimit().setValue(net.minecraft.client.option.InactivityFpsLimit.MINIMIZED);
+        });
         AtomicInteger localRequests = new AtomicInteger();
         BeeChatClient.setBrain(prompt -> {
             localRequests.incrementAndGet();
@@ -63,6 +72,7 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             cosmeticSpin(context, server);
             beesMeet(context, server);
             realBrain(context, server);
+            bubbleStyles(context, server);
 
             check(localRequests.get() == 0, "A negotiated BeeChat connection invoked the local scheduler");
         }
@@ -353,6 +363,56 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
         }));
         capture(context, "beechat-server-12m-pursuit");
         System.out.println("BeeChat GameTest passed: real off-thread model, server bubble and vanilla pursuit");
+    }
+
+    /** Screenshots of the same row of mood bubbles in each bubble style, for comparing looks. */
+    private static void bubbleStyles(ClientGameTestContext context, TestServerContext server) {
+        String[][] moods = {
+                {"happy", "true", "bizz! bzzt!"}, {"loving", "false", "mmm~ friend~ bzz~"},
+                {"angry", "true", "BZZT! stop!"}, {"angry", "false", "bzz. hmph."},
+                {"sad", "false", "bz... sad..."}, {"confused", "false", "bz? hmm?"}};
+        server.runCommand("tp @a 0.5 -60 -3.5 0 0");
+        int[] ids = server.computeOnServer(mc -> {
+            // Keep the server's own reactions from replacing the staged bubbles (an empty reply sends nothing).
+            BeeChatServer.setBrain(mc, prompt -> "[neutral:low]");
+            ServerWorld world = player(mc).getEntityWorld();
+            int[] out = new int[moods.length];
+            for (int i = 0; i < moods.length; i++) {
+                BeeEntity bee = spawnBee(world, true);
+                bee.refreshPositionAndAngles(-5 + 2 * i + 0.5, i % 2 == 0 ? -59.3 : -58.3, 5.5, 180, 0);
+                out[i] = bee.getId();
+            }
+            return out;
+        });
+        for (int i = 0; i < 10; i++) context.waitTick();
+        context.runOnClient(client -> client.options.hudHidden = true);
+        BeeBubble.Style original = BeeBubble.style;
+        try {
+            for (BeeBubble.Style style : BeeBubble.Style.values()) {
+                BeeBubble.style = style;
+                // Fresh bubbles for every capture, so each style is photographed at the same age.
+                server.runOnServer(mc -> {
+                    for (int i = 0; i < moods.length; i++) {
+                        ServerPlayNetworking.send(player(mc), new BeePayloads.Bubble(ids[i], moods[i][0],
+                                Boolean.parseBoolean(moods[i][1]), moods[i][2], 0));
+                    }
+                });
+                context.waitFor(client -> java.util.Arrays.stream(ids).allMatch(id ->
+                        client.world.getEntityById(id) instanceof BeeEntity bee && BeeChatClient.bubbleFor(bee) != null), 100);
+                for (int i = 0; i < 3; i++) context.waitTick();
+                capture(context, "beechat-bubble-style-" + style.name().toLowerCase(java.util.Locale.ROOT));
+            }
+        } finally {
+            BeeBubble.style = original;
+            context.runOnClient(client -> client.options.hudHidden = false);
+        }
+        server.runOnServer(mc -> {
+            ServerWorld world = player(mc).getEntityWorld();
+            for (int id : ids) {
+                if (world.getEntityById(id) != null) world.getEntityById(id).discard();
+            }
+        });
+        System.out.println("BeeChat GameTest passed: bubble style screenshots");
     }
 
     private static void waitForServer(ClientGameTestContext context, int ticks, BooleanSupplier condition) {

@@ -57,6 +57,7 @@ public final class BeeChatClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         BeeChatConfig config = BeeChatConfig.load();
+        BeeBubble.style = BeeBubble.Style.of(config.bubbleStyle);
         if (brain == null) brain = config.createBrain();
         if (config.enabled) {
             scheduler = new BeeScheduler(config);
