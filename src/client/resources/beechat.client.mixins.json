@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "package": "dev.beechat.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "BeeEntityRendererMixin",
+    "EntityRendererMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
