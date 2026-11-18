@@ -10,15 +10,15 @@
   "jfr": false,
   "windowSeconds": 60,
   "world": {
-    "beesAlive": 197,
-    "playersTrackingFirstBee": 2
+    "beesAlive": 199,
+    "playersTrackingFirstBee": 1
   },
   "mspt": {
     "samples": 1200,
-    "meanMs": 2.177,
-    "p50Ms": 2.067,
-    "p95Ms": 3.616,
-    "maxMs": 9.878
+    "meanMs": 2.198,
+    "p50Ms": 2.061,
+    "p95Ms": 3.884,
+    "maxMs": 13.294
   },
   "counters": {
     "observations": 0,
@@ -52,8 +52,8 @@
     "avgInFlight": 0.0
   },
   "heap": {
-    "usedAfterGcMb": 249.466,
-    "committedMb": 518.0
+    "usedAfterGcMb": 250.043,
+    "committedMb": 516.0
   },
   "averageTickTimeMsLast": 2
 }

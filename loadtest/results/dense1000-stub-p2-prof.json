@@ -15,37 +15,37 @@
   },
   "mspt": {
     "samples": 1200,
-    "meanMs": 21.518,
-    "p50Ms": 20.708,
-    "p95Ms": 27.011,
-    "maxMs": 103.368
+    "meanMs": 14.738,
+    "p50Ms": 13.986,
+    "p95Ms": 19.599,
+    "maxMs": 97.449
   },
   "counters": {
     "observations": 120000,
     "broadcasts": 0,
-    "creatureNearAttempts": 2412,
-    "submitted": 2398,
-    "finished": 2398,
-    "bubbles": 2385,
-    "directives": 2349
+    "creatureNearAttempts": 91,
+    "submitted": 96,
+    "finished": 96,
+    "bubbles": 96,
+    "directives": 93
   },
   "rates": {
     "observationsPerSec": 2000.0,
-    "submittedPerSec": 39.967,
-    "finishedPerSec": 39.967,
-    "bubblesPerSec": 39.75,
-    "directivesPerSec": 39.15
+    "submittedPerSec": 1.6,
+    "finishedPerSec": 1.6,
+    "bubblesPerSec": 1.6,
+    "directivesPerSec": 1.55
   },
   "latency": {
     "submitToFinishMs": {
-      "n": 2396,
-      "meanMs": 49.319,
-      "p50Ms": 49.0,
-      "p95Ms": 51.0,
-      "maxMs": 59.0
+      "n": 96,
+      "meanMs": 0.031,
+      "p50Ms": 0.0,
+      "p95Ms": 0.0,
+      "maxMs": 1.0
     },
     "inferenceMs": {
-      "n": 2400,
+      "n": 96,
       "meanMs": 0.0,
       "p50Ms": 0.0,
       "p95Ms": 0.0,
@@ -54,14 +54,14 @@
   },
   "state": {
     "trackedBees": 1000,
-    "avgPending": 0.0,
+    "avgPending": 133.467,
     "avgPendingExpired": 0.0,
-    "maxPendingAgeTicks": 0,
-    "avgInFlight": 2.0
+    "maxPendingAgeTicks": 173,
+    "avgInFlight": 0.0
   },
   "heap": {
-    "usedAfterGcMb": 340.17,
-    "committedMb": 718.0
+    "usedAfterGcMb": 298.188,
+    "committedMb": 550.0
   },
-  "averageTickTimeMsLast": 23
+  "averageTickTimeMsLast": 17
 }
