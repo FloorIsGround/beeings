@@ -28,7 +28,8 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
             case "happy" -> reply.high() ? 0xFFDB73 : 0xFFEBB0;
             case "angry" -> reply.high() ? 0xFF8E80 : 0xFFBCB4;
             case "sad" -> reply.high() ? 0x8FCBFF : 0xBFDEFA;
-            case "curious" -> reply.high() ? 0x8AE3C9 : 0xC3EDDF;
+            case "loving" -> reply.high() ? 0xFF8FC7 : 0xFFC4E1;
+            case "curious", "confused" -> reply.high() ? 0x8AE3C9 : 0xC3EDDF;
             case "scared" -> reply.high() ? 0xD4A6FF : 0xE5D3FB;
             case "sleepy" -> reply.high() ? 0xABB5FF : 0xCFD4F6;
             default -> 0xFFFFFF;

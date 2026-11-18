@@ -1,6 +1,7 @@
 package dev.beechat;
 
 import dev.beechat.brain.BeeBrain;
+import dev.beechat.brain.LlmBrain;
 import dev.beechat.brain.StubBrain;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
@@ -31,10 +32,35 @@ public final class BeeChatClient implements ClientModInitializer {
         return scheduler == null ? null : scheduler.bubbleFor(bee);
     }
 
+    private static void installBrain(String model) {
+        String file = switch (model.toLowerCase(java.util.Locale.ROOT)) {
+            case "stub" -> null;
+            case "1m" -> "BeeLLM-2.0-1M-Mood";
+            default -> "BeeLLM-2.0-12M-Mood";
+        };
+        if (file == null) {
+            return;
+        }
+        LlmBrain llm = new LlmBrain(file);
+        Thread loader = new Thread(() -> {
+            try {
+                long start = System.nanoTime();
+                llm.engine();
+                setBrain(llm);
+                LOGGER.info("BeeChat loaded {} in {} ms", file, (System.nanoTime() - start) / 1_000_000);
+            } catch (RuntimeException e) {
+                LOGGER.error("BeeChat could not load {}; using canned replies", file, e);
+            }
+        }, "BeeChat model loader");
+        loader.setDaemon(true);
+        loader.start();
+    }
+
     @Override
     public void onInitializeClient() {
         BeeChatConfig config = BeeChatConfig.load();
         if (config.enabled) {
+            installBrain(config.model);
             scheduler = new BeeScheduler(config);
             ClientTickEvents.END_CLIENT_TICK.register(scheduler::tick);
             ClientLifecycleEvents.CLIENT_STOPPING.register(client -> scheduler.close());

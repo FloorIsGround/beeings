@@ -20,6 +20,8 @@ final class BeeChatConfig {
     double cooldownSeconds = 8.0;
     int maxConcurrent = 2;
     double bubbleDurationSeconds = 4.0;
+    /** Bundled BeeLLM model: "12m" (default, livelier) or "1m" (smaller, faster), or "stub" for canned replies. */
+    String model = "12m";
 
     static BeeChatConfig load() {
         Path path = FabricLoader.getInstance().getConfigDir().resolve("beechat.json");
@@ -30,6 +32,7 @@ final class BeeChatConfig {
                 config.cooldownSeconds = bounded(config.cooldownSeconds, 0, 300, 8);
                 config.maxConcurrent = Math.clamp(config.maxConcurrent, 1, 16);
                 config.bubbleDurationSeconds = bounded(config.bubbleDurationSeconds, 0.5, 60, 4);
+                if (config.model == null) config.model = "12m";
                 return config;
             }
             BeeChatClient.LOGGER.warn("Empty BeeChat config at {}. Using defaults.", path);
