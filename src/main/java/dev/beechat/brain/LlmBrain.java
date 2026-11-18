@@ -47,4 +47,13 @@ public final class LlmBrain implements BeeBrain {
             return e.reply(prompt, SAMPLING, rng);
         }
     }
+
+    @Override
+    public String respond(String prompt, String prefill) {
+        if (prefill == null) return respond(prompt);
+        BeeEngine e = engine();
+        synchronized (rng) {
+            return e.reply(prompt, prefill, SAMPLING, rng);
+        }
+    }
 }
