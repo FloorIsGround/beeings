@@ -8,6 +8,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.chunk.WorldChunk;
+import net.minecraft.world.rule.GameRules;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -22,7 +23,8 @@ import java.util.TreeMap;
 
 /**
  * Seed scouting for playtests: generates the chunks around spawn, lists every natural bee nest (position,
- * distance, biome, bees inside) and the biomes nearby, writes scout.txt in the run dir, then stops the server.
+ * distance, biome, bees inside) and the biomes nearby, writes scout.txt in the run dir, sets morning, clear
+ * weather and held daylight so the saved world is ready for a playtest, then stops the server.
  * Enabled with -Pscout=&lt;radiusChunks&gt; on runServerLoadTest; never part of the shipped mod.
  */
 final class SeedScout {
@@ -76,6 +78,10 @@ final class SeedScout {
             LOGGER.error("Could not write scout.txt", e);
         }
         LOGGER.info("Seed scout done:\n{}", out);
+        // Leave the saved world ready to play test in: morning, clear weather, daylight held.
+        world.setTimeOfDay(1500);
+        world.setWeather(200_000, 0, false, false);
+        world.getGameRules().setValue(GameRules.ADVANCE_TIME, false, server);
         server.stop(false);
     }
 
