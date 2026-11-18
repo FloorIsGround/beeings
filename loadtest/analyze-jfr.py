@@ -5,7 +5,7 @@ Usage: python3 loadtest/analyze-jfr.py <recording.jfr> [thread-name ...]
 
 Parses `jfr print --events jdk.ExecutionSample` output and reports, per thread:
   - top leaf frames (where the samples landed)
-  - top BeeChat/dev.beechat frames (where BeeChat work starts in each stack)
+  - top BeeChat/dev.beechat frames (the deepest BeeChat frame in each stack)
 
 Defaults to the "Server thread" and "BeeChat server brain" threads.
 """
@@ -18,6 +18,20 @@ import sys
 
 JFR = shutil.which("jfr") or str(pathlib.Path.home() / ".jdks/temurin-21.0.13/bin/jfr")
 
+THREAD_RE = re.compile(r'sampledThread = "(.*?)"')
+IN_STACK = object()
+
+
+def frame_of(line):
+    frame = line.strip()
+    if frame.startswith("at "):
+        frame = frame[3:]
+    for cut in (" line:", "(", "SourceFile"):
+        idx = frame.find(cut)
+        if idx > 0:
+            frame = frame[:idx]
+    return frame.strip()
+
 
 def parse(path, threads):
     out = subprocess.run([JFR, "print", "--events", "jdk.ExecutionSample", str(path)],
@@ -26,43 +40,41 @@ def parse(path, threads):
     current_thread = None
     stack = None
     for line in out.splitlines():
-        line = line.rstrip()
-        if line.startswith("jdk.ExecutionSample {"):
+        stripped = line.strip()
+        if stripped.startswith("jdk.ExecutionSample {"):
             current_thread = None
             stack = None
-        elif line.lstrip().startswith("thread = ") and current_thread is None:
-            match = re.search(r'thread = "(.*?)"', line)
+        elif stripped.startswith("sampledThread = ") and current_thread is None:
+            match = THREAD_RE.search(stripped)
             current_thread = match.group(1) if match else None
             if current_thread is not None and threads and not any(
                     t in current_thread for t in threads):
                 current_thread = None
-        elif line.lstrip().startswith("stackTrace = [") and stack is None:
+        elif stripped.startswith("stackTrace = [") and stack is None:
             stack = []
-        elif stack is not None and line.startswith("      at "):
-            stack.append(line.strip()[3:])
-        elif stack is not None and line == "      ]":
+        elif stack is not None and stripped == "]":
             if current_thread is not None and stack:
                 samples[current_thread].append(stack)
             stack = None
+        elif stack is not None and stripped:
+            stack.append(frame_of(stripped))
     return samples
 
 
-def top_frames(samples, depth=None):
+def top_leaf_frames(samples):
     counter = collections.Counter()
     for stack in samples:
-        if not stack:
-            continue
-        leaf = stack[0].split("(")[0]
-        counter[leaf] += 1
+        if stack:
+            counter[stack[0]] += 1
     return counter
 
 
-def top_beechat(samples):
+def top_beechat_frames(samples):
     counter = collections.Counter()
     for stack in samples:
         for frame in stack:
             if "beechat" in frame:
-                counter[frame.split("(")[0]] += 1
+                counter[frame] += 1
                 break
     return counter
 
@@ -75,14 +87,17 @@ def main():
     threads = sys.argv[2:] or ["Server thread", "BeeChat server brain"]
     samples = parse(path, threads)
     total = sum(len(v) for v in samples.values())
-    print(f"{path}: {total} execution samples on {', '.join(samples) or 'no matching threads'}\n")
+    matched = ", ".join(samples) or "no matching threads"
+    print(f"{path}: {total} execution samples on {matched}\n")
     for thread, stacks in samples.items():
         print(f"## thread {thread} ({len(stacks)} samples)")
+        if not stacks:
+            continue
         print("\nTop leaf frames (where samples landed):")
-        for frame, count in top_frames(stacks).most_common(15):
+        for frame, count in top_leaf_frames(stacks).most_common(15):
             print(f"  {count / len(stacks) * 100:5.1f}%  {count:5d}  {frame}")
         print("\nTop BeeChat frames (deepest dev.beechat frame per stack):")
-        for frame, count in top_beechat(stacks).most_common(12):
+        for frame, count in top_beechat_frames(stacks).most_common(12):
             print(f"  {count / len(stacks) * 100:5.1f}%  {count:5d}  {frame}")
         print()
     return 0
