@@ -212,7 +212,7 @@ public final class BeeChatLoadTest implements DedicatedServerModInitializer {
             // Fake players ignore all chunks by default; give them a normal view distance so they
             // track (and can be sent) entity packets like a real client would.
             player.setChunkFilter(ChunkFilter.cylindrical(player.getChunkPos(), viewDistance));
-            world.spawnEntity(player);
+            // onPlayerConnected adds the entity itself; spawning it first made it a duplicate that got discarded.
             world.onPlayerConnected(player);
             players.add(player);
         }
