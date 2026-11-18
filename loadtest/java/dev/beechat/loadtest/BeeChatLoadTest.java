@@ -89,6 +89,8 @@ public final class BeeChatLoadTest implements DedicatedServerModInitializer {
         world.getGameRules().setValue(GameRules.DO_MOB_SPAWNING, false, server);
         world.getGameRules().setValue(GameRules.ADVANCE_WEATHER, false, server);
         world.getGameRules().setValue(GameRules.ADVANCE_TIME, false, server);
+        // 1000 bees in the 11x11 farm otherwise die to cramming, so on/off runs would compare different bee counts.
+        world.getGameRules().setValue(GameRules.MAX_ENTITY_CRAMMING, 0, server);
         world.setTimeOfDay(6000L); // noon: no night or rain events before the rain scenario
 
         center = world.getSpawnPoint().getPos();

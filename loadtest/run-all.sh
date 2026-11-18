@@ -2,8 +2,9 @@
 # BeeChat load-test driver: runs the whole scenario matrix against a headless dedicated
 # server and collects results + JFR profiles into loadtest/results/.
 #
-# Usage: ./loadtest/run-all.sh [quick]
+# Usage: ./loadtest/run-all.sh [quick | only <scenario> ...]
 #   quick  = short warmup/window, only the 200-bee core scenarios (smoke the harness)
+#   only   = rerun just the named scenarios from the full matrix (keeps other results)
 #
 # Each scenario:
 #   - wipes run/loadtest and writes server.properties / eula / config/beechat.json
@@ -17,12 +18,15 @@ export JAVA_HOME="${JAVA_HOME:-/home/floor/.jdks/temurin-21.0.13}"
 RUN="$ROOT/run/loadtest"
 RESULTS="$ROOT/loadtest/results"
 QUICK="${1:-}"
+ONLY=""
+if [ "$QUICK" = "only" ]; then shift; ONLY=" $* "; QUICK=""; fi
 
 mkdir -p "$RESULTS"
 
 # name|beechat args|model|enabled|window|warmup
 run_scenario() {
   local name="$1" args="$2" model="$3" enabled="$4" window="${5:-1200}" warmup="${6:-400}"
+  if [ -n "$ONLY" ] && [[ "$ONLY" != *" $name "* ]]; then return; fi
   echo
   echo "=================================================================="
   echo "=== scenario $name"

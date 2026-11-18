@@ -52,7 +52,9 @@ public final class LoadtestArgs {
     }
 
     private boolean boolOf(String key, boolean fallback) {
-        return raw.containsKey(key) ? Boolean.parseBoolean(raw.get(key)) : fallback;
+        if (!raw.containsKey(key)) return fallback;
+        String value = raw.get(key).strip().toLowerCase(Locale.ROOT);
+        return value.equals("1") || value.equals("true") || value.equals("yes") || value.equals("on");
     }
 
     private String stringOf(String key, String fallback) {

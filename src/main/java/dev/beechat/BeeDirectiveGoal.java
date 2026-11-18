@@ -50,7 +50,9 @@ public final class BeeDirectiveGoal extends Goal {
         switch (behaviour) {
             case NONE -> { return 0; }
             case ANGER_AT_ACTOR -> {
-                if (actor == null || bee.hasStung() || !bee.canTarget(actor) || actor.isSpectator()
+                // An already-angry bee keeps its current anger: a late reply about another creature must not
+                // retarget (and shorten) vanilla revenge or hive defence.
+                if (actor == null || bee.hasAngerTime() || bee.hasStung() || !bee.canTarget(actor) || actor.isSpectator()
                         || actor instanceof PlayerEntity player && player.isCreative()) return 0;
             }
             case FOLLOW_ACTOR, HOVER_NEAR_ACTOR -> {

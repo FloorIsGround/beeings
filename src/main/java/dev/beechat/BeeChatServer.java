@@ -32,10 +32,15 @@ public final class BeeChatServer implements ModInitializer {
     @Override
     public void onInitialize() {
         BeePayloads.register();
-        ServerPlayNetworking.registerGlobalReceiver(BeePayloads.Hello.ID, (payload, context) -> { });
-        ServerLifecycleEvents.SERVER_STARTING.register(server ->
-                SERVERS.put(server, new BeeReactions(server, BeeChatConfig.load())));
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+            BeeChatConfig config = BeeChatConfig.load();
+            SERVERS.put(server, new BeeReactions(server, config));
+            // Advertising beechat:hello makes clients hand bubbles over to this server, so only advertise it
+            // when this server will actually react; a disabled server leaves clients on their local fallback.
+            if (config.enabled) ServerPlayNetworking.registerGlobalReceiver(BeePayloads.Hello.ID, (payload, context) -> { });
+        });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            ServerPlayNetworking.unregisterGlobalReceiver(BeePayloads.Hello.ID.id());
             BeeReactions reactions = SERVERS.remove(server);
             if (reactions != null) reactions.close();
         });

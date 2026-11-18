@@ -53,6 +53,7 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             context.waitFor(client -> BeeChatClient.serverAuthoritative());
 
             hitByPlayer(context, server);
+            lateReplyKeepsRevenge(context, server);
             flowerPlacement(context, server);
             zombieArrival(context, server);
             stingGuardrail(context, server, true);
@@ -96,6 +97,37 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             bee.discard();
         });
         System.out.println("BeeChat GameTest passed: player damage keeps vanilla revenge anger");
+    }
+
+    /** A model reply about a zombie that lands while vanilla revenge is active must not retarget or shorten it. */
+    private static void lateReplyKeepsRevenge(ClientGameTestContext context, TestServerContext server) {
+        UUID[] ids = server.computeOnServer(mc -> {
+            BeeChatServer.setBrain(mc, prompt -> "[neutral:low] bzz");
+            ServerWorld world = player(mc).getEntityWorld();
+            var zombie = EntityType.ZOMBIE.create(world, SpawnReason.COMMAND);
+            zombie.setAiDisabled(true);
+            zombie.setPosition(3.5, -60, 4.5);
+            world.spawnEntity(zombie);
+            return new UUID[] {spawnBee(world, false).getUuid(), zombie.getUuid()};
+        });
+        for (int i = 0; i < 5; i++) context.waitTick();
+        server.runOnServer(mc -> player(mc).attack(bee(mc, ids[0])));
+        waitForServer(context, 40, () -> server.computeOnServer(mc -> bee(mc, ids[0]).getTarget() == player(mc)));
+        server.runOnServer(mc -> {
+            BeeEntity bee = bee(mc, ids[0]);
+            ServerWorld world = player(mc).getEntityWorld();
+            var zombie = (net.minecraft.entity.LivingEntity) world.getEntity(ids[1]);
+            var late = new dev.beechat.mind.BeeMind.Outcome(
+                    new dev.beechat.brain.BeeReply("angry", true, "*stings the zombie*"),
+                    dev.beechat.mind.BeeMind.Behaviour.ANGER_AT_ACTOR, null,
+                    dev.beechat.mind.BeeMind.Behaviour.ANGER_AT_ACTOR, null, false);
+            goal(bee).apply(world, zombie, 6, late);
+            check(bee.getTarget() == player(mc), "A late zombie reply retargeted vanilla revenge");
+            check(!goal(bee).ownsAnger(), "A late zombie reply took over vanilla revenge anger");
+            zombie.discard();
+            bee.discard();
+        });
+        System.out.println("BeeChat GameTest passed: late model anger does not override vanilla revenge");
     }
 
     private static void flowerPlacement(ClientGameTestContext context, TestServerContext server) {
