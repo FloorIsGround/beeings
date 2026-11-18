@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "id": "beechat-client-test",
+  "id": "beeings-client-test",
   "version": "1.0.0",
-  "name": "BeeChat Client Game Test",
+  "name": "Beeings Client Game Test",
   "environment": "client",
   "entrypoints": {
-    "fabric-client-gametest": ["dev.beechat.BeeBubbleGameTest"]
+    "fabric-client-gametest": ["dev.beeings.BeeBubbleGameTest"]
   },
   "depends": {
-    "beechat": "*"
+    "beeings": "*"
   }
 }

@@ -9,9 +9,9 @@ repositories {
     mavenCentral()
 }
 
-// ---- BeeChat load-test harness (measurement only; never shipped or released) ----
+// ---- Beeings load-test harness (measurement only; never shipped or released) ----
 // "loadtest" is a server-only source set that drives a headless dedicated-server
-// scenario run and records MSPT / BeeChat counters / heap. See loadtest/README.md.
+// scenario run and records MSPT / Beeings counters / heap. See loadtest/README.md.
 sourceSets {
     loadtest {
         java.srcDirs = ['loadtest/java']
@@ -24,11 +24,11 @@ sourceSets {
 loom {
     splitEnvironmentSourceSets()
     mods {
-        beechat {
+        beeings {
             sourceSet sourceSets.main
             sourceSet sourceSets.client
         }
-        "beechat-loadtest" {
+        "beeings-loadtest" {
             sourceSet sourceSets.loadtest
         }
     }
@@ -76,7 +76,7 @@ tasks.named('sourcesJar') {
 fabricApi {
     configureTests {
         createSourceSet = true
-        modId = 'beechat-client-test'
+        modId = 'beeings-client-test'
         enableGameTests = false
         enableClientGameTests = true
     }
@@ -86,13 +86,13 @@ loom {
     runs {
         serverLoadTest {
             server()
-            configName 'BeeChat Load Test Server'
+            configName 'Beeings Load Test Server'
             source sourceSets.main
             source sourceSets.loadtest
             runDir 'run/loadtest'
-            property 'beechat.loadtest.name', (project.findProperty('loadtest.name') ?: 'adhoc').toString()
-            property 'beechat.loadtest.args', (project.findProperty('loadtest.args') ?: 'bees=0,layout=dense,players=2,model=stub').toString()
-            property 'beechat.scout', (project.findProperty('scout') ?: '').toString()
+            property 'beeings.loadtest.name', (project.findProperty('loadtest.name') ?: 'adhoc').toString()
+            property 'beeings.loadtest.args', (project.findProperty('loadtest.args') ?: 'bees=0,layout=dense,players=2,model=stub').toString()
+            property 'beeings.scout', (project.findProperty('scout') ?: '').toString()
             vmArgs '-Xmx4G'
         }
     }

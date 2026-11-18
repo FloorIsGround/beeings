@@ -1,0 +1,14 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.beeings.loadtestmixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "LoadtestBeeingsServerAccessor",
+    "LoadtestBeeReactionsAccessor",
+    "LoadtestBeeReactionsMixin",
+    "LoadtestBeeDirectiveMixin",
+    "LoadtestBubbleMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

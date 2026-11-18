@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BeeChat load-test driver: runs the whole scenario matrix against a headless dedicated
+# Beeings load-test driver: runs the whole scenario matrix against a headless dedicated
 # server and collects results + JFR profiles into loadtest/results/.
 #
 # Usage: ./loadtest/run-all.sh [quick | only <scenario> ...]
@@ -7,9 +7,9 @@
 #   only   = rerun just the named scenarios from the full matrix (keeps other results)
 #
 # Each scenario:
-#   - wipes run/loadtest and writes server.properties / eula / config/beechat.json
+#   - wipes run/loadtest and writes server.properties / eula / config/beeings.json
 #   - ./gradlew runServerLoadTest with -Ploadtest.name / -Ploadtest.args
-#   - the in-process harness (dev.beechat.loadtest) stops the server itself and
+#   - the in-process harness (dev.beeings.loadtest) stops the server itself and
 #     writes run/loadtest/results.json, copied to loadtest/results/<name>.json
 set -uo pipefail
 
@@ -23,7 +23,7 @@ if [ "$QUICK" = "only" ]; then shift; ONLY=" $* "; QUICK=""; fi
 
 mkdir -p "$RESULTS"
 
-# name|beechat args|model|enabled|window|warmup
+# name|beeings args|model|enabled|window|warmup
 run_scenario() {
   local name="$1" args="$2" model="$3" enabled="$4" window="${5:-1200}" warmup="${6:-400}"
   if [ -n "$ONLY" ] && [[ "$ONLY" != *" $name "* ]]; then return; fi
@@ -36,7 +36,7 @@ run_scenario() {
   mkdir -p "$RUN/config"
   cp "$ROOT/loadtest/template/server.properties" "$RUN/server.properties"
   cp "$ROOT/loadtest/template/eula.txt" "$RUN/eula.txt"
-  cat > "$RUN/config/beechat.json" <<EOF
+  cat > "$RUN/config/beeings.json" <<EOF
 {
   "enabled": $enabled,
   "model": "$model",
