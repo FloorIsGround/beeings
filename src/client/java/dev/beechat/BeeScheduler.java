@@ -36,6 +36,11 @@ final class BeeScheduler {
     }
 
     void tick(MinecraftClient client) {
+        if (BeeChatClient.serverAuthoritative()) {
+            clearBees();
+            world = null;
+            return;
+        }
         ClientWorld nextWorld = client.world;
         ClientPlayerEntity player = client.player;
         if (nextWorld != world || player == null) {
@@ -70,7 +75,7 @@ final class BeeScheduler {
                         && entity.squaredDistanceTo(player) <= radiusSquared)) {
             BeeState state = bees.computeIfAbsent(bee, ignored -> new BeeState(now));
             state.observations.update(bee, nextWorld, now);
-            if (inFlight >= config.maxConcurrent || state.request != null || state.bubble != null
+            if (inFlight >= config.jobLimit() || state.request != null || state.bubble != null
                     || now - state.nextAllowed < 0) {
                 continue;
             }
@@ -107,7 +112,7 @@ final class BeeScheduler {
                     reply = BeeReply.parse(brain.respond(prompt));
                 }
             } catch (RuntimeException e) {
-                BeeChatClient.LOGGER.warn("BeeChat brain failed for a prompt", e);
+                BeeChatServer.LOGGER.warn("BeeChat brain failed for a prompt", e);
             } finally {
                 BeeReply completed = reply;
                 client.execute(() -> finish(client, source, bee, state, request, completed));

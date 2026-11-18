@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "dev.beechat.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": ["BeeEntityMixin", "BeehiveBlockMixin", "ServerWorldMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
