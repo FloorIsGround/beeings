@@ -26,7 +26,8 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
         }
         int color = switch (reply.mood()) {
             case "happy" -> reply.high() ? 0xFFDB73 : 0xFFEBB0;
-            case "angry" -> reply.high() ? 0xFF8E80 : 0xFFBCB4;
+            // Low anger is peach-orange, not pale pink, so it can't be mistaken for low loving (0xFFC4E1).
+            case "angry" -> reply.high() ? 0xFF8E80 : 0xFFAA85;
             case "sad" -> reply.high() ? 0x8FCBFF : 0xBFDEFA;
             case "loving" -> reply.high() ? 0xFF8FC7 : 0xFFC4E1;
             case "curious", "confused" -> reply.high() ? 0x8AE3C9 : 0xC3EDDF;
