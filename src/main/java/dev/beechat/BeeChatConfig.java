@@ -27,6 +27,8 @@ final class BeeChatConfig {
     private Integer maxConcurrent;
     Integer maxQueuedJobs;
     double bubbleDurationSeconds = 4.0;
+    /** Client look: "plate" (text on a dark plate) or "outline" (no plate, outlined glowing text). */
+    String bubbleStyle = "plate";
     /** Bees farther than this from every player stay quiet and cost nothing. */
     double playerRange = 24.0;
     /** Seconds between a bee's unprompted remarks (idle, weather, passing creatures). */

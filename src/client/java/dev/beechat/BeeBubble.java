@@ -3,6 +3,7 @@ package dev.beechat;
 import dev.beechat.brain.BeeReply;
 import net.fabricmc.fabric.api.client.rendering.v1.RenderStateDataKey;
 import net.minecraft.client.font.TextRenderer;
+import net.minecraft.client.render.LightmapTextureManager;
 import net.minecraft.client.render.command.OrderedRenderCommandQueue;
 import net.minecraft.client.render.entity.state.EntityRenderState;
 import net.minecraft.client.render.state.CameraRenderState;
@@ -17,8 +18,25 @@ import java.util.concurrent.TimeUnit;
 public record BeeBubble(List<OrderedText> lines, int rgb, long start, long duration, double radiusSquared) {
     public static final RenderStateDataKey<BeeBubble> KEY = RenderStateDataKey.create(() -> "beechat:bubble");
 
+    /** How bubbles are drawn; read at render time, so a change applies to bubbles already showing. */
+    enum Style {
+        /** Text on a dark translucent plate, like a name tag. */
+        PLATE,
+        /** No plate: full-bright text with a darker outline of its own colour, like glow-ink sign text. */
+        OUTLINE;
+
+        static Style of(String name) {
+            return "outline".equalsIgnoreCase(name) ? OUTLINE : PLATE;
+        }
+    }
+
+    static volatile Style style = Style.PLATE;
+
     static BeeBubble create(BeeReply reply, TextRenderer font, long duration, double radiusSquared) {
-        List<OrderedText> wrapped = font.wrapLines(Text.literal(reply.text()), 125);
+        // A mood symbol in front of the text, so the mood reads without relying on colour alone.
+        String glyph = symbol(reply.mood());
+        String text = glyph == null ? reply.text() : reply.text().isEmpty() ? glyph : glyph + " " + reply.text();
+        List<OrderedText> wrapped = font.wrapLines(Text.literal(text), 125);
         List<OrderedText> lines = wrapped;
         if (wrapped.size() > 3) {
             lines = new ArrayList<>(wrapped.subList(0, 3));
@@ -38,6 +56,24 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
         return new BeeBubble(List.copyOf(lines), color, System.nanoTime(), duration, radiusSquared);
     }
 
+    /** Glyphs from Minecraft's own font; null for neutral (and moods the model doesn't produce). */
+    static String symbol(String mood) {
+        return switch (mood) {
+            case "loving" -> "\u2665"; // ♥
+            case "angry" -> "!";
+            case "curious", "confused" -> "?";
+            case "sad" -> "\u2026"; // …
+            case "happy" -> "\u266A"; // ♪
+            default -> null;
+        };
+    }
+
+    /** The outline colour: the mood colour at 30% brightness, as glow-ink signs darken their dye colour. */
+    private static int darken(int rgb) {
+        int r = (rgb >> 16 & 0xFF) * 3 / 10, g = (rgb >> 8 & 0xFF) * 3 / 10, b = (rgb & 0xFF) * 3 / 10;
+        return r << 16 | g << 8 | b;
+    }
+
     boolean expired(long now) {
         return now - start >= duration;
     }
@@ -55,7 +91,10 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
             return;
         }
         int foreground = (alpha << 24) | rgb;
-        int background = (Math.round(155 * opacity) << 24) | 0x18130E;
+        boolean outlined = style == Style.OUTLINE;
+        int background = outlined ? 0 : (Math.round(155 * opacity) << 24) | 0x18130E;
+        int outline = outlined ? (alpha << 24) | darken(rgb) : 0;
+        int light = outlined ? LightmapTextureManager.MAX_LIGHT_COORDINATE : state.light;
         double height = state.height + 0.30;
         if (state.nameLabelPos != null) {
             height = Math.max(height, state.nameLabelPos.y + 0.84);
@@ -69,7 +108,7 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
         int y = -lines.size() * lineHeight;
         for (OrderedText line : lines) {
             queue.submitText(matrices, -font.getWidth(line) / 2.0F, y, line, false,
-                    TextRenderer.TextLayerType.NORMAL, state.light, foreground, background, 0);
+                    TextRenderer.TextLayerType.NORMAL, light, foreground, background, outline);
             y += lineHeight;
         }
         matrices.pop();
