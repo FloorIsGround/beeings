@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate BeeChat load-test results (loadtest/results/*.json) into a markdown report.
+"""Aggregate Beeings load-test results (loadtest/results/*.json) into a markdown report.
 
 Usage: python3 loadtest/aggregate.py [--results-dir loadtest/results]
 """
@@ -112,7 +112,7 @@ def main():
     def f(value, digits=1, suffix=""):
         return "-" if value is None else f"{value:.{digits}f}{suffix}"
 
-    print("# BeeChat load-test results\n")
+    print("# Beeings load-test results\n")
     print(f"{len(runs)} runs aggregated from `{RESULTS}` (60 s window after 20 s warm-up "
           "unless noted).\n")
     print("| scenario | bees | layout | players | model | MSPT mean | base MSPT | Δ MSPT | MSPT p95 | spread(3 runs) | heap MB (Δ) | obs/s | submit/s | finish/s | bubbles/s | directives/s | submit→finish p95 ms | inference mean/p95 ms | avg pending (expired) |")

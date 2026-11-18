@@ -1,8 +1,8 @@
-# BeeChat
+# Beeings
 
-BeeChat gives Minecraft bees mood-tinted chat bubbles and short reactions to nearby events. The bundled [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) mood models run in-process in pure Java. Install BeeChat and Fabric API on Minecraft 1.21.11.
+Beeings makes Minecraft bees feel a little more alive: they have moods and react to you, the weather, the world around them and each other, in tiny mood-tinted speech bubbles. The bundled [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) mood models run in-process in pure Java. Install Beeings and Fabric API on Minecraft 1.21.11.
 
-In singleplayer, the integrated server supplies the replies and controls bee behavior. On multiplayer, install BeeChat on the server to enable shared reactions and on each client that should see the bubbles. A BeeChat client on a server without BeeChat generates cosmetic bubbles locally. Hold a flower within five blocks of a bee, plant one nearby, or watch a bee notice another creature.
+In singleplayer, the integrated server supplies the replies and controls bee behavior. On multiplayer, install Beeings on the server to enable shared reactions and on each client that should see the bubbles. A Beeings client on a server without Beeings generates cosmetic bubbles locally. Hold a flower within five blocks of a bee, plant one nearby, or watch a bee notice another creature.
 
 Server reactions cover damage, hive and flower placement or breaks, honey harvest with and without campfire smoke, offered flowers, newly arrived creatures, rain, night, and occasional idle chatter. Damage and hive disturbances can trigger vanilla anger. A passive arrival or a flower interaction stays safe even when the model writes a sting action. Bees can also follow, hover near an actor, head toward their hive, wander, spin, or fly to a nearby block named in a reply.
 
@@ -12,11 +12,11 @@ Use a Java 21 JDK. Run `./gradlew build` for the installable JAR in `build/libs/
 
 ## Configure
 
-BeeChat creates `config/beechat.json` on first launch. Restart after editing it. A dedicated server reads its own file. Singleplayer reads the local file independently on the client and integrated server.
+Beeings creates `config/beeings.json` on first launch. Restart after editing it. A dedicated server reads its own file. Singleplayer reads the local file independently on the client and integrated server.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `enabled` | `true` | Enables BeeChat on this side |
+| `enabled` | `true` | Enables Beeings on this side |
 | `behaviours` | `true` | Enables the server's temporary behavior directives, including cosmetic spins |
 | `temperament` | `0.3` | Base chance that a bee lets the model override the mood for a soft event, bounded to 0–1 and adjusted per bee |
 | `radius` | `16.0` | Server radius for damage and block events. Also controls client bubble visibility and fallback scheduling. Bounded to 1–64 blocks |
@@ -27,14 +27,14 @@ BeeChat creates `config/beechat.json` on first launch. Restart after editing it.
 
 ## Connect a brain
 
-Implement `dev.beechat.brain.BeeBrain` and call `BeeChatServer.setBrain(server, brain)` from the server thread, or `BeeChatClient.setBrain(brain)` for the client fallback. Replies can start with a mood tag such as `[happy:high]`. The server calls `respond(prompt, prefill)` on one daemon thread and applies the result after rechecking the entities. `BeeMind` handles prompts, per-bee temperament, and the behavior policy. `BeePrompts` supplies prompts for the client fallback.
+Implement `dev.beeings.brain.BeeBrain` and call `BeeingsServer.setBrain(server, brain)` from the server thread, or `BeeingsClient.setBrain(brain)` for the client fallback. Replies can start with a mood tag such as `[happy:high]`. The server calls `respond(prompt, prefill)` on one daemon thread and applies the result after rechecking the entities. `BeeMind` handles prompts, per-bee temperament, and the behavior policy. `BeePrompts` supplies prompts for the client fallback.
 
 ## Inference engine
 
-`dev.beechat.engine` is a small llama-architecture runner (GGUF reader, SentencePiece tokenizer, F32/F16 forward pass, sampler) with no dependencies. `BeeEngineParityTest` checks prompt tokenization and greedy replies for 20 prompts on both bundled models against golden output from llama.cpp b12503 (`src/test/resources/golden/`).
+`dev.beeings.engine` is a small llama-architecture runner (GGUF reader, SentencePiece tokenizer, F32/F16 forward pass, sampler) with no dependencies. `BeeEngineParityTest` checks prompt tokenization and greedy replies for 20 prompts on both bundled models against golden output from llama.cpp b12503 (`src/test/resources/golden/`).
 
 `BeeEngine.reply(prompt, prefill, …)` forces the start of the bee's reply (for example `[angry:high]`) and lets the model continue it. `complete(text, …)` does raw continuation without the chat format.
 
 ## Credits
 
-The bundled models are BeeLLM by schizophyllume, Apache-2.0. See `src/main/resources/assets/beechat/models/NOTICE.txt`.
+The bundled models are BeeLLM by schizophyllume, Apache-2.0. See `src/main/resources/assets/beeings/models/NOTICE.txt`.

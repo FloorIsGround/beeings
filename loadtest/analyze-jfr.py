@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Summarise hot methods from a BeeChat load-test JFR recording.
+"""Summarise hot methods from a Beeings load-test JFR recording.
 
 Usage: python3 loadtest/analyze-jfr.py <recording.jfr> [thread-name ...]
 
 Parses `jfr print --events jdk.ExecutionSample` output and reports, per thread:
   - top leaf frames (where the samples landed)
-  - top BeeChat/dev.beechat frames (the deepest BeeChat frame in each stack)
+  - top Beeings/dev.beeings frames (the deepest Beeings frame in each stack)
 
-Defaults to the "Server thread" and "BeeChat server brain" threads.
+Defaults to the "Server thread" and "Beeings server brain" threads.
 """
 import collections
 import pathlib
@@ -69,11 +69,11 @@ def top_leaf_frames(samples):
     return counter
 
 
-def top_beechat_frames(samples):
+def top_beeings_frames(samples):
     counter = collections.Counter()
     for stack in samples:
         for frame in stack:
-            if "beechat" in frame:
+            if "beeings" in frame:
                 counter[frame] += 1
                 break
     return counter
@@ -84,7 +84,7 @@ def main():
         print(__doc__)
         return 1
     path = sys.argv[1]
-    threads = sys.argv[2:] or ["Server thread", "BeeChat server brain"]
+    threads = sys.argv[2:] or ["Server thread", "Beeings server brain"]
     samples = parse(path, threads)
     total = sum(len(v) for v in samples.values())
     matched = ", ".join(samples) or "no matching threads"
@@ -96,8 +96,8 @@ def main():
         print("\nTop leaf frames (where samples landed):")
         for frame, count in top_leaf_frames(stacks).most_common(15):
             print(f"  {count / len(stacks) * 100:5.1f}%  {count:5d}  {frame}")
-        print("\nTop BeeChat frames (deepest dev.beechat frame per stack):")
-        for frame, count in top_beechat_frames(stacks).most_common(12):
+        print("\nTop Beeings frames (deepest dev.beeings frame per stack):")
+        for frame, count in top_beeings_frames(stacks).most_common(12):
             print(f"  {count / len(stacks) * 100:5.1f}%  {count:5d}  {frame}")
         print()
     return 0

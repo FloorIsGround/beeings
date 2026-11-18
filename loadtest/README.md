@@ -1,21 +1,21 @@
-# BeeChat load-test harness
+# Beeings load-test harness
 
-Headless dedicated-server measurement harness for the BeeChat mod. It never ships with the
-mod (`loadtest` is its own Gradle source set and its own `beechat-loadtest` Fabric mod that
+Headless dedicated-server measurement harness for the Beeings mod. It never ships with the
+mod (`loadtest` is its own Gradle source set and its own `beeings-loadtest` Fabric mod that
 exists only on the dev classpath) and it does not change mod behaviour: all mod-side hooks
 are read-only loadtest mixins (counters, accessors) plus the public
-`BeeChatServer.setBrain` API used to wrap the brain in a timer.
+`BeeingsServer.setBrain` API used to wrap the brain in a timer.
 
 ## Layout
 
-- `java/dev/beechat/loadtestmixin/` — read-only mixins: counters for
+- `java/dev/beeings/loadtestmixin/` — read-only mixins: counters for
   `BeeReactions.observe/nearby/nextArrival`, `BeeDirectiveGoal.apply`,
-  `BeePayloads.Bubble` construction, accessors for `BeeChatServer.SERVERS` and
+  `BeePayloads.Bubble` construction, accessors for `BeeingsServer.SERVERS` and
   `BeeReactions.brain/states`, and submit/finish detection at the public
-  `BeeChatServer.tick` boundary (watches `State.inFlight` transitions).
-- `java/dev/beechat/loadtest/` — the driver mod entrypoint
-  (`BeeChatLoadTest`), scenario args, timing brain wrapper, state sampler, results writer.
-- `resources/fabric.mod.json`, `resources/beechat-loadtest.mixins.json` — the loadtest mod.
+  `BeeingsServer.tick` boundary (watches `State.inFlight` transitions).
+- `java/dev/beeings/loadtest/` — the driver mod entrypoint
+  (`BeeingsLoadTest`), scenario args, timing brain wrapper, state sampler, results writer.
+- `resources/fabric.mod.json`, `resources/beeings-loadtest.mixins.json` — the loadtest mod.
 - `template/server.properties`, `template/eula.txt` — fresh run dir per scenario.
 - `run-all.sh` — the scenario matrix driver (see below).
 - `aggregate.py` — turns `results/*.json` into the markdown results table.
@@ -34,7 +34,7 @@ A single scenario:
 ```bash
 rm -rf run/loadtest && mkdir -p run/loadtest/config
 cp loadtest/template/server.properties loadtest/template/eula.txt run/loadtest/
-cat > run/loadtest/config/beechat.json <<'EOF'
+cat > run/loadtest/config/beeings.json <<'EOF'
 { "enabled": true, "model": "12m", "maxQueuedJobs": 2, "radius": 16.0, "cooldownSeconds": 6.0 }
 EOF
 ./gradlew runServerLoadTest -Ploadtest.name=myrun \
@@ -45,7 +45,7 @@ EOF
 ## Scenario arguments (`-Ploadtest.args`)
 
 `bees=N` (0–1000), `layout=dense|spread`, `players=N` fake players near the bees,
-`model=12m|1m|stub` (informational — the model is really chosen by `config/beechat.json`,
+`model=12m|1m|stub` (informational — the model is really chosen by `config/beeings.json`,
 which the driver writes), `actions=P` probability that the wrapped brain answers with a
 canned GO_TO_BLOCK reply (the stub model never emits actions; this exercises
 `BeeDirectiveGoal.findBlock`), `rain=1` start rain at the window, `jfr=1` record a JFR
@@ -55,7 +55,7 @@ profile, `warmup=T`, `window=T` in ticks (default 400/1200 = 20 s/60 s).
 
 - MSPT mean/p50/p95/max from the server's own rolling tick-time array
   (`MinecraftServer.getTickTimes()`), sampled every 100 ticks across the window.
-- BeeChat counters (read-only mixins): observations/s, broadcast events, creature-near
+- Beeings counters (read-only mixins): observations/s, broadcast events, creature-near
   consumption attempts, jobs submitted/finished (via `State.inFlight` transitions),
   bubbles constructed, directives applied; per-job submit→finish latency and per-reply
   inference latency (wrapped brain).
@@ -73,8 +73,8 @@ profile, `warmup=T`, `window=T` in ticks (default 400/1200 = 20 s/60 s).
   Their network handler discards all packets, so bubble *wire encoding* for a real client
   is not measured — only the mod-side cost of building payloads and looking up tracking
   players.
-- Baseline runs set `enabled:false` in `config/beechat.json`; same world settings and bee
+- Baseline runs set `enabled:false` in `config/beeings.json`; same world settings and bee
   counts otherwise.
 - The harness measures on the server thread; its own overhead (per-bee-tick map lookup
   plus one reflective boolean read) is ~0.1 ms/s at 1000 bees and only present in
-  BeeChat-enabled runs.
+  Beeings-enabled runs.
