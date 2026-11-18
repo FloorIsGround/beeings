@@ -1,0 +1,182 @@
+
+==================================================================
+=== scenario dense0-stub-p2
+=== args=bees=0,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense0-stub-p2 -> loadtest/results/dense0-stub-p2.json
+
+==================================================================
+=== scenario dense0-base
+=== args=bees=0,layout=dense,players=2,model=stub model=stub enabled=false
+==================================================================
+OK  dense0-base -> loadtest/results/dense0-base.json
+
+==================================================================
+=== scenario dense50-stub-p2
+=== args=bees=50,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense50-stub-p2 -> loadtest/results/dense50-stub-p2.json
+
+==================================================================
+=== scenario dense50-base
+=== args=bees=50,layout=dense,players=2,model=stub model=stub enabled=false
+==================================================================
+OK  dense50-base -> loadtest/results/dense50-base.json
+
+==================================================================
+=== scenario dense200-stub-p2
+=== args=bees=200,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense200-stub-p2 -> loadtest/results/dense200-stub-p2.json
+
+==================================================================
+=== scenario dense200-base
+=== args=bees=200,layout=dense,players=2,model=stub model=stub enabled=false
+==================================================================
+OK  dense200-base -> loadtest/results/dense200-base.json
+
+==================================================================
+=== scenario dense500-stub-p2
+=== args=bees=500,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense500-stub-p2 -> loadtest/results/dense500-stub-p2.json
+
+==================================================================
+=== scenario dense500-base
+=== args=bees=500,layout=dense,players=2,model=stub model=stub enabled=false
+==================================================================
+OK  dense500-base -> loadtest/results/dense500-base.json
+
+==================================================================
+=== scenario dense1000-stub-p2
+=== args=bees=1000,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense1000-stub-p2 -> loadtest/results/dense1000-stub-p2.json
+
+==================================================================
+=== scenario dense1000-base
+=== args=bees=1000,layout=dense,players=2,model=stub model=stub enabled=false
+==================================================================
+OK  dense1000-base -> loadtest/results/dense1000-base.json
+
+==================================================================
+=== scenario spread200-stub-p2
+=== args=bees=200,layout=spread,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  spread200-stub-p2 -> loadtest/results/spread200-stub-p2.json
+
+==================================================================
+=== scenario spread200-base
+=== args=bees=200,layout=spread,players=2,model=stub model=stub enabled=false
+==================================================================
+OK  spread200-base -> loadtest/results/spread200-base.json
+
+==================================================================
+=== scenario spread1000-stub-p2
+=== args=bees=1000,layout=spread,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  spread1000-stub-p2 -> loadtest/results/spread1000-stub-p2.json
+
+==================================================================
+=== scenario spread1000-base
+=== args=bees=1000,layout=spread,players=2,model=stub model=stub enabled=false
+==================================================================
+OK  spread1000-base -> loadtest/results/spread1000-base.json
+
+==================================================================
+=== scenario dense200-stub-p0
+=== args=bees=200,layout=dense,players=0,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense200-stub-p0 -> loadtest/results/dense200-stub-p0.json
+
+==================================================================
+=== scenario dense200-base-p0
+=== args=bees=200,layout=dense,players=0,model=stub model=stub enabled=false
+==================================================================
+OK  dense200-base-p0 -> loadtest/results/dense200-base-p0.json
+
+==================================================================
+=== scenario dense200-1m
+=== args=bees=200,layout=dense,players=2,model=1m model=1m enabled=true
+==================================================================
+OK  dense200-1m -> loadtest/results/dense200-1m.json
+
+==================================================================
+=== scenario dense200-12m
+=== args=bees=200,layout=dense,players=2,model=12m model=12m enabled=true
+==================================================================
+OK  dense200-12m -> loadtest/results/dense200-12m.json
+
+==================================================================
+=== scenario dense1000-12m
+=== args=bees=1000,layout=dense,players=2,model=12m model=12m enabled=true
+==================================================================
+OK  dense1000-12m -> loadtest/results/dense1000-12m.json
+
+==================================================================
+=== scenario dense200-12m-rain
+=== args=bees=200,layout=dense,players=2,model=12m,rain=1 model=12m enabled=true
+==================================================================
+OK  dense200-12m-rain -> loadtest/results/dense200-12m-rain.json
+
+==================================================================
+=== scenario dense200-stub-p2-r2
+=== args=bees=200,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense200-stub-p2-r2 -> loadtest/results/dense200-stub-p2-r2.json
+
+==================================================================
+=== scenario dense200-stub-p2-r3
+=== args=bees=200,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense200-stub-p2-r3 -> loadtest/results/dense200-stub-p2-r3.json
+
+==================================================================
+=== scenario dense1000-stub-p2-r2
+=== args=bees=1000,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense1000-stub-p2-r2 -> loadtest/results/dense1000-stub-p2-r2.json
+
+==================================================================
+=== scenario dense1000-stub-p2-r3
+=== args=bees=1000,layout=dense,players=2,model=stub,actions=0.25 model=stub enabled=true
+==================================================================
+OK  dense1000-stub-p2-r3 -> loadtest/results/dense1000-stub-p2-r3.json
+
+==================================================================
+=== scenario dense1000-stub-p2-prof
+=== args=bees=1000,layout=dense,players=2,model=stub,actions=0.25,jfr=1 model=stub enabled=true
+==================================================================
+OK  dense1000-stub-p2-prof -> loadtest/results/dense1000-stub-p2-prof.json
+
+==================================================================
+=== scenario dense200-12m-prof
+=== args=bees=200,layout=dense,players=2,model=12m,jfr=1 model=12m enabled=true
+==================================================================
+OK  dense200-12m-prof -> loadtest/results/dense200-12m-prof.json
+
+==================================================================
+=== scenario dense1000-base-prof
+=== args=bees=1000,layout=dense,players=2,model=stub,jfr=1 model=stub enabled=false
+==================================================================
+OK  dense1000-base-prof -> loadtest/results/dense1000-base-prof.json
+# BeeChat load-test results
+
+27 runs aggregated from `/home/floor/.t3/scratch/2026-11-18-how-feasible-do-you-think-85c587ff/beechat/loadtest/results` (60 s window after 20 s warm-up unless noted).
+
+| scenario | bees | layout | players | model | MSPT mean | base MSPT | Δ MSPT | MSPT p95 | spread(3 runs) | heap MB (Δ) | obs/s | submit/s | finish/s | bubbles/s | directives/s | submit→finish p95 ms | inference mean/p95 ms | avg pending (expired) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| dense0-stub-p2 | 0 | dense | 2 | stub | 0.42 | 0.37 | 0.05 | 0.75 | 0.00 (1x) | 237 (-0+) | 0 | 0.0 | 0.0 | 0.0 | 0.0 | - | -/- | 0.0 (0.0) |
+| dense50-stub-p2 | 50 | dense | 2 | stub | 1.20 | 0.94 | 0.26 | 2.08 | 0.00 (1x) | 241 (0+) | 100 | 7.5 | 7.5 | 7.5 | 7.5 | 50 | 0.0/0.0 | 0.0 (0.0) |
+| dense200-stub-p0 | 200 | dense | 0 | stub | 2.74 | 1.79 | 0.95 | 4.16 | 0.00 (1x) | 217 (0+) | 400 | 29.5 | 29.5 | 29.5 | 29.5 | 51 | 0.0/0.0 | 0.0 (0.0) |
+| dense200-12m-prof | 200 | dense | 2 | 12m | 3.46 | 2.18 | 1.28 | 4.67 | 0.00 (1x) | 325 (76+) | 400 | 12.4 | 12.4 | 12.2 | 12.2 | 200 | 80.3/97.0 | 0.0 (0.0) |
+| dense200-12m-rain | 200 | dense | 2 | 12m | 3.47 | 2.18 | 1.29 | 4.59 | 0.00 (1x) | 325 (75+) | 400 | 12.3 | 12.3 | 12.2 | 12.2 | 200 | 80.5/97.0 | 0.0 (0.0) |
+| dense200-12m | 200 | dense | 2 | 12m | 3.34 | 2.18 | 1.16 | 4.46 | 0.00 (1x) | 325 (75+) | 400 | 12.6 | 12.6 | 12.4 | 12.4 | 200 | 79.2/96.0 | 0.0 (0.0) |
+| dense200-1m | 200 | dense | 2 | 1m | 2.56 | 2.18 | 0.38 | 3.82 | 0.00 (1x) | 255 (5+) | 400 | 29.7 | 29.6 | 29.6 | 29.6 | 50 | 6.4/8.0 | 0.0 (0.0) |
+| dense200-stub-p2 | 200 | dense | 2 | stub | 3.28 | 2.18 | 1.10 | 4.77 | 0.07 (3x) | 251 (2+) | 400 | 29.8 | 29.7 | 29.7 | 29.7 | 51 | 0.0/0.0 | 0.0 (0.0) |
+| dense500-stub-p2 | 500 | dense | 2 | stub | 7.92 | 5.42 | 2.50 | 10.34 | 0.00 (1x) | 279 (10+) | 1000 | 40.0 | 40.0 | 39.9 | 39.9 | 51 | 0.0/0.0 | 0.0 (0.0) |
+| dense1000-12m | 1000 | dense | 2 | 12m | 11.80 | 7.40 | 4.41 | 14.45 | 0.00 (1x) | 363 (92+) | 1258 | 12.6 | 12.6 | 12.2 | 12.2 | 200 | 79.3/96.0 | 54.0 (5.5) |
+| dense1000-stub-p2-prof | 1000 | dense | 2 | stub | 15.20 | 7.40 | 7.80 | 18.45 | 0.00 (1x) | 305 (33+) | 1523 | 40.0 | 40.0 | 39.9 | 39.9 | 51 | 0.0/0.0 | 63.3 (1.0) |
+| dense1000-stub-p2 | 1000 | dense | 2 | stub | 14.07 | 7.40 | 6.67 | 17.57 | 2.25 (3x) | 304 (33+) | 1498 | 40.0 | 40.0 | 39.8 | 39.8 | 51 | 0.0/0.0 | 42.1 (0.8) |
+| spread200-stub-p2 | 200 | spread | 2 | stub | 1.89 | 1.89 | 0.00 | 2.86 | 0.00 (1x) | 243 (1+) | 400 | 23.9 | 24.0 | 24.0 | 24.0 | 50 | 0.0/0.0 | 10.5 (0.0) |
+| spread1000-stub-p2 | 1000 | spread | 2 | stub | 7.88 | 7.00 | 0.88 | 10.28 | 0.00 (1x) | 265 (-0+) | 1997 | 40.0 | 40.0 | 39.9 | 39.9 | 50 | 0.0/0.0 | 95.4 (0.4) |
