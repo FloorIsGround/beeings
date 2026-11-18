@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.beechat.loadtestmixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "LoadtestBeeChatServerAccessor",
+    "LoadtestBeeChatServerMixin",
+    "LoadtestBeeReactionsAccessor",
+    "LoadtestBeeReactionsMixin",
+    "LoadtestBeeDirectiveMixin",
+    "LoadtestBubbleMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}
