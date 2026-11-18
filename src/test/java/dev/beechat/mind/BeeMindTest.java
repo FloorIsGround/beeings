@@ -49,8 +49,10 @@ class BeeMindTest {
         Random rng = new Random(1);
         for (BeeEvent e : allEvents()) {
             for (double temperament : new double[] {0, 0.5, 1}) {
-                for (int i = 0; i < 4; i++) {
-                    BeeMind.Plan plan = BeeMind.plan(e, temperament, rng);
+                for (String nudge : new String[] {null, "happy", "sad", "angry", "loving"}) {
+                    BeeMind.Plan plan = BeeMind.plan(e, temperament, rng, nudge);
+                    if (plan.prefill() != null) assertTrue(!plan.prefill().startsWith("[angry") || plan.rulesDecide(),
+                            "a caught mood must never seed anger: " + e + " / " + nudge);
                     if (e.kind().tier == Tier.HARD) assertTrue(plan.rulesDecide(), "hard events: rules decide");
                     for (String body : NASTY_REPLIES) {
                         String raw = plan.prefill() == null ? body : plan.prefill() + body.replaceFirst("^\\[[a-z]*:?", "");
@@ -68,6 +70,19 @@ class BeeMindTest {
                 }
             }
         }
+    }
+
+    @Test
+    void caughtMoodOnlyColoursModelDecidedRemarks() {
+        Random rng = new Random(2);
+        BeeMind.Plan crowd = BeeMind.plan(BeeEvent.of(Kind.CROWD), 0, rng, "sad");
+        assertEquals("[sad:", crowd.prefill());
+        assertEquals(false, crowd.rulesDecide());
+        assertNull(BeeMind.plan(BeeEvent.of(Kind.IDLE), 0, rng, "angry").prefill(), "anger never spreads");
+        BeeMind.Plan placed = BeeMind.plan(BeeEvent.byActor(Kind.FLOWER_PLACED, "Steve", false, true), 0, rng, "sad");
+        assertEquals("[happy:", placed.prefill(), "a rule mood wins over a caught one");
+        BeeMind.Plan hurt = BeeMind.plan(BeeEvent.byActor(Kind.HURT, "Steve", false, true), 0, rng, "loving");
+        assertEquals("[angry:", hurt.prefill());
     }
 
     @Test

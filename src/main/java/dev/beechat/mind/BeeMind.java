@@ -64,6 +64,17 @@ public final class BeeMind {
     }
 
     public static Plan plan(BeeEvent e, double temperament, Random rng) {
+        return plan(e, temperament, rng, null);
+    }
+
+    /** Moods a bee may pick up from a neighbour. Anger never spreads this way. */
+    private static final List<String> CATCHING = List.of("happy", "loving", "sad", "confused");
+
+    /**
+     * @param nudge a mood caught from a nearby bee, or null. It only seeds events the model decides anyway
+     *              (no rule mood), and never anger, so it can colour a remark but cannot escalate.
+     */
+    public static Plan plan(BeeEvent e, double temperament, Random rng, String nudge) {
         String prompt = prompt(e, rng);
         String rule = RULE_MOOD.get(e.kind());
         boolean rulesDecide = switch (e.kind().tier) {
@@ -71,8 +82,9 @@ public final class BeeMind {
             case SOFT -> rng.nextDouble() >= temperament;
             case NONE -> false;
         };
-        if (!rulesDecide || rule == null) return new Plan(e, prompt, null, null);
-        return new Plan(e, prompt, "[" + rule + ":", rule);
+        if (rulesDecide && rule != null) return new Plan(e, prompt, "[" + rule + ":", rule);
+        String prefill = nudge != null && CATCHING.contains(nudge) ? "[" + nudge + ":" : null;
+        return new Plan(e, prompt, prefill, null);
     }
 
     private static final Pattern TAG = Pattern.compile("^\\s*\\[([a-z]+):(low|high)]");
@@ -151,6 +163,13 @@ public final class BeeMind {
             case RAIN -> List.of("*it starts to rain*", "*rain falls on your wings*");
             case NIGHT -> List.of("*the sun goes down*", "*it gets dark*");
             case IDLE -> List.of("*buzzes around*", "*flies over the meadow*");
+            // Wordings picked by sampling the 12M model (30 each): crowd -> loving/happy, alone -> sad, meeting -> happy.
+            case CROWD -> List.of("*the other bees buzz all around you*", "*flies with your friends*",
+                    "*lots of bees fly next to you*");
+            case LONELY -> List.of("*flies alone, no other bees around*", "*you can't find any other bees*",
+                    "*the other bees are far away*");
+            case BEE_MET -> List.of("*another bee flies up to you*", "*a bee lands next to you*",
+                    "*a bee bumps into you*", "*another bee buzzes hello*");
         };
         String t = options.get(rng.nextInt(options.size()));
         return t.replace("{A}", a == null ? "something" : article(a))

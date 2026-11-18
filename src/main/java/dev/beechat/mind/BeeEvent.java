@@ -26,7 +26,11 @@ public record BeeEvent(Kind kind, String actor, boolean actorHostile, boolean ac
         CREATURE_NEAR(Tier.NONE),
         RAIN(Tier.NONE),
         NIGHT(Tier.NONE),
-        IDLE(Tier.NONE);
+        IDLE(Tier.NONE),
+        // Social: idle remarks shaped by the bees around this one, and two bees meeting.
+        CROWD(Tier.NONE),
+        LONELY(Tier.NONE),
+        BEE_MET(Tier.NONE);
 
         public final Tier tier;
 

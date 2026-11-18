@@ -61,6 +61,7 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             honeyHarvest(context, server, false);
             honeyHarvest(context, server, true);
             cosmeticSpin(context, server);
+            beesMeet(context, server);
             realBrain(context, server);
 
             check(localRequests.get() == 0, "A negotiated BeeChat connection invoked the local scheduler");
@@ -284,6 +285,34 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             player(mc).getEntityWorld().removeBlock(FLOWER, false);
         });
         System.out.println("BeeChat GameTest passed: timed cosmetic spin");
+    }
+
+    /** Two bees that come within 2 blocks of each other (outside a crowd) both react, together. */
+    private static void beesMeet(ClientGameTestContext context, TestServerContext server) {
+        AtomicInteger meetings = new AtomicInteger();
+        UUID[] ids = server.computeOnServer(mc -> {
+            BeeChatServer.setBrain(mc, prompt -> {
+                if (prompt.contains("bee flies up to you") || prompt.contains("bee lands next to you")
+                        || prompt.contains("bee bumps into you") || prompt.contains("bee buzzes hello")) {
+                    meetings.incrementAndGet();
+                }
+                return "[happy:low] bzz!";
+            });
+            ServerWorld world = player(mc).getEntityWorld();
+            BeeEntity first = spawnBee(world, true);
+            BeeEntity second = spawnBee(world, true);
+            second.refreshPositionAndAngles(BEE_START.x + 1.5, BEE_START.y, BEE_START.z, 0, 0);
+            return new UUID[] {first.getUuid(), second.getUuid()};
+        });
+        context.waitFor(client -> client.world.getEntity(ids[0]) instanceof BeeEntity a
+                && client.world.getEntity(ids[1]) instanceof BeeEntity b
+                && BeeChatClient.bubbleFor(a) != null && BeeChatClient.bubbleFor(b) != null, 300);
+        check(meetings.get() >= 2, "Both bees should have reacted to meeting each other, got " + meetings.get());
+        server.runOnServer(mc -> {
+            bee(mc, ids[0]).discard();
+            bee(mc, ids[1]).discard();
+        });
+        System.out.println("BeeChat GameTest passed: two bees meet and both react together");
     }
 
     private static void realBrain(ClientGameTestContext context, TestServerContext server) {
