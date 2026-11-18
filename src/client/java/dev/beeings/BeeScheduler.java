@@ -99,6 +99,8 @@ final class BeeScheduler {
     private void schedule(MinecraftClient client, ClientWorld source, BeeEntity bee, BeeState state,
                           String prompt, long now) {
         BeeBrain brain = BeeingsClient.brain();
+        // Same rule as the server: an angry bee's reply starts as anger, whatever the prompt.
+        String prefill = bee.hasAngerTime() ? "[angry:" : null;
         Request request = new Request();
         state.request = request;
         long jitter = ThreadLocalRandom.current().nextLong(cooldown / 4 + 1);
@@ -109,7 +111,7 @@ final class BeeScheduler {
             BeeReply reply = null;
             try {
                 if (!request.cancelled) {
-                    reply = BeeReply.parse(brain.respond(prompt));
+                    reply = BeeReply.parse(brain.respond(prompt, prefill));
                 }
             } catch (RuntimeException e) {
                 BeeingsServer.LOGGER.warn("Beeings brain failed for a prompt", e);
@@ -128,7 +130,8 @@ final class BeeScheduler {
         }
         if (request.cancelled || reply == null || reply.text().isEmpty()
                 || client.world != source || bees.get(bee) != state || !loaded(source, bee)
-                || bee.isInvisible() || client.player == null || bee.squaredDistanceTo(client.player) > radiusSquared) {
+                || bee.isInvisible() || client.player == null || bee.squaredDistanceTo(client.player) > radiusSquared
+                || bee.hasAngerTime() && !"angry".equals(reply.mood())) {
             return;
         }
         state.bubble = BeeBubble.create(reply, client.textRenderer, bubbleDuration, radiusSquared);
