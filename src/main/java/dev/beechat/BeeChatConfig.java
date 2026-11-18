@@ -27,8 +27,10 @@ final class BeeChatConfig {
     private Integer maxConcurrent;
     Integer maxQueuedJobs;
     double bubbleDurationSeconds = 4.0;
-    /** Client look: "plate" (text on a dark plate) or "outline" (no plate, outlined glowing text). */
-    String bubbleStyle = "plate";
+    /** Client look: "outline" (no background, text outlined in a darker shade of its colour) or "plate" (dark plate). */
+    String bubbleStyle = "outline";
+    /** Hide bubbles along with the HUD when F1 is pressed; off so screenshots keep them. */
+    boolean hideBubblesWithHud = false;
     /** Bees farther than this from every player stay quiet and cost nothing. */
     double playerRange = 24.0;
     /** Seconds between a bee's unprompted remarks (idle, weather, passing creatures). */
