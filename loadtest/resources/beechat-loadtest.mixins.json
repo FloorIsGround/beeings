@@ -5,7 +5,6 @@
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "LoadtestBeeChatServerAccessor",
-    "LoadtestBeeChatServerMixin",
     "LoadtestBeeReactionsAccessor",
     "LoadtestBeeReactionsMixin",
     "LoadtestBeeDirectiveMixin",

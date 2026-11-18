@@ -6,6 +6,7 @@ import dev.beechat.network.BeePayloads;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.block.BlockState;
@@ -48,6 +49,10 @@ public final class BeeChatServer implements ModInitializer {
             if (damage > 0 && !blocked) hurt(entity, source);
         });
         ServerLivingEntityEvents.AFTER_DEATH.register(BeeChatServer::hurt);
+        ServerTickEvents.END_WORLD_TICK.register(world -> {
+            BeeReactions reactions = SERVERS.get(world.getServer());
+            if (reactions != null) reactions.tick(world);
+        });
         PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, blockEntity) -> {
             if (world instanceof ServerWorld serverWorld) {
                 if (state.isIn(BlockTags.BEEHIVES)) {
@@ -93,8 +98,4 @@ public final class BeeChatServer implements ModInitializer {
         }
     }
 
-    public static void tick(ServerWorld world, BeeEntity bee) {
-        BeeReactions reactions = SERVERS.get(world.getServer());
-        if (reactions != null) reactions.tick(world, bee);
-    }
 }

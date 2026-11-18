@@ -19,14 +19,24 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * BeeReactions is package-private in dev.beechat; handlers therefore capture no arguments
  * (the target method's private parameter types cannot be referenced here).
  *
- * <p>Jobs submitted/finished (and their latency) are detected from the public
- * {@code BeeChatServer.tick} side in {@link LoadtestBeeChatServerMixin}.
+ * <p>Jobs submitted/finished are counted at the HEAD of submit/finish; latency pairs them in FIFO
+ * order, which matches the single worker thread's completion order.
  */
 @Mixin(targets = "dev.beechat.BeeReactions")
 abstract class LoadtestBeeReactionsMixin {
     @Inject(method = "observe", at = @At("HEAD"))
     private void beechat$loadtest$observe(CallbackInfo ci) {
         LoadtestCounters.observe();
+    }
+
+    @Inject(method = "submit", at = @At("HEAD"))
+    private void beechat$loadtest$submit(CallbackInfo ci) {
+        LoadtestCounters.submitted();
+    }
+
+    @Inject(method = "finish", at = @At("HEAD"))
+    private void beechat$loadtest$finish(CallbackInfo ci) {
+        LoadtestCounters.finished();
     }
 
     @Inject(method = "nearby", at = @At("HEAD"))
