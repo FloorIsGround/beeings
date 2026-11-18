@@ -92,6 +92,7 @@ loom {
             runDir 'run/loadtest'
             property 'beechat.loadtest.name', (project.findProperty('loadtest.name') ?: 'adhoc').toString()
             property 'beechat.loadtest.args', (project.findProperty('loadtest.args') ?: 'bees=0,layout=dense,players=2,model=stub').toString()
+            property 'beechat.scout', (project.findProperty('scout') ?: '').toString()
             vmArgs '-Xmx4G'
         }
     }
