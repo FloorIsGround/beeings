@@ -70,6 +70,11 @@ public final class BeeChatLoadTest implements DedicatedServerModInitializer {
 
     @Override
     public void onInitializeServer() {
+        String scout = System.getProperty("beechat.scout", "");
+        if (!scout.isBlank()) { // seed scouting instead of a load scenario
+            ServerLifecycleEvents.SERVER_STARTED.register(started -> SeedScout.run(started, Integer.parseInt(scout.strip())));
+            return;
+        }
         args = LoadtestArgs.parse(System.getProperty("beechat.loadtest.args", ""));
         ServerLifecycleEvents.SERVER_STARTED.register(this::begin);
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
