@@ -2,13 +2,9 @@ package dev.beechat.loadtest;
 
 import net.minecraft.entity.passive.BeeEntity;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -27,8 +23,6 @@ public final class LoadtestCounters {
     public static final AtomicLong BUBBLES = new AtomicLong();        // bubble payloads constructed
     public static final AtomicLong DIRECTIVES = new AtomicLong();     // AI directives applied (BeeDirectiveGoal.apply)
 
-    /** submit() wall-clock per bee, so the tick after finish() can measure submit-to-finish latency. */
-    private static final Map<UUID, Long> SUBMIT_NANOS = new ConcurrentHashMap<>();
 
     /** Unbounded for a load window (bounded in practice by job throughput). */
     public static final List<Long> SUBMIT_TO_FINISH_MS = new ArrayList<>(4096);
@@ -36,8 +30,6 @@ public final class LoadtestCounters {
 
     // In-flight detection state, bound and read on the server thread only.
     private static Map<BeeEntity, Object> states;
-    private static Field inFlightField;
-    private static final Map<UUID, Boolean> LAST_IN_FLIGHT = new HashMap<>();
 
     /** Binds the reactions state map for tick-side in-flight detection. Server thread only. */
     public static void bindStates(Map<BeeEntity, Object> statesMap) {
@@ -70,38 +62,22 @@ public final class LoadtestCounters {
         }
     }
 
-    /** Called at the RETURN of BeeChatServer.tick: mirrors State.inFlight transitions. */
-    public static void onBeeTick(BeeEntity bee) {
-        Map<BeeEntity, Object> statesMap = states;
-        if (statesMap == null) return;
-        boolean inFlight = false;
-        Object state = statesMap.get(bee);
-        if (state != null) {
-            try {
-                if (inFlightField == null) {
-                    inFlightField = state.getClass().getDeclaredField("inFlight");
-                    inFlightField.setAccessible(true);
-                }
-                inFlight = inFlightField.getBoolean(state);
-            } catch (ReflectiveOperationException e) {
-                return;
-            }
-        }
-        UUID id = bee.getUuid();
-        Boolean was = LAST_IN_FLIGHT.put(id, inFlight);
-        if (was != null && was != inFlight) {
-            if (inFlight) {
-                SUBMITTED.incrementAndGet();
-                SUBMIT_NANOS.put(id, System.nanoTime());
-            } else {
-                FINISHED.incrementAndGet();
-                Long start = SUBMIT_NANOS.remove(id);
-                if (start != null) {
-                    long ms = (System.nanoTime() - start) / 1_000_000;
-                    synchronized (SUBMIT_TO_FINISH_MS) {
-                        SUBMIT_TO_FINISH_MS.add(ms);
-                    }
-                }
+    /** submit() wall-clock times in submission order; the single worker finishes jobs in the same order. */
+    private static final java.util.ArrayDeque<Long> SUBMIT_QUEUE = new java.util.ArrayDeque<>();
+
+    /** BeeReactions.submit HEAD (server thread). */
+    public static void submitted() {
+        SUBMITTED.incrementAndGet();
+        SUBMIT_QUEUE.addLast(System.nanoTime());
+    }
+
+    /** BeeReactions.finish HEAD (server thread). */
+    public static void finished() {
+        FINISHED.incrementAndGet();
+        Long start = SUBMIT_QUEUE.pollFirst();
+        if (start != null) {
+            synchronized (SUBMIT_TO_FINISH_MS) {
+                SUBMIT_TO_FINISH_MS.add((System.nanoTime() - start) / 1_000_000);
             }
         }
     }
@@ -114,8 +90,6 @@ public final class LoadtestCounters {
         FINISHED.set(0);
         BUBBLES.set(0);
         DIRECTIVES.set(0);
-        SUBMIT_NANOS.clear();
-        LAST_IN_FLIGHT.clear();
         synchronized (SUBMIT_TO_FINISH_MS) {
             SUBMIT_TO_FINISH_MS.clear();
         }

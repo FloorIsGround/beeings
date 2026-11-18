@@ -27,6 +27,14 @@ final class BeeChatConfig {
     private Integer maxConcurrent;
     Integer maxQueuedJobs;
     double bubbleDurationSeconds = 4.0;
+    /** Bees farther than this from every player stay quiet and cost nothing. */
+    double playerRange = 24.0;
+    /** Seconds between a bee's unprompted remarks (idle, weather, passing creatures). */
+    double ambientCooldownSeconds = 25.0;
+    /** Server-wide reply budget per second; 0 = automatic for the model (12m: 6, 1m: 20). */
+    double maxRepliesPerSecond = 0;
+    /** Bubbles that may be around one player at once; hurt/hive-broken/honey-taken bubbles always show. */
+    int maxBubblesPerPlayer = 3;
     /** Bundled BeeLLM model: "12m" (default, livelier) or "1m" (smaller, faster), or "stub" for canned replies. */
     String model = "12m";
 
@@ -39,6 +47,10 @@ final class BeeChatConfig {
                 config.cooldownSeconds = bounded(config.cooldownSeconds, 0, 300, 6);
                 config.bubbleDurationSeconds = bounded(config.bubbleDurationSeconds, 0.5, 60, 4);
                 config.temperament = bounded(config.temperament, 0, 1, 0.3);
+                config.playerRange = bounded(config.playerRange, 4, 128, 24);
+                config.ambientCooldownSeconds = bounded(config.ambientCooldownSeconds, 0, 3600, 25);
+                config.maxRepliesPerSecond = bounded(config.maxRepliesPerSecond, 0, 200, 0);
+                config.maxBubblesPerPlayer = Math.clamp(config.maxBubblesPerPlayer, 1, 64);
                 if (config.model == null) config.model = "12m";
                 return config;
             }
@@ -64,6 +76,15 @@ final class BeeChatConfig {
     int jobLimit() {
         Integer limit = maxQueuedJobs == null ? maxConcurrent : maxQueuedJobs;
         return limit == null ? 2 : Math.clamp(limit, 1, 16);
+    }
+
+    /** Replies per second the server may start; automatic budgets leave the model's core partly idle. */
+    double repliesPerSecond() {
+        if (maxRepliesPerSecond > 0) return maxRepliesPerSecond;
+        return switch (model.toLowerCase(Locale.ROOT)) {
+            case "1m", "stub" -> 20;
+            default -> 6; // 12m: ~80 ms per reply, so ~half of one core
+        };
     }
 
     BeeBrain createBrain() {

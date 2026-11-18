@@ -90,7 +90,8 @@ run_scenario dense200-12m "bees=200,layout=dense,players=2,model=12m" 12m true
 run_scenario dense1000-12m "bees=1000,layout=dense,players=2,model=12m" 12m true
 
 # ---- one rain-start transition (event storm against the 12m queue) ----
-run_scenario dense200-12m-rain "bees=200,layout=dense,players=2,model=12m,rain=1" 12m true
+# Roofless layout: the dense farm's glass roof keeps rain off the bees, so it never fires RAIN.
+run_scenario spread200-12m-rain "bees=200,layout=spread,players=2,model=12m,rain=1" 12m true
 
 # ---- repeats for variance on the key scenarios ----
 run_scenario dense200-stub-p2-r2 "bees=200,layout=dense,players=2,model=stub,actions=0.25" stub true

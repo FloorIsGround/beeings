@@ -1,6 +1,5 @@
 package dev.beechat.mixin;
 
-import dev.beechat.BeeChatServer;
 import dev.beechat.BeeDirectiveGoal;
 import net.minecraft.entity.mob.Angerable;
 import net.minecraft.entity.passive.BeeEntity;
@@ -33,14 +32,6 @@ abstract class BeeEntityMixin implements BeeDirectiveGoal.Holder {
     private void beechat$expireAnger(CallbackInfo ci) {
         BeeEntity bee = (BeeEntity) (Object) this;
         if (bee.getEntityWorld() instanceof ServerWorld world) beechat$directive.expireAnger(world);
-    }
-
-    @Inject(method = "tick", at = @At("TAIL"))
-    private void beechat$tick(CallbackInfo ci) {
-        BeeEntity bee = (BeeEntity) (Object) this;
-        if (bee.getEntityWorld() instanceof ServerWorld world) {
-            BeeChatServer.tick(world, bee);
-        }
     }
 
     @Inject(method = "chooseRandomAngerTime", at = @At("HEAD"), cancellable = true)
