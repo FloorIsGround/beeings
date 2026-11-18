@@ -15,6 +15,7 @@ abstract class BeeEntityRendererMixin {
     @Inject(method = "updateRenderState(Lnet/minecraft/entity/passive/BeeEntity;Lnet/minecraft/client/render/entity/state/BeeEntityRenderState;F)V",
             at = @At("TAIL"))
     private void beechat$copyBubble(BeeEntity bee, BeeEntityRenderState state, float tickProgress, CallbackInfo ci) {
+        state.bodyYaw += BeeChatClient.spinYaw(bee, tickProgress);
         BeeBubble bubble = BeeChatClient.bubbleFor(bee);
         if (bubble != null) {
             state.setData(BeeBubble.KEY, bubble);

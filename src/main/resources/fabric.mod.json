@@ -3,12 +3,13 @@
   "id": "beechat",
   "version": "${version}",
   "name": "BeeChat",
-  "description": "Cosmetic chat bubbles for nearby bees.",
-  "environment": "client",
+  "description": "Mood-tinted chat bubbles and reactions for nearby bees.",
+  "environment": "*",
   "entrypoints": {
+    "main": ["dev.beechat.BeeChatServer"],
     "client": ["dev.beechat.BeeChatClient"]
   },
-  "mixins": ["beechat.client.mixins.json"],
+  "mixins": ["beechat.mixins.json", {"config": "beechat.client.mixins.json", "environment": "client"}],
   "depends": {
     "fabricloader": ">=${loader_version}",
     "minecraft": "${minecraft_version}",
