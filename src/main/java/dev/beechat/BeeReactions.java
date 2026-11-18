@@ -175,7 +175,11 @@ final class BeeReactions implements AutoCloseable {
                 || !valid(world, bee, observation)) return;
 
         LivingEntity actor = observation.actor == null ? null : (LivingEntity) world.getEntity(observation.actor);
-        int spinTicks = config.behaviours ? ((BeeDirectiveGoal.Holder) bee).beechat$goal()
+        // HARD events are the ones vanilla already angers bees for (revenge, hive break, unsmoked harvest).
+        // Leave that anger entirely to vanilla: owning it would cut vanilla's 20-39 s anger down to ours.
+        boolean vanillaOwnsAnger = observation.event.kind().tier == BeeEvent.Tier.HARD
+                && outcome.behaviour() == BeeMind.Behaviour.ANGER_AT_ACTOR;
+        int spinTicks = config.behaviours && !vanillaOwnsAnger ? ((BeeDirectiveGoal.Holder) bee).beechat$goal()
                 .apply(world, actor, observation.range, outcome) : 0;
         BeeReply reply = outcome.reply();
         if (reply.text().isEmpty() && spinTicks == 0) return;

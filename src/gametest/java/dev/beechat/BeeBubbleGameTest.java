@@ -69,25 +69,33 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
     private static void hitByPlayer(ClientGameTestContext context, TestServerContext server) {
         UUID id = server.computeOnServer(mc -> {
             BeeChatServer.setBrain(mc, prompt -> "[happy:high] Bzz!");
-            var player = player(mc);
-            BeeEntity bee = spawnBee(player.getEntityWorld(), true);
-            player.attack(bee);
-            check(bee.getHealth() < bee.getMaxHealth(), "Player attack did not damage the bee");
-            return bee.getUuid();
+            return spawnBee(player(mc).getEntityWorld(), false).getUuid();
         });
-        awaitBubble(context, id, 0xFF8E80);
-        long deadline = server.computeOnServer(mc -> {
-            BeeEntity bee = bee(mc, id);
-            check(bee.getTarget() == player(mc) && goal(bee).ownsAnger(), "HURT did not anger the bee at the attacker");
-            return bee.getAngerEndTime();
-        });
-        waitForServer(context, 140, () -> server.computeOnServer(mc -> player(mc).getEntityWorld().getTime() > deadline));
+        // Vanilla's revenge goal ignores hits at age 0 (its last-attacked marker starts at 0), so let the bee live first.
+        for (int i = 0; i < 5; i++) context.waitTick();
         server.runOnServer(mc -> {
             BeeEntity bee = bee(mc, id);
-            check(bee.getTarget() == null && !bee.hasAngerTime(), "BeeChat anger persisted past the directive");
+            player(mc).attack(bee);
+            check(bee.getHealth() < bee.getMaxHealth(), "Player attack did not damage the bee");
+        });
+        awaitBubble(context, id, 0xFF8E80);
+        // HARD event: the bubble is angry, but the anger itself stays vanilla's (revenge), never BeeChat's.
+        waitForServer(context, 40, () -> server.computeOnServer(mc -> {
+            BeeEntity bee = bee(mc, id);
+            check(!goal(bee).ownsAnger(), "BeeChat took over vanilla's revenge anger");
+            return bee.getTarget() == player(mc) || bee.hasStung();
+        }));
+        // Vanilla anger lasts 20-39 s; BeeChat's own directives end after 5 s. After 7 s it must still be vanilla's.
+        for (int i = 0; i < 140; i++) {
+            server.runOnServer(mc -> check(!goal(bee(mc, id)).ownsAnger(), "BeeChat took over vanilla's revenge anger"));
+            context.waitTick();
+        }
+        server.runOnServer(mc -> {
+            BeeEntity bee = bee(mc, id);
+            check(bee.hasAngerTime() || bee.hasStung(), "Vanilla revenge anger was cut short");
             bee.discard();
         });
-        System.out.println("BeeChat GameTest passed: player damage, attacker target and expiration");
+        System.out.println("BeeChat GameTest passed: player damage keeps vanilla revenge anger");
     }
 
     private static void flowerPlacement(ClientGameTestContext context, TestServerContext server) {
@@ -206,7 +214,10 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             if (smoked) {
                 check(bee.getTarget() == null && !bee.hasAngerTime(), "Smoked harvest escalated to anger");
             } else {
-                check(bee.getTarget() == player(mc) && goal(bee).ownsAnger(), "Unsmoked harvest did not target the player");
+                // Vanilla only angers bees on an unsmoked harvest when the hive has bees inside; this hive is
+                // empty, so vanilla stays calm and BeeChat must not add anger of its own (angry bubble only).
+                check(bee.getTarget() == null && !bee.hasAngerTime() && !goal(bee).ownsAnger(),
+                        "BeeChat added anger to an unsmoked harvest that vanilla would not anger over");
             }
             var world = player(mc).getEntityWorld();
             world.removeBlock(hive, false);
@@ -262,17 +273,17 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
                     return reply;
                 }
             });
-            var player = player(mc);
             // Keep the subject in the camera frame until the real reply is received.
-            BeeEntity bee = spawnBee(player.getEntityWorld(), true);
-            player.attack(bee);
-            return bee.getUuid();
+            return spawnBee(player(mc).getEntityWorld(), true).getUuid();
         });
+        // Vanilla's revenge goal ignores hits at age 0, so let the bee live a few ticks first.
+        for (int i = 0; i < 5; i++) context.waitTick();
+        server.runOnServer(mc -> player(mc).attack(bee(mc, id)));
         awaitBubble(context, id, 0);
         capture(context, "beechat-server-12m-bubble");
         server.runOnServer(mc -> {
             BeeEntity bee = bee(mc, id);
-            check(goal(bee).ownsAnger() && bee.getTarget() == player(mc), "Real model did not apply the anger directive");
+            check(!goal(bee).ownsAnger(), "BeeChat took over vanilla's revenge anger");
             bee.setAiDisabled(false);
         });
         waitForServer(context, 120, () -> server.computeOnServer(mc -> {
