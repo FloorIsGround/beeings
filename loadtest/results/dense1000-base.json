@@ -15,10 +15,10 @@
   },
   "mspt": {
     "samples": 1200,
-    "meanMs": 14.782,
-    "p50Ms": 14.096,
-    "p95Ms": 20.616,
-    "maxMs": 34.0
+    "meanMs": 14.617,
+    "p50Ms": 14.32,
+    "p95Ms": 18.676,
+    "maxMs": 28.703
   },
   "counters": {
     "observations": 0,
@@ -52,8 +52,8 @@
     "avgInFlight": 0.0
   },
   "heap": {
-    "usedAfterGcMb": 299.221,
-    "committedMb": 544.0
+    "usedAfterGcMb": 298.594,
+    "committedMb": 550.0
   },
-  "averageTickTimeMsLast": 16
+  "averageTickTimeMsLast": 14
 }
