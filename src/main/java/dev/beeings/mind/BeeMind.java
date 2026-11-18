@@ -67,6 +67,16 @@ public final class BeeMind {
         return plan(e, temperament, rng, null);
     }
 
+    /**
+     * A bee that is already angry (vanilla revenge or hive defence, or a hostile mob) stays angry in what it says
+     * until that wears off: whatever happens, the reply starts as anger. Low-stakes events still cannot escalate,
+     * because resolve() only allows hostility for HARD events and hostile actors.
+     */
+    public static Plan plan(BeeEvent e, double temperament, Random rng, String nudge, boolean alreadyAngry) {
+        if (alreadyAngry) return new Plan(e, prompt(e, rng), "[angry:", "angry");
+        return plan(e, temperament, rng, nudge);
+    }
+
     /** Moods a bee may pick up from a neighbour. Anger never spreads this way. */
     private static final List<String> CATCHING = List.of("happy", "loving", "sad", "confused");
 

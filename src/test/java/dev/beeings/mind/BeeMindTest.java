@@ -49,9 +49,12 @@ class BeeMindTest {
         Random rng = new Random(1);
         for (BeeEvent e : allEvents()) {
             for (double temperament : new double[] {0, 0.5, 1}) {
-                for (String nudge : new String[] {null, "happy", "sad", "angry", "loving"}) {
-                    BeeMind.Plan plan = BeeMind.plan(e, temperament, rng, nudge);
-                    if (plan.prefill() != null) assertTrue(!plan.prefill().startsWith("[angry") || plan.rulesDecide(),
+                for (String nudge : new String[] {null, "happy", "sad", "angry", "loving", "ANGRY_BEE"}) {
+                    boolean angryBee = nudge != null && nudge.equals("ANGRY_BEE");
+                    BeeMind.Plan plan = angryBee ? BeeMind.plan(e, temperament, rng, null, true)
+                            : BeeMind.plan(e, temperament, rng, nudge);
+                    if (angryBee) assertEquals("angry", plan.ruleMood(), "an angry bee stays angry: " + e);
+                    if (plan.prefill() != null && !angryBee) assertTrue(!plan.prefill().startsWith("[angry") || plan.rulesDecide(),
                             "a caught mood must never seed anger: " + e + " / " + nudge);
                     if (e.kind().tier == Tier.HARD) assertTrue(plan.rulesDecide(), "hard events: rules decide");
                     for (String body : NASTY_REPLIES) {
@@ -83,6 +86,16 @@ class BeeMindTest {
         assertEquals("[happy:", placed.prefill(), "a rule mood wins over a caught one");
         BeeMind.Plan hurt = BeeMind.plan(BeeEvent.byActor(Kind.HURT, "Steve", false, true), 0, rng, "loving");
         assertEquals("[angry:", hurt.prefill());
+    }
+
+    @Test
+    void angryBeeStaysAngryButCannotEscalate() {
+        BeeEvent placed = BeeEvent.byActor(Kind.FLOWER_PLACED, "Steve", false, true).withObject("Dandelion");
+        BeeMind.Plan plan = BeeMind.plan(placed, 0, new Random(4), null, true);
+        assertEquals("[angry:", plan.prefill());
+        BeeMind.Outcome o = BeeMind.resolve(plan, plan.prefill() + "low] hmph. *stings you*");
+        assertEquals("angry", o.reply().mood(), "a flower doesn't make an angry bee happy");
+        assertNotEquals(Behaviour.ANGER_AT_ACTOR, o.behaviour(), "but planting a flower never starts an attack");
     }
 
     @Test

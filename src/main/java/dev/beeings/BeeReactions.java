@@ -232,6 +232,8 @@ final class BeeReactions implements AutoCloseable {
             }
             if (bee.getEntityWorld() != world || state.inFlight || now < state.nextAllowed) continue;
             if (state.pending != null && now - state.pending.time > EVENT_LIFETIME) state.pending = null;
+            // An angry bee doesn't chatter: only things that happen to it get a (grumpy) answer until it calms down.
+            if (bee.hasAngerTime() && (state.pending == null || state.pending.ambient())) continue;
             boolean ambientReady = now >= state.nextAmbient;
             int priority;
             if (state.pending != null && (!state.pending.ambient() || ambientReady)) {
@@ -340,6 +342,7 @@ final class BeeReactions implements AutoCloseable {
         long seed = bee.getUuid().getMostSignificantBits() ^ bee.getUuid().getLeastSignificantBits();
         double temperament = BeeMind.temperament(seed, config.temperament);
         // A mood caught from a neighbour colours some of this bee's own unprompted remarks (never anger).
+        boolean alreadyAngry = bee.hasAngerTime();
         String nudge = observation.ambient() && now < state.echoUntil
                 && random.nextDouble() < config.moodSpreadChance ? state.echoMood : null;
         BeeBrain requestBrain = brain;
@@ -347,7 +350,8 @@ final class BeeReactions implements AutoCloseable {
         worker.execute(() -> {
             BeeMind.Outcome outcome = null;
             try {
-                BeeMind.Plan plan = BeeMind.plan(observation.event, temperament, ThreadLocalRandom.current(), nudge);
+                BeeMind.Plan plan = BeeMind.plan(observation.event, temperament, ThreadLocalRandom.current(), nudge,
+                        alreadyAngry);
                 outcome = BeeMind.resolve(plan, requestBrain.respond(plan.prompt(), plan.prefill()));
             } catch (RuntimeException e) {
                 BeeingsServer.LOGGER.warn("Beeings could not generate a reply", e);
@@ -363,6 +367,8 @@ final class BeeReactions implements AutoCloseable {
         inFlight--;
         if (closed || outcome == null || world.getTime() - observation.time > EVENT_LIFETIME
                 || !valid(world, bee, observation)) return;
+        // The bee got angry while this reply was being written: a calm or happy line would contradict it.
+        if (bee.hasAngerTime() && !"angry".equals(outcome.reply().mood())) return;
 
         LivingEntity actor = observation.actor == null ? null : (LivingEntity) world.getEntity(observation.actor);
         // HARD events are the ones vanilla already angers bees for (revenge, hive break, unsmoked harvest).

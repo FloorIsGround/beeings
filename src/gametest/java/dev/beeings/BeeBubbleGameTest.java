@@ -63,6 +63,7 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
 
             hitByPlayer(context, server);
             lateReplyKeepsRevenge(context, server);
+            angryBeeIgnoresFlowerJoy(context, server);
             flowerPlacement(context, server);
             zombieArrival(context, server);
             stingGuardrail(context, server, true);
@@ -139,6 +140,34 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             bee.discard();
         });
         System.out.println("Beeings GameTest passed: late model anger does not override vanilla revenge");
+    }
+
+    /** Planting a flower next to a bee that is angry at you gets a grumpy bubble, never a happy one. */
+    private static void angryBeeIgnoresFlowerJoy(ClientGameTestContext context, TestServerContext server) {
+        UUID id = server.computeOnServer(mc -> {
+            // The flower reply would be happy if nothing kept the bee's anger in mind.
+            BeeingsServer.setBrain(mc, prompt -> "[happy:high] yay, a flower!");
+            // A still bee that is angry at the player (as after a hit), so it can't sting and end its anger early.
+            BeeEntity bee = spawnBee(player(mc).getEntityWorld(), true);
+            bee.setAngryAt(net.minecraft.entity.LazyEntityReference.of(player(mc)));
+            bee.setAngerDuration(1200);
+            return bee.getUuid();
+        });
+        for (int i = 0; i < 5; i++) context.waitTick();
+        server.runOnServer(mc -> {
+            check(bee(mc, id).hasAngerTime(), "Test bee should be angry");
+            placeFlower(player(mc));
+        });
+        int[] seen = {0};
+        context.waitFor(client -> client.world.getEntity(id) instanceof BeeEntity bee
+                && BeeingsClient.bubbleFor(bee) instanceof BeeBubble bubble && (seen[0] = bubble.rgb()) != 0, 300);
+        check(seen[0] == 0xFF8E80 || seen[0] == 0xFFAA85,
+                "An angry bee answered a planted flower with a non-angry bubble: #" + Integer.toHexString(seen[0]));
+        server.runOnServer(mc -> {
+            bee(mc, id).discard();
+            player(mc).getEntityWorld().removeBlock(FLOWER, false);
+        });
+        System.out.println("Beeings GameTest passed: an angry bee stays grumpy when a flower is planted");
     }
 
     private static void flowerPlacement(ClientGameTestContext context, TestServerContext server) {
