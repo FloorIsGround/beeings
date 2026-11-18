@@ -1,0 +1,6 @@
+The *.gguf files in this directory are BeeLLM models by schizophyllume (skizy),
+https://huggingface.co/schizophyllume/BeeLLM, distributed unmodified under the
+Apache License, Version 2.0 (see BeeLLM-LICENSE.txt in this directory).
+
+  BeeLLM-2.0-1M-Mood.gguf   from mood/BeeLLM-2.0-1M-Mood.gguf
+  BeeLLM-2.0-12M-Mood.gguf  from mood/BeeLLM-2.0-12M-Mood.gguf

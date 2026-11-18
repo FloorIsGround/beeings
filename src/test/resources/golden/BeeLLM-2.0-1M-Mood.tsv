@@ -1,0 +1,21 @@
+# Reference from llama.cpp b12503, greedy (--temp 0 -n 48). Columns: prompt<TAB>prompt token ids<TAB>greedy reply
+*gives you a flower*	1,3,962,486,271,274,478,962,4	[happy:low] bzz~
+*holds out a dandelion*	1,3,962,653,416,274,330,965,323,964,387,304,962,4	[confused:low] buzz??
+*holds out a blue orchid*	1,3,962,653,416,274,264,859,964,363,972,990,276,987,962,4	[confused:low] bzz??
+*the sun goes down*	1,3,962,968,273,789,367,963,282,554,962,4	[neutral:low] bzz bzz
+*you are full of pollen*	1,3,962,973,268,775,320,971,353,396,949,962,4	[happy:low] bzz~
+*you anger the hive*	1,3,962,973,268,274,269,310,287,569,962,4	[angry:low] *stings you* BRRZZZzZZZZ
+*smokes the hive with a campfire*	1,3,962,967,984,963,401,287,569,356,274,604,703,762,325,962,4	[angry:low] AAAAAGH BZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ
+*buzzes around*	1,3,962,491,449,962,4	[confused:low] buzz?
+*a creeper explodes nearby*	1,3,962,965,344,722,556,502,1013,986,272,987,282,456,326,974,973,962,4	[neutral:low] hmm. bzz.
+*pets you gently*	1,3,962,814,307,271,651,962,4	[happy:low] bzz!
+what is your name?	1,3,768,691,351,440,856,1002,4	[happy:high] *writes Scintilla in pollen* *wiggles bee butt happily* bzzt!
+I love bees!!!	1,3,993,679,338,686,282,346,4	[loving:low] mmm~
+  double  spaces   here	1,3,960,330,268,442,960,305,551,793,960,960,352,325,4	[confused:high] *who is Jun??* bz? *tilts head*
+café naïve über	1,3,687,992,200,174,440,965,200,180,338,960,200,193,631,4	[loving:low] mmm~ bzz~
+🐝 honey 🍯	1,3,245,164,149,162,625,960,245,164,146,180,4	[loving:low] mmm~ bzz~
+*offers honey bottle* (please?)	1,3,962,963,778,310,967,625,264,527,968,324,962,960,45,986,324,965,470,1002,1018,4	[sad:low] bzz... sad...
+ZZZZZZZZZZZZ bzzzzzzz BUZZ	1,3,528,263,386,329,861,4	[neutral:low] bzz bzz
+The quick brown fox jumps over the lazy dog, 12345.	1,3,978,273,711,969,333,264,328,979,970,320,963,1013,490,434,413,729,287,960,412,961,973,600,976,1017,960,54,55,1019,57,58,1000,4	[confused:low] bz? huh??
+*it is very cold and snowy*	1,3,962,419,691,960,338,277,344,963,457,423,665,375,973,962,4	[confused:low] bz? bz?
+*steps on a flower*	1,3,962,334,964,413,380,274,478,962,4	[angry:low] *stings you* BRRZZZzZZZZ

@@ -53,6 +53,11 @@ test {
     useJUnitPlatform()
 }
 
+// Keep the bundled models out of the sources jar (they ship in the main jar).
+tasks.named('sourcesJar') {
+    exclude '**/*.gguf'
+}
+
 fabricApi {
     configureTests {
         createSourceSet = true

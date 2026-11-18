@@ -1,5 +1,6 @@
 package dev.beechat;
 
+import dev.beechat.brain.LlmBrain;
 import dev.beechat.brain.StubBrain;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
@@ -14,14 +15,18 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
     @Override
     public void runTest(ClientGameTestContext context) {
         StubBrain stub = new StubBrain();
+        LlmBrain llm = new LlmBrain("BeeLLM-2.0-12M-Mood");
         AtomicReference<String> lastPrompt = new AtomicReference<>();
+        java.util.List<String> transcript = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
         Thread clientThread = context.computeOnClient(client -> Thread.currentThread());
         BeeChatClient.setBrain(prompt -> {
             if (Thread.currentThread() == clientThread) {
                 throw new AssertionError("BeeBrain ran on the client thread");
             }
             lastPrompt.set(prompt);
-            return stub.respond(prompt);
+            String reply = llm.respond(prompt);
+            transcript.add(prompt + " -> " + reply);
+            return reply;
         });
 
         try (TestSingleplayerContext singleplayer = context.worldBuilder().create()) {
@@ -42,6 +47,16 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             }
             context.waitTick();
             context.takeScreenshot("beechat-poppy");
+
+            // A few more bees around the player, to see several real replies at once.
+            server.runCommand("summon minecraft:bee -1.6 -59.0 3.4 {NoAI:1b,NoGravity:1b,Rotation:[200f,0f]}");
+            server.runCommand("summon minecraft:bee 2.6 -59.0 3.4 {NoAI:1b,NoGravity:1b,Rotation:[160f,0f]}");
+            context.waitFor(client -> client.world.getEntitiesByClass(BeeEntity.class,
+                    client.player.getBoundingBox().expand(6),
+                    bee -> BeeChatClient.bubbleFor(bee) != null).size() >= 2, 400);
+            context.waitTick();
+            context.takeScreenshot("beechat-llm-bees");
+            transcript.forEach(line -> System.out.println("[BeeChat transcript] " + line));
         } finally {
             BeeChatClient.setBrain(stub);
         }
