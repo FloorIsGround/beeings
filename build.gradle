@@ -9,12 +9,27 @@ repositories {
     mavenCentral()
 }
 
+// ---- BeeChat load-test harness (measurement only; never shipped or released) ----
+// "loadtest" is a server-only source set that drives a headless dedicated-server
+// scenario run and records MSPT / BeeChat counters / heap. See loadtest/README.md.
+sourceSets {
+    loadtest {
+        java.srcDirs = ['loadtest/java']
+        resources.srcDirs = ['loadtest/resources']
+        compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
+        runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
+    }
+}
+
 loom {
     splitEnvironmentSourceSets()
     mods {
         beechat {
             sourceSet sourceSets.main
             sourceSet sourceSets.client
+        }
+        "beechat-loadtest" {
+            sourceSet sourceSets.loadtest
         }
     }
 }
@@ -65,6 +80,26 @@ fabricApi {
         enableGameTests = false
         enableClientGameTests = true
     }
+}
+
+loom {
+    runs {
+        serverLoadTest {
+            server()
+            configName 'BeeChat Load Test Server'
+            source sourceSets.main
+            source sourceSets.loadtest
+            runDir 'run/loadtest'
+            property 'beechat.loadtest.name', (project.findProperty('loadtest.name') ?: 'adhoc').toString()
+            property 'beechat.loadtest.args', (project.findProperty('loadtest.args') ?: 'bees=0,layout=dense,players=2,model=stub').toString()
+            vmArgs '-Xmx4G'
+        }
+    }
+}
+
+// Keep ./gradlew build honest about the harness compiling, without running it.
+tasks.named('check') {
+    dependsOn tasks.named('compileLoadtestJava')
 }
 
 // This version's game-test packet synchronizer can stall while joining a new world.
