@@ -371,6 +371,9 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
                 {"happy", "true", "bizz! bzzt!"}, {"loving", "false", "mmm~ friend~ bzz~"},
                 {"angry", "true", "BZZT! stop!"}, {"angry", "false", "bzz. hmph."},
                 {"sad", "false", "bz... sad..."}, {"confused", "false", "bz? hmm?"}};
+        // A clean stage: earlier tests can leave an angry bee chasing the player (and poison on them).
+        server.runCommand("kill @e[type=minecraft:bee]");
+        server.runCommand("effect clear @a");
         server.runCommand("tp @a 0.5 -60 -3.5 0 0");
         int[] ids = server.computeOnServer(mc -> {
             // Keep the server's own reactions from replacing the staged bubbles (an empty reply sends nothing).
@@ -380,6 +383,10 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
             for (int i = 0; i < moods.length; i++) {
                 BeeEntity bee = spawnBee(world, true);
                 bee.refreshPositionAndAngles(-5 + 2 * i + 0.5, i % 2 == 0 ? -59.3 : -58.3, 5.5, 180, 0);
+                if (i == 4) { // one named bee, to check the bubble clears its name tag
+                    bee.setCustomName(net.minecraft.text.Text.literal("Bumble"));
+                    bee.setCustomNameVisible(true);
+                }
                 out[i] = bee.getId();
             }
             return out;
@@ -388,9 +395,12 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
         context.runOnClient(client -> client.options.hudHidden = true);
         BeeBubble.Style original = BeeBubble.style;
         try {
+            for (String time : new String[] {"noon", "midnight"})
             for (BeeBubble.Style style : BeeBubble.Style.values()) {
+                server.runCommand("time set " + time);
                 BeeBubble.style = style;
                 // Fresh bubbles for every capture, so each style is photographed at the same age.
+                long sentAfter = System.nanoTime();
                 server.runOnServer(mc -> {
                     for (int i = 0; i < moods.length; i++) {
                         ServerPlayNetworking.send(player(mc), new BeePayloads.Bubble(ids[i], moods[i][0],
@@ -398,10 +408,27 @@ public final class BeeBubbleGameTest implements FabricClientGameTest {
                     }
                 });
                 context.waitFor(client -> java.util.Arrays.stream(ids).allMatch(id ->
-                        client.world.getEntityById(id) instanceof BeeEntity bee && BeeChatClient.bubbleFor(bee) != null), 100);
+                        client.world.getEntityById(id) instanceof BeeEntity bee
+                                && BeeChatClient.bubbleFor(bee) instanceof BeeBubble bubble && bubble.start() > sentAfter), 100);
                 for (int i = 0; i < 3; i++) context.waitTick();
-                capture(context, "beechat-bubble-style-" + style.name().toLowerCase(java.util.Locale.ROOT));
+                capture(context, "beechat-bubble-style-" + style.name().toLowerCase(java.util.Locale.ROOT)
+                        + (time.equals("noon") ? "" : "-" + time));
             }
+            server.runCommand("time set noon");
+            // With the HUD on, so the named bee's tag shows (F1 hides vanilla name tags) and the spacing can be checked.
+            context.runOnClient(client -> client.options.hudHidden = false);
+            long sentAfter = System.nanoTime();
+            server.runOnServer(mc -> {
+                for (int i = 0; i < moods.length; i++) {
+                    ServerPlayNetworking.send(player(mc), new BeePayloads.Bubble(ids[i], moods[i][0],
+                            Boolean.parseBoolean(moods[i][1]), moods[i][2], 0));
+                }
+            });
+            context.waitFor(client -> java.util.Arrays.stream(ids).allMatch(id ->
+                    client.world.getEntityById(id) instanceof BeeEntity bee
+                            && BeeChatClient.bubbleFor(bee) instanceof BeeBubble bubble && bubble.start() > sentAfter), 100);
+            for (int i = 0; i < 3; i++) context.waitTick();
+            capture(context, "beechat-bubble-style-outline-hud");
         } finally {
             BeeBubble.style = original;
             context.runOnClient(client -> client.options.hudHidden = false);

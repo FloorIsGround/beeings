@@ -2,6 +2,7 @@ package dev.beechat;
 
 import dev.beechat.brain.BeeReply;
 import net.fabricmc.fabric.api.client.rendering.v1.RenderStateDataKey;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.render.LightmapTextureManager;
 import net.minecraft.client.render.command.OrderedRenderCommandQueue;
@@ -26,11 +27,16 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
         OUTLINE;
 
         static Style of(String name) {
-            return "outline".equalsIgnoreCase(name) ? OUTLINE : PLATE;
+            return "plate".equalsIgnoreCase(name) ? PLATE : OUTLINE;
         }
     }
 
-    static volatile Style style = Style.PLATE;
+    static volatile Style style = Style.OUTLINE;
+    /** Whether F1 (hidden HUD) also hides bubbles; off by default so screenshots keep them. */
+    static volatile boolean hideWithHud = false;
+    /** Outlined text takes the bee's light but never darker than this block-light level, so it stays readable
+     *  at night and in caves without glowing brighter than the bee itself. */
+    private static final int OUTLINE_MIN_LIGHT = 9;
 
     static BeeBubble create(BeeReply reply, TextRenderer font, long duration, double radiusSquared) {
         // A mood symbol in front of the text, so the mood reads without relying on colour alone.
@@ -80,7 +86,8 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
 
     public void submit(EntityRenderState state, TextRenderer font, MatrixStack matrices,
                        OrderedRenderCommandQueue queue, CameraRenderState camera) {
-        if (state.invisible || state.squaredDistanceToCamera > radiusSquared) {
+        if (state.invisible || state.squaredDistanceToCamera > radiusSquared
+                || hideWithHud && MinecraftClient.getInstance().options.hudHidden) {
             return;
         }
         long remaining = duration - (System.nanoTime() - start);
@@ -94,9 +101,10 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
         boolean outlined = style == Style.OUTLINE;
         int background = outlined ? 0 : (Math.round(155 * opacity) << 24) | 0x18130E;
         int outline = outlined ? (alpha << 24) | darken(rgb) : 0;
-        int light = outlined ? LightmapTextureManager.MAX_LIGHT_COORDINATE : state.light;
-        double height = state.height + 0.30;
-        if (state.nameLabelPos != null) {
+        int light = outlined ? LightmapTextureManager.applyEmission(state.light, OUTLINE_MIN_LIGHT) : state.light;
+        // Close above the bee so it's clear who is talking; above the name tag when one is shown.
+        double height = state.height + 0.15;
+        if (state.displayName != null && state.nameLabelPos != null) {
             height = Math.max(height, state.nameLabelPos.y + 0.84);
         }
 
