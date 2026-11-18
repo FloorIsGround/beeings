@@ -35,6 +35,8 @@ final class BeeChatConfig {
     double maxRepliesPerSecond = 0;
     /** Bubbles that may be around one player at once; hurt/hive-broken/honey-taken bubbles always show. */
     int maxBubblesPerPlayer = 3;
+    /** Chance a bee's unprompted remark takes the mood a nearby bee recently showed (never anger); 0 turns it off. */
+    double moodSpreadChance = 0.2;
     /** Bundled BeeLLM model: "12m" (default, livelier) or "1m" (smaller, faster), or "stub" for canned replies. */
     String model = "12m";
 
@@ -51,6 +53,7 @@ final class BeeChatConfig {
                 config.ambientCooldownSeconds = bounded(config.ambientCooldownSeconds, 0, 3600, 25);
                 config.maxRepliesPerSecond = bounded(config.maxRepliesPerSecond, 0, 200, 0);
                 config.maxBubblesPerPlayer = Math.clamp(config.maxBubblesPerPlayer, 1, 64);
+                config.moodSpreadChance = bounded(config.moodSpreadChance, 0, 1, 0.2);
                 if (config.model == null) config.model = "12m";
                 return config;
             }
