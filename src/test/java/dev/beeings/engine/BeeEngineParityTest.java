@@ -24,7 +24,7 @@ class BeeEngineParityTest {
     static synchronized BeeEngine engine(String model) throws IOException {
         BeeEngine e = ENGINES.get(model);
         if (e == null) {
-            try (InputStream in = BeeEngineParityTest.class.getResourceAsStream("/assets/beeings/models/" + model + ".gguf")) {
+            try (InputStream in = BeeEngineParityTest.class.getResourceAsStream("/beeings/models/" + model + ".gguf")) {
                 assertNotNull(in, "model resource missing: " + model);
                 e = BeeEngine.load(in);
             }

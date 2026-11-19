@@ -139,7 +139,7 @@ class BeeMindTest {
     @Test
     void realModelLoop() throws Exception {
         BeeEngine engine;
-        try (InputStream in = getClass().getResourceAsStream("/assets/beeings/models/BeeLLM-2.0-12M-Mood.gguf")) {
+        try (InputStream in = getClass().getResourceAsStream("/beeings/models/BeeLLM-2.0-12M-Mood.gguf")) {
             engine = BeeEngine.load(in);
         }
         BeeEngine.Sampling sp = new BeeEngine.Sampling(0.8f, 40, 0.95f, 32);

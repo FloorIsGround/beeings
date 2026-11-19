@@ -1,0 +1,28 @@
+modLoader = "javafml"
+loaderVersion = "[1,)"
+license = "MIT AND Apache-2.0"
+
+[[mods]]
+modId = "${id}"
+version = "${version}"
+displayName = "Beeings"
+authors = "FloorIsTired"
+credits = "BeeLLM mood models by schizophyllume (Apache-2.0)"
+displayURL = "https://modrinth.com/user/flooristired"
+description = "Bees with moods and a little character: they react to you, the weather, the world and each other, in tiny mood-tinted speech bubbles."
+# Optional on both sides: vanilla clients can join a Forge server with Beeings, and the reverse.
+displayTest = "IGNORE_ALL_VERSION"
+
+[[dependencies.${id}]]
+modId = "minecraft"
+mandatory = true
+versionRange = "${minecraft}"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.${id}]]
+modId = "forge"
+mandatory = true
+versionRange = "[${forge},)"
+ordering = "NONE"
+side = "BOTH"
