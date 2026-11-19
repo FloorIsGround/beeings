@@ -86,6 +86,11 @@ public final class BeeingsClient {
     }
 
     /** A bubble packet from the server; call on the client thread. */
+    public static void bubbleReceived(BeePayloads.Bubble payload) {
+        bubbleReceived(Minecraft.getInstance(), payload);
+    }
+
+    /** A bubble packet from the server; call on the client thread. */
     public static void bubbleReceived(Minecraft client, BeePayloads.Bubble payload) {
         receivedServerReaction = true;
         if (!config.enabled || client.level == null || !(client.level.getEntity(payload.entityId()) instanceof Bee bee)) {

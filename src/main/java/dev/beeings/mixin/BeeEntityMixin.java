@@ -4,7 +4,6 @@ import dev.beeings.BeeDirectiveGoal;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.animal.bee.Bee;
-import net.minecraft.world.level.storage.ValueOutput;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -41,10 +40,22 @@ abstract class BeeEntityMixin implements BeeDirectiveGoal.Holder {
 
     // A reloaded bee has no directive, so vanilla would refresh this target's anger indefinitely.
     @Inject(method = "addAdditionalSaveData", at = @At("TAIL"))
-    private void beeings$skipTemporaryAnger(ValueOutput view, CallbackInfo ci) {
+    //? if >=1.21.6 {
+    private void beeings$skipTemporaryAnger(net.minecraft.world.level.storage.ValueOutput view, CallbackInfo ci) {
         if (beeings$directive != null && beeings$directive.ownsAnger()) {
+            //? if >=1.21.11 {
             view.putLong(NeutralMob.TAG_ANGER_END_TIME, NeutralMob.NO_ANGER_END_TIME);
+            //?} else
+            //view.putInt(NeutralMob.TAG_ANGER_TIME, 0);
             view.discard(NeutralMob.TAG_ANGRY_AT);
         }
     }
+    //?} else {
+    /*private void beeings$skipTemporaryAnger(net.minecraft.nbt.CompoundTag tag, CallbackInfo ci) {
+        if (beeings$directive != null && beeings$directive.ownsAnger()) {
+            tag.putInt(NeutralMob.TAG_ANGER_TIME, 0);
+            tag.remove(NeutralMob.TAG_ANGRY_AT);
+        }
+    }
+    *///?}
 }
