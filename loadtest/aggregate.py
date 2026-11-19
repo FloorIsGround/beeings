@@ -54,26 +54,33 @@ def main():
 
     # scenario (enabled=true) runs, grouped over repeats
     scenarios = defaultdict(list)
-    baselines = {}
+    baselines = defaultdict(list)
     for run in runs:
         name = strip_repeat(run["_file"].replace(".json", ""))
         is_base = bool(re.search(r"-base(-p\d+|-r\d+)?(-|$)", name))
         if is_base:
-            baselines.setdefault(group_key(run), run)
+            baselines[group_key(run)].append(run)
         else:
             scenarios[name].append(run)
 
     def ms(run, field):
         return (run.get("mspt") or {}).get(field)
 
+    def avg(values):
+        values = [v for v in values if v is not None]
+        return sum(values) / len(values) if values else None
+
     rows = []
     for name, group in scenarios.items():
         first = group[0]
         key = scenario_key(first)
-        base = baselines.get(group_key(first))
+        base_runs = baselines.get(group_key(first), [])
+        base = base_runs[0] if base_runs else None
+        base_mean = avg(ms(r, "meanMs") for r in base_runs)
         mean_mspt = [ms(r, "meanMs") for r in group if ms(r, "meanMs") is not None]
         p95 = [ms(r, "p95Ms") for r in group if ms(r, "p95Ms") is not None]
-        delta = (mean_mspt[0] - ms(base, "meanMs")) if base and mean_mspt and ms(base, "meanMs") is not None else None
+        # Repeats (-rN) are averaged, scenario and baseline alike.
+        delta = (avg(mean_mspt) - base_mean) if mean_mspt and base_mean is not None else None
         counters = first.get("counters", {})
         rates = first.get("rates", {})
         latency = first.get("latency", {})
@@ -86,10 +93,11 @@ def main():
         rows.append({
             "name": name, "n": n,
             "bees": key[0], "layout": key[1], "players": key[2], "model": key[3],
-            "msptMean": mean_mspt[0] if mean_mspt else None,
+            "msptMean": avg(mean_mspt),
             "msptSpread": spread,
-            "msptP95": p95[0] if p95 else None,
-            "baseMean": ms(base, "meanMs") if base else None,
+            "msptP95": avg(p95),
+            "baseMean": base_mean,
+            "baseN": len(base_runs),
             "delta": delta,
             "heap": heap.get("usedAfterGcMb"),
             "baseHeap": (base or {}).get("heap", {}).get("usedAfterGcMb"),

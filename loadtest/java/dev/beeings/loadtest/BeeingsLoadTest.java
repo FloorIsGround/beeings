@@ -8,12 +8,6 @@ import dev.beeings.BeeingsServer;
 import dev.beeings.loadtestmixin.LoadtestBeeingsServerAccessor;
 import dev.beeings.loadtestmixin.LoadtestBeeReactionsAccessor;
 import dev.beeings.brain.BeeBrain;
-import net.fabricmc.api.DedicatedServerModInitializer;
-import net.fabricmc.fabric.api.entity.FakePlayer;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
-import net.fabricmc.fabric.api.networking.v1.PlayerLookup;
-import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkTrackingView;
@@ -44,8 +38,11 @@ import java.util.concurrent.ThreadLocalRandom;
  *
  * <p>Phases: SETUP (force-load chunks, build the layout, spawn bees and fake players)
  * -> WARMUP (steady state, model loads here) -> WINDOW (measurement) -> write results.json, stop.
+ *
+ * <p>Loader-free: a vanilla mixin on {@code MinecraftServer} ({@code LoadtestServerMixin}) drives it, so the same
+ * code measures Fabric, NeoForge and Forge. Each loader only adds a mod descriptor (loadtest/&lt;loader&gt;/).
  */
-public final class BeeingsLoadTest implements DedicatedServerModInitializer {
+public final class BeeingsLoadTest {
     static final Logger LOGGER = LoggerFactory.getLogger("BeeingsLoadTest");
 
     private static final int SETUP_TIMEOUT_TICKS = 600;
@@ -66,19 +63,33 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
     private final List<StateSampler.Snapshot> stateSamples = new ArrayList<>();
     private final List<Long> msptNanos = new ArrayList<>(2048);
     private final List<Long> averageTickTimeMs = new ArrayList<>(64);
-    private final List<FakePlayer> players = new ArrayList<>();
+    private final List<LoadBot> players = new ArrayList<>();
 
-    @Override
-    public void onInitializeServer() {
+    private static BeeingsLoadTest instance;
+    private static boolean scouted;
+
+    /** End of every server tick (vanilla mixin). The first call starts the scenario. */
+    public static void serverTickEnd(MinecraftServer server) {
+        if (!server.isDedicatedServer()) return;
         String scout = System.getProperty("beeings.scout", "");
         if (!scout.isBlank()) { // seed scouting instead of a load scenario
-            ServerLifecycleEvents.SERVER_STARTED.register(started -> SeedScout.run(started, Integer.parseInt(scout.strip())));
+            if (!scouted) {
+                scouted = true;
+                SeedScout.run(server, Integer.parseInt(scout.strip()));
+            }
             return;
         }
-        args = LoadtestArgs.parse(System.getProperty("beeings.loadtest.args", ""));
-        ServerLifecycleEvents.SERVER_STARTED.register(this::begin);
-        ServerTickEvents.END_SERVER_TICK.register(this::tick);
-        ServerLifecycleEvents.SERVER_STOPPING.register(this::onStopping);
+        if (instance == null) {
+            instance = new BeeingsLoadTest();
+            instance.args = LoadtestArgs.parse(System.getProperty("beeings.loadtest.args", ""));
+            instance.begin(server);
+        }
+        instance.tick(server);
+    }
+
+    /** Start of server shutdown (vanilla mixin). */
+    public static void serverStopping(MinecraftServer server) {
+        if (instance != null) instance.onStopping(server);
     }
 
     private void begin(MinecraftServer started) {
@@ -90,6 +101,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
         if (reactions != null) {
             LoadtestCounters.bindToRunningServer(reactions);
         }
+        LoadBot.installPlatformFilter();
 
         world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
         world.getGameRules().set(GameRules.ADVANCE_WEATHER, false, server);
@@ -132,7 +144,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
      * flush one batch per tick and acknowledge it, like a fast real client would.
      */
     private void driveFakePlayers() {
-        for (FakePlayer player : players) {
+        for (LoadBot player : players) {
             var sender = player.connection.chunkSender;
             sender.sendNextChunks(player);
             sender.onChunkBatchReceivedByClient(64.0f);
@@ -168,7 +180,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
         stateSamples.clear();
         if (args.rain) world.setWeatherParameters(0, 60000, true, false);
         if (args.jfr) {
-            recording = Recording.start(FabricLoader.getInstance().getGameDir().resolve("loadtest.jfr"));
+            recording = Recording.start(gameDir(server).resolve("loadtest.jfr"));
         }
         LOGGER.info("Window starts: {} bees, {} fake players (world players: {}), first bee tracked by {} players",
                 countBees(), players.size(), world.players().size(), playersTrackingFirstBee());
@@ -212,7 +224,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
             double angle = 2 * Math.PI * i / Math.max(1, args.players);
             double px = center.getX() + 0.5 + Math.cos(angle) * 2;
             double pz = center.getZ() + 0.5 + Math.sin(angle) * 2;
-            FakePlayer player = FakePlayer.get(world, new GameProfile(UUID.randomUUID(), "LoadBot" + i));
+            LoadBot player = new LoadBot(world, new GameProfile(UUID.randomUUID(), "LoadBot" + i));
             player.snapTo(px, surfaceY + 1, pz, 0, 0);
             // Fake players ignore all chunks by default; give them a normal view distance so they
             // track (and can be sent) entity packets like a real client would.
@@ -221,7 +233,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
             world.addNewPlayer(player);
             players.add(player);
         }
-        for (FakePlayer player : players) {
+        for (LoadBot player : players) {
             world.getChunkSource().chunkMap.move(player);
         }
         // Wrap the configured brain through the public API: times inference, optionally adds GO_TO replies.
@@ -323,7 +335,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
 
     private int playersTrackingFirstBee() {
         return world.getEntitiesOfClass(Bee.class, AABB.encapsulatingFullBlocks(center, center).inflate(16), b -> true)
-                .stream().findFirst().map(bee -> PlayerLookup.tracking(bee).size()).orElse(0);
+                .stream().findFirst().map(bee -> world.getChunkSource().chunkMap.getPlayers(bee.chunkPosition(), false).size()).orElse(0);
     }
 
     private void finish(String reason) {
@@ -426,7 +438,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
 
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
         try {
-            Path out = FabricLoader.getInstance().getGameDir().resolve("results.json");
+            Path out = gameDir(server).resolve("results.json");
             Files.createDirectories(out.getParent());
             Files.writeString(out, gson.toJson(root));
             return out;
@@ -434,6 +446,10 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
             LOGGER.error("Could not write results.json", e);
             return Path.of("results.json-unwritten");
         }
+    }
+
+    private static Path gameDir(MinecraftServer server) {
+        return server.getServerDirectory().toAbsolutePath().normalize();
     }
 
     private static JsonObject latencyStats(List<Long> millis) {
