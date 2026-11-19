@@ -6,8 +6,7 @@ import dev.beeings.mind.BeeEvent;
 import dev.beeings.mind.BeeEvent.Kind;
 import dev.beeings.mind.BeeMind;
 import dev.beeings.network.BeePayloads;
-import net.fabricmc.fabric.api.networking.v1.PlayerLookup;
-import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import dev.beeings.platform.BeeingsPlatform;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -380,8 +379,10 @@ final class BeeReactions implements AutoCloseable {
         if (reply.text().isEmpty() && spinTicks == 0) return;
         String mood = reply.mood().length() <= 60 ? reply.mood() : "neutral";
         var payload = new BeePayloads.Bubble(bee.getId(), mood, reply.high(), reply.text(), spinTicks);
-        for (var player : PlayerLookup.tracking(bee)) {
-            if (ServerPlayNetworking.canSend(player, BeePayloads.Bubble.ID)) ServerPlayNetworking.send(player, payload);
+        BeeingsPlatform platform = BeeingsPlatform.get();
+        // Players with the bee's chunk loaded: the same set that can see the bee, without any loader API.
+        for (var player : world.getChunkSource().chunkMap.getPlayers(bee.chunkPosition(), false)) {
+            if (platform.canSendBubble(player)) platform.sendBubble(player, payload);
         }
         spreadMood(world, bee, mood);
     }

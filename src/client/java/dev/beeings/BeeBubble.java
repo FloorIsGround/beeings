@@ -2,7 +2,6 @@ package dev.beeings;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import dev.beeings.brain.BeeReply;
-import net.fabricmc.fabric.api.client.rendering.v1.RenderStateDataKey;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.renderer.LightTexture;
@@ -16,7 +15,12 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 public record BeeBubble(List<FormattedCharSequence> lines, int rgb, long start, long duration, double radiusSquared) {
-    public static final RenderStateDataKey<BeeBubble> KEY = RenderStateDataKey.create(() -> "beeings:bubble");
+    /** Added to {@code BeeRenderState} by a mixin, so the bubble rides along from extraction to submission. */
+    public interface Holder {
+        BeeBubble beeings$bubble();
+
+        void beeings$setBubble(BeeBubble bubble);
+    }
 
     /** How bubbles are drawn; read at render time, so a change applies to bubbles already showing. */
     enum Style {
