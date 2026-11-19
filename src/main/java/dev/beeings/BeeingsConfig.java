@@ -6,7 +6,7 @@ import dev.beeings.brain.StubBrain;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
-import net.fabricmc.loader.api.FabricLoader;
+import dev.beeings.platform.BeeingsPlatform;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -45,7 +45,7 @@ final class BeeingsConfig {
     String model = "12m";
 
     static BeeingsConfig load() {
-        Path path = FabricLoader.getInstance().getConfigDir().resolve("beeings.json");
+        Path path = BeeingsPlatform.get().configDir().resolve("beeings.json");
         try (Reader reader = Files.newBufferedReader(path)) {
             BeeingsConfig config = GSON.fromJson(reader, BeeingsConfig.class);
             if (config != null) {

@@ -23,7 +23,7 @@ abstract class EntityRendererMixin {
     private void beeings$renderBubble(EntityRenderState state, PoseStack matrices,
                                       SubmitNodeCollector queue, CameraRenderState camera, CallbackInfo ci) {
         if (state instanceof BeeRenderState) {
-            BeeBubble bubble = state.getData(BeeBubble.KEY);
+            BeeBubble bubble = ((BeeBubble.Holder) state).beeings$bubble();
             if (bubble != null) {
                 bubble.submit(state, getFont(), matrices, queue, camera);
             }

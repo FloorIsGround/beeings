@@ -16,9 +16,7 @@ abstract class BeeEntityRendererMixin {
             at = @At("TAIL"))
     private void beeings$copyBubble(Bee bee, BeeRenderState state, float tickProgress, CallbackInfo ci) {
         state.bodyRot += BeeingsClient.spinYaw(bee, tickProgress);
-        BeeBubble bubble = BeeingsClient.bubbleFor(bee);
-        if (bubble != null) {
-            state.setData(BeeBubble.KEY, bubble);
-        }
+        // Render states are reused between frames, so clear a bubble that has gone.
+        ((BeeBubble.Holder) state).beeings$setBubble(BeeingsClient.bubbleFor(bee));
     }
 }
