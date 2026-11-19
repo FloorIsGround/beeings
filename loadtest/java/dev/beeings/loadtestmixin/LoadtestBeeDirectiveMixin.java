@@ -2,7 +2,7 @@ package dev.beeings.loadtestmixin;
 
 import dev.beeings.BeeDirectiveGoal;
 import dev.beeings.loadtest.LoadtestCounters;
-import net.minecraft.server.world.ServerWorld;
+import net.minecraft.server.level.ServerLevel;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -17,7 +17,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 abstract class LoadtestBeeDirectiveMixin {
     @Inject(method = "apply", at = @At(value = "FIELD", opcode = Opcodes.PUTFIELD,
             target = "Ldev/beeings/BeeDirectiveGoal;directive:Ldev/beeings/BeeDirectiveGoal$Directive;"))
-    private void beeings$loadtest$apply(ServerWorld world, net.minecraft.entity.LivingEntity actor,
+    private void beeings$loadtest$apply(ServerLevel world, net.minecraft.world.entity.LivingEntity actor,
                                         double range, dev.beeings.mind.BeeMind.Outcome outcome,
                                         CallbackInfoReturnable<Integer> cir) {
         LoadtestCounters.directive();

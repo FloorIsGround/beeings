@@ -1,11 +1,11 @@
 package dev.beeings.loadtestmixin;
 
 import dev.beeings.brain.BeeBrain;
-import net.minecraft.entity.passive.BeeEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
 import java.util.WeakHashMap;
+import net.minecraft.world.entity.animal.bee.Bee;
 
 /**
  * Read-only accessors into the per-server reaction state, used only by the loadtest harness.
@@ -18,5 +18,5 @@ public interface LoadtestBeeReactionsAccessor {
     BeeBrain beeings$loadtest$brain();
 
     @Accessor("states")
-    WeakHashMap<BeeEntity, Object> beeings$loadtest$states();
+    WeakHashMap<Bee, Object> beeings$loadtest$states();
 }

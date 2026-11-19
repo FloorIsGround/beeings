@@ -2,17 +2,16 @@ package dev.beeings;
 
 import dev.beeings.brain.BeeBrain;
 import dev.beeings.brain.BeeReply;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.network.ClientPlayerEntity;
-import net.minecraft.client.world.ClientWorld;
-import net.minecraft.entity.passive.BeeEntity;
-
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.world.entity.animal.bee.Bee;
 
 final class BeeScheduler {
     private final BeeingsConfig config;
@@ -24,9 +23,9 @@ final class BeeScheduler {
         thread.setDaemon(true);
         return thread;
     });
-    private final Map<BeeEntity, BeeState> bees = new IdentityHashMap<>();
+    private final Map<Bee, BeeState> bees = new IdentityHashMap<>();
     private final long ambientCooldown;
-    private ClientWorld world;
+    private ClientLevel world;
     private int inFlight;
     private double tokens = 1;
 
@@ -38,14 +37,14 @@ final class BeeScheduler {
         ambientCooldown = secondsToNanos(config.ambientCooldownSeconds);
     }
 
-    void tick(MinecraftClient client) {
+    void tick(Minecraft client) {
         if (BeeingsClient.serverAuthoritative()) {
             clearBees();
             world = null;
             return;
         }
-        ClientWorld nextWorld = client.world;
-        ClientPlayerEntity player = client.player;
+        ClientLevel nextWorld = client.level;
+        LocalPlayer player = client.player;
         if (nextWorld != world || player == null) {
             clearBees();
             world = nextWorld;
@@ -56,13 +55,13 @@ final class BeeScheduler {
 
         long now = System.nanoTime();
         bees.entrySet().removeIf(entry -> {
-            BeeEntity bee = entry.getKey();
+            Bee bee = entry.getKey();
             BeeState state = entry.getValue();
             if (!loaded(nextWorld, bee)) {
                 state.cancel();
                 return true;
             }
-            if (bee.squaredDistanceTo(player) > radiusSquared) {
+            if (bee.distanceToSqr(player) > radiusSquared) {
                 state.cancel();
                 return now - state.nextAllowed >= 0;
             }
@@ -76,26 +75,26 @@ final class BeeScheduler {
         // a long cooldown for unprompted remarks, and no chatter from angry bees.
         double rate = config.repliesPerSecond();
         tokens = Math.min(Math.max(1, rate), tokens + rate / 20);
-        var nearby = nextWorld.getEntitiesByClass(BeeEntity.class,
-                player.getBoundingBox().expand(config.radius),
+        var nearby = nextWorld.getEntitiesOfClass(Bee.class,
+                player.getBoundingBox().inflate(config.radius),
                 entity -> entity.isAlive() && !entity.isInvisible()
-                        && entity.squaredDistanceTo(player) <= radiusSquared);
-        for (BeeEntity bee : nearby) {
+                        && entity.distanceToSqr(player) <= radiusSquared);
+        for (Bee bee : nearby) {
             bees.computeIfAbsent(bee, ignored -> new BeeState(now, ambientCooldown)).observations.update(bee, nextWorld, now);
         }
-        nearby.sort(java.util.Comparator.comparingDouble(bee -> bee.squaredDistanceTo(player)));
+        nearby.sort(java.util.Comparator.comparingDouble(bee -> bee.distanceToSqr(player)));
         int around = inFlight;
         for (BeeState state : bees.values()) {
             if (state.bubble != null) around++;
         }
-        for (BeeEntity bee : nearby) {
+        for (Bee bee : nearby) {
             if (tokens < 1 || inFlight >= config.jobLimit()) break;
             BeeState state = bees.get(bee);
             if (state.request != null || state.bubble != null || now - state.nextAllowed < 0) {
                 continue;
             }
             boolean allowCalm = around < config.maxBubblesPerPlayer;
-            boolean allowAmbient = allowCalm && !bee.hasAngerTime() && now - state.nextAmbient >= 0;
+            boolean allowAmbient = allowCalm && !bee.isAngry() && now - state.nextAmbient >= 0;
             String prompt = state.observations.choose(bee, player, nextWorld, allowCalm, allowAmbient);
             if (prompt != null) {
                 tokens -= 1;
@@ -105,7 +104,7 @@ final class BeeScheduler {
         }
     }
 
-    BeeBubble bubbleFor(BeeEntity bee) {
+    BeeBubble bubbleFor(Bee bee) {
         BeeState state = bees.get(bee);
         if (state == null || state.bubble == null || !bee.isAlive() || bee.isInvisible()
                 || state.bubble.expired(System.nanoTime())) {
@@ -114,11 +113,11 @@ final class BeeScheduler {
         return state.bubble;
     }
 
-    private void schedule(MinecraftClient client, ClientWorld source, BeeEntity bee, BeeState state,
+    private void schedule(Minecraft client, ClientLevel source, Bee bee, BeeState state,
                           String prompt, long now) {
         BeeBrain brain = BeeingsClient.brain();
         // Same rule as the server: an angry bee's reply starts as anger, whatever the prompt.
-        String prefill = bee.hasAngerTime() ? "[angry:" : null;
+        String prefill = bee.isAngry() ? "[angry:" : null;
         Request request = new Request();
         state.request = request;
         long jitter = ThreadLocalRandom.current().nextLong(cooldown / 4 + 1);
@@ -141,19 +140,19 @@ final class BeeScheduler {
         });
     }
 
-    private void finish(MinecraftClient client, ClientWorld source, BeeEntity bee, BeeState state,
+    private void finish(Minecraft client, ClientLevel source, Bee bee, BeeState state,
                         Request request, BeeReply reply) {
         inFlight--;
         if (state.request == request) {
             state.request = null;
         }
         if (request.cancelled || reply == null || reply.text().isEmpty()
-                || client.world != source || bees.get(bee) != state || !loaded(source, bee)
-                || bee.isInvisible() || client.player == null || bee.squaredDistanceTo(client.player) > radiusSquared
-                || bee.hasAngerTime() && !"angry".equals(reply.mood())) {
+                || client.level != source || bees.get(bee) != state || !loaded(source, bee)
+                || bee.isInvisible() || client.player == null || bee.distanceToSqr(client.player) > radiusSquared
+                || bee.isAngry() && !"angry".equals(reply.mood())) {
             return;
         }
-        state.bubble = BeeBubble.create(reply, client.textRenderer, bubbleDuration, radiusSquared);
+        state.bubble = BeeBubble.create(reply, client.font, bubbleDuration, radiusSquared);
     }
 
     void close() {
@@ -166,8 +165,8 @@ final class BeeScheduler {
         bees.clear();
     }
 
-    private static boolean loaded(ClientWorld world, BeeEntity bee) {
-        return bee.isAlive() && !bee.isRemoved() && world.getEntityById(bee.getId()) == bee;
+    private static boolean loaded(ClientLevel world, Bee bee) {
+        return bee.isAlive() && !bee.isRemoved() && world.getEntity(bee.getId()) == bee;
     }
 
     private static long secondsToNanos(double seconds) {

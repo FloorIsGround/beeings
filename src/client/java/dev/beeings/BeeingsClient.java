@@ -8,9 +8,8 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.entity.passive.BeeEntity;
-
+import net.minecraft.client.Minecraft;
+import net.minecraft.world.entity.animal.bee.Bee;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
@@ -19,7 +18,7 @@ import java.util.concurrent.TimeUnit;
 public final class BeeingsClient implements ClientModInitializer {
     private static volatile BeeBrain brain;
     private static BeeScheduler scheduler;
-    private static final Map<BeeEntity, ServerReaction> reactions = new WeakHashMap<>();
+    private static final Map<Bee, ServerReaction> reactions = new WeakHashMap<>();
     private static boolean receivedServerReaction;
 
     /** Installs the brain used by future client fallback requests. */
@@ -31,7 +30,7 @@ public final class BeeingsClient implements ClientModInitializer {
         return brain;
     }
 
-    public static BeeBubble bubbleFor(BeeEntity bee) {
+    public static BeeBubble bubbleFor(Bee bee) {
         if (serverAuthoritative()) {
             ServerReaction response = reactions.get(bee);
             return response == null || !bee.isAlive() || bee.isInvisible() || response.bubble.expired(System.nanoTime())
@@ -40,17 +39,17 @@ public final class BeeingsClient implements ClientModInitializer {
         return scheduler == null ? null : scheduler.bubbleFor(bee);
     }
 
-    public static float spinYaw(BeeEntity bee, float tickProgress) {
+    public static float spinYaw(Bee bee, float tickProgress) {
         ServerReaction response = reactions.get(bee);
         if (response == null || response.spinTicks == 0) return 0;
-        float elapsed = bee.age - response.startAge + tickProgress;
+        float elapsed = bee.tickCount - response.startAge + tickProgress;
         if (elapsed >= response.spinTicks) return 0;
         int turns = Math.max(1, response.spinTicks / 15);
         return 360 * turns * elapsed / response.spinTicks;
     }
 
     static boolean serverAuthoritative() {
-        return receivedServerReaction || MinecraftClient.getInstance().getNetworkHandler() != null
+        return receivedServerReaction || Minecraft.getInstance().getConnection() != null
                 && ClientPlayNetworking.canSend(BeePayloads.Hello.ID);
     }
 
@@ -71,12 +70,12 @@ public final class BeeingsClient implements ClientModInitializer {
         });
         ClientPlayNetworking.registerGlobalReceiver(BeePayloads.Bubble.ID, (payload, context) -> {
             receivedServerReaction = true;
-            if (!config.enabled || context.client().world == null
-                    || !(context.client().world.getEntityById(payload.entityId()) instanceof BeeEntity bee)) return;
+            if (!config.enabled || context.client().level == null
+                    || !(context.client().level.getEntity(payload.entityId()) instanceof Bee bee)) return;
             BeeReply reply = new BeeReply(payload.mood(), payload.high(), payload.text());
             long duration = (long) (config.bubbleDurationSeconds * TimeUnit.SECONDS.toNanos(1));
-            BeeBubble bubble = BeeBubble.create(reply, context.client().textRenderer, duration, config.radius * config.radius);
-            reactions.put(bee, new ServerReaction(bubble, bee.age, Math.clamp(payload.spinTicks(), 0, 160)));
+            BeeBubble bubble = BeeBubble.create(reply, context.client().font, duration, config.radius * config.radius);
+            reactions.put(bee, new ServerReaction(bubble, bee.tickCount, Math.clamp(payload.spinTicks(), 0, 160)));
         });
     }
 

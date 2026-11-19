@@ -14,18 +14,18 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PlayerLookup;
 import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.block.Blocks;
-import net.minecraft.entity.EntityType;
-import net.minecraft.entity.SpawnReason;
-import net.minecraft.entity.passive.BeeEntity;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.world.ServerWorld;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Box;
-import net.minecraft.server.network.ChunkFilter;
-import net.minecraft.util.math.ChunkPos;
-import net.minecraft.world.Heightmap;
-import net.minecraft.world.rule.GameRules;
+import net.minecraft.server.level.ChunkTrackingView;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.animal.bee.Bee;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.phys.AABB;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,7 +55,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
 
     private LoadtestArgs args;
     private MinecraftServer server;
-    private ServerWorld world;
+    private ServerLevel world;
     private int surfaceY;
     private BlockPos center;
     private final List<ChunkPos> wantedChunks = new ArrayList<>();
@@ -83,7 +83,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
 
     private void begin(MinecraftServer started) {
         server = started;
-        world = server.getOverworld();
+        world = server.overworld();
         String name = System.getProperty("beeings.loadtest.name", "adhoc");
         LOGGER.info("Beeings load test '{}' starting: {}", name, args.describe());
         Object reactions = LoadtestBeeingsServerAccessor.beeings$loadtest$servers().get(server);
@@ -91,15 +91,15 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
             LoadtestCounters.bindToRunningServer(reactions);
         }
 
-        world.getGameRules().setValue(GameRules.DO_MOB_SPAWNING, false, server);
-        world.getGameRules().setValue(GameRules.ADVANCE_WEATHER, false, server);
-        world.getGameRules().setValue(GameRules.ADVANCE_TIME, false, server);
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        world.getGameRules().set(GameRules.ADVANCE_WEATHER, false, server);
+        world.getGameRules().set(GameRules.ADVANCE_TIME, false, server);
         // 1000 bees in the 11x11 farm otherwise die to cramming, so on/off runs would compare different bee counts.
-        world.getGameRules().setValue(GameRules.MAX_ENTITY_CRAMMING, 0, server);
-        world.setTimeOfDay(6000L); // noon: no night or rain events before the rain scenario
+        world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 0, server);
+        world.setDayTime(6000L); // noon: no night or rain events before the rain scenario
 
-        center = world.getSpawnPoint().getPos();
-        surfaceY = world.getTopY(Heightmap.Type.MOTION_BLOCKING, center.getX(), center.getZ());
+        center = world.getRespawnData().pos();
+        surfaceY = world.getHeight(Heightmap.Types.MOTION_BLOCKING, center.getX(), center.getZ());
         int side = Math.max(1, (int) Math.ceil(Math.sqrt(Math.max(1, args.bees))));
         int radiusChunks = args.layout.equals("spread")
                 ? (int) Math.ceil(side * SPREAD_SPACING / 32.0) + 1
@@ -133,15 +133,15 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
      */
     private void driveFakePlayers() {
         for (FakePlayer player : players) {
-            var sender = player.networkHandler.chunkDataSender;
-            sender.sendChunkBatches(player);
-            sender.onAcknowledgeChunks(64.0f);
+            var sender = player.connection.chunkSender;
+            sender.sendNextChunks(player);
+            sender.onChunkBatchReceivedByClient(64.0f);
         }
     }
 
     private void setupTick() {
         for (ChunkPos chunk : wantedChunks) {
-            if (!world.getChunkManager().isChunkLoaded(chunk.x, chunk.z)) {
+            if (!world.getChunkSource().hasChunk(chunk.x, chunk.z)) {
                 if (phaseTicks <= SETUP_TIMEOUT_TICKS) {
                     return;
                 }
@@ -166,12 +166,12 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
         LoadtestCounters.resetWindow();
         msptNanos.clear();
         stateSamples.clear();
-        if (args.rain) world.setWeather(0, 60000, true, false);
+        if (args.rain) world.setWeatherParameters(0, 60000, true, false);
         if (args.jfr) {
             recording = Recording.start(FabricLoader.getInstance().getGameDir().resolve("loadtest.jfr"));
         }
         LOGGER.info("Window starts: {} bees, {} fake players (world players: {}), first bee tracked by {} players",
-                countBees(), players.size(), world.getPlayers().size(), playersTrackingFirstBee());
+                countBees(), players.size(), world.players().size(), playersTrackingFirstBee());
         phase = Phase.WINDOW;
         phaseTicks = 0;
     }
@@ -179,17 +179,17 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
     private void windowTick() {
         movePlayers();
         if (phaseTicks % 100 == 0) {
-            for (long value : server.getTickTimes()) {
+            for (long value : server.getTickTimesNanos()) {
                 if (value > 0) msptNanos.add(value);
             }
         }
         if (phaseTicks % 20 == 0) {
-            averageTickTimeMs.add((long) server.getAverageTickTime());
+            averageTickTimeMs.add((long) server.getCurrentSmoothedTickTime());
             Object reactions = LoadtestBeeingsServerAccessor.beeings$loadtest$servers().get(server);
             if (reactions != null) {
                 try {
                     stateSamples.add(sampler.sample(((LoadtestBeeReactionsAccessor) reactions)
-                            .beeings$loadtest$states(), world.getTime()));
+                            .beeings$loadtest$states(), world.getGameTime()));
                 } catch (ReflectiveOperationException e) {
                     LOGGER.warn("State sampling failed", e);
                 }
@@ -207,22 +207,22 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
         } else {
             spawnSpreadBees(args.bees);
         }
-        int viewDistance = server.getPlayerManager().getViewDistance();
+        int viewDistance = server.getPlayerList().getViewDistance();
         for (int i = 0; i < args.players; i++) {
             double angle = 2 * Math.PI * i / Math.max(1, args.players);
             double px = center.getX() + 0.5 + Math.cos(angle) * 2;
             double pz = center.getZ() + 0.5 + Math.sin(angle) * 2;
             FakePlayer player = FakePlayer.get(world, new GameProfile(UUID.randomUUID(), "LoadBot" + i));
-            player.refreshPositionAndAngles(px, surfaceY + 1, pz, 0, 0);
+            player.snapTo(px, surfaceY + 1, pz, 0, 0);
             // Fake players ignore all chunks by default; give them a normal view distance so they
             // track (and can be sent) entity packets like a real client would.
-            player.setChunkFilter(ChunkFilter.cylindrical(player.getChunkPos(), viewDistance));
+            player.setChunkTrackingView(ChunkTrackingView.of(player.chunkPosition(), viewDistance));
             // onPlayerConnected adds the entity itself; spawning it first made it a duplicate that got discarded.
-            world.onPlayerConnected(player);
+            world.addNewPlayer(player);
             players.add(player);
         }
         for (FakePlayer player : players) {
-            world.getChunkManager().chunkLoadingManager.updatePosition(player);
+            world.getChunkSource().chunkMap.move(player);
         }
         // Wrap the configured brain through the public API: times inference, optionally adds GO_TO replies.
         Object reactions = LoadtestBeeingsServerAccessor.beeings$loadtest$servers().get(server);
@@ -236,12 +236,12 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
         }
         if (args.bees > 0) {
             // Warm the lazy model load during warmup: one pig arrival at the centre.
-            var pig = EntityType.PIG.create(world, SpawnReason.COMMAND);
+            var pig = EntityType.PIG.create(world, EntitySpawnReason.COMMAND);
             if (pig != null) {
-                pig.setAiDisabled(true);
-                pig.setPersistent();
-                pig.refreshPositionAndAngles(center.getX() + 0.5, surfaceY + 1, center.getZ() + 0.5, 0, 0);
-                world.spawnEntity(pig);
+                pig.setNoAi(true);
+                pig.setPersistenceRequired();
+                pig.snapTo(center.getX() + 0.5, surfaceY + 1, center.getZ() + 0.5, 0, 0);
+                world.addFreshEntity(pig);
             }
         }
     }
@@ -254,21 +254,21 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
                 for (int y = surfaceY; y <= surfaceY + 5; y++) {
                     boolean wall = x == minX || x == maxX || z == minZ || z == maxZ;
                     if (wall || y == surfaceY + 5) {
-                        world.setBlockState(new BlockPos(x, y, z), Blocks.GLASS.getDefaultState());
+                        world.setBlockAndUpdate(new BlockPos(x, y, z), Blocks.GLASS.defaultBlockState());
                     }
                 }
             }
         }
         for (int[] corner : new int[][] {{-3, -3}, {-3, 3}, {3, -3}, {3, 3}}) {
-            world.setBlockState(new BlockPos(center.getX() + corner[0], surfaceY, center.getZ() + corner[1]),
-                    Blocks.BEEHIVE.getDefaultState());
+            world.setBlockAndUpdate(new BlockPos(center.getX() + corner[0], surfaceY, center.getZ() + corner[1]),
+                    Blocks.BEEHIVE.defaultBlockState());
         }
         for (int i = 0; i < 8; i++) {
             double angle = Math.PI / 4 * i;
-            BlockPos pos = BlockPos.ofFloored(center.getX() + Math.cos(angle) * 4,
+            BlockPos pos = BlockPos.containing(center.getX() + Math.cos(angle) * 4,
                     surfaceY, center.getZ() + Math.sin(angle) * 4);
             if (world.getBlockState(pos).isAir()) {
-                world.setBlockState(pos, Blocks.DANDELION.getDefaultState());
+                world.setBlockAndUpdate(pos, Blocks.DANDELION.defaultBlockState());
             }
         }
     }
@@ -291,10 +291,10 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
             int col = i % side, row = i / side;
             double gx = center.getX() + (col - (side - 1) / 2.0) * SPREAD_SPACING + random.nextDouble(-1.5, 1.5);
             double gz = center.getZ() + (row - (side - 1) / 2.0) * SPREAD_SPACING + random.nextDouble(-1.5, 1.5);
-            int top = world.getTopY(Heightmap.Type.MOTION_BLOCKING, (int) gx, (int) gz);
-            BlockPos flower = new BlockPos((int) gx, top - 1, (int) gz).up();
+            int top = world.getHeight(Heightmap.Types.MOTION_BLOCKING, (int) gx, (int) gz);
+            BlockPos flower = new BlockPos((int) gx, top - 1, (int) gz).above();
             if (world.getBlockState(flower).isAir()) {
-                world.setBlockState(flower, Blocks.DANDELION.getDefaultState());
+                world.setBlockAndUpdate(flower, Blocks.DANDELION.defaultBlockState());
             }
             spawnBee(gx, top + 1, gz);
         }
@@ -302,27 +302,27 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
     }
 
     private void spawnBee(double x, double y, double z) {
-        BeeEntity bee = EntityType.BEE.create(world, SpawnReason.COMMAND);
-        bee.setPersistent();
-        bee.refreshPositionAndAngles(x, y, z, ThreadLocalRandom.current().nextFloat() * 360, 0);
-        world.spawnEntity(bee);
+        Bee bee = EntityType.BEE.create(world, EntitySpawnReason.COMMAND);
+        bee.setPersistenceRequired();
+        bee.snapTo(x, y, z, ThreadLocalRandom.current().nextFloat() * 360, 0);
+        world.addFreshEntity(bee);
     }
 
     private void movePlayers() {
         if (players.isEmpty()) return;
-        double angle = (world.getTime() % 360) * Math.PI / 180;
+        double angle = (world.getGameTime() % 360) * Math.PI / 180;
         double px = center.getX() + 0.5 + Math.cos(angle) * 3.5;
         double pz = center.getZ() + 0.5 + Math.sin(angle) * 3.5;
-        players.get(0).refreshPositionAndAngles(px, surfaceY + 1, pz, 0, 0);
-        world.getChunkManager().chunkLoadingManager.updatePosition(players.get(0));
+        players.get(0).snapTo(px, surfaceY + 1, pz, 0, 0);
+        world.getChunkSource().chunkMap.move(players.get(0));
     }
 
     private int countBees() {
-        return world.getEntitiesByClass(BeeEntity.class, Box.enclosing(center, center).expand(256), b -> true).size();
+        return world.getEntitiesOfClass(Bee.class, AABB.encapsulatingFullBlocks(center, center).inflate(256), b -> true).size();
     }
 
     private int playersTrackingFirstBee() {
-        return world.getEntitiesByClass(BeeEntity.class, Box.enclosing(center, center).expand(16), b -> true)
+        return world.getEntitiesOfClass(Bee.class, AABB.encapsulatingFullBlocks(center, center).inflate(16), b -> true)
                 .stream().findFirst().map(bee -> PlayerLookup.tracking(bee).size()).orElse(0);
     }
 
@@ -342,7 +342,7 @@ public final class BeeingsLoadTest implements DedicatedServerModInitializer {
         }
         Path out = writeResults(reason);
         LOGGER.info("Beeings load test finished ({}); results at {}", reason, out);
-        server.stop(false);
+        server.halt(false);
     }
 
     private void onStopping(MinecraftServer stopping) {
