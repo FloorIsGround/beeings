@@ -1,17 +1,13 @@
 {
   "schemaVersion": 1,
-  "id": "beeings-loadtest",
+  "id": "beeings_loadtest",
   "version": "0.1.0",
   "name": "Beeings Load Test",
   "description": "Headless dedicated-server load harness for Beeings. Measurement only; never shipped.",
   "environment": "server",
-  "entrypoints": {
-    "server": ["dev.beeings.loadtest.BeeingsLoadTest"]
-  },
   "mixins": ["beeings-loadtest.mixins.json"],
   "depends": {
     "fabricloader": ">=0.20.0",
-    "beeings": "*",
-    "fabric-api": "*"
+    "beeings": "*"
   }
 }

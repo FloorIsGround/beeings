@@ -53,15 +53,15 @@ if (primary) {
 
     // ---- Beeings load-test harness (measurement only; never shipped). See loadtest/README.md. ----
     val loadtest = sourceSets.create("loadtest") {
-        java.srcDir(rootProject.file("loadtest/java"))
-        resources.srcDir(rootProject.file("loadtest/resources"))
+        java.srcDirs(rootProject.file("loadtest/java"))
+        resources.srcDirs(rootProject.file("loadtest/resources"), rootProject.file("loadtest/fabric/resources"))
         compileClasspath += sourceSets.main.get().compileClasspath + sourceSets.main.get().output
         runtimeClasspath += sourceSets.main.get().runtimeClasspath + sourceSets.main.get().output
     }
     loom {
         mods {
             register("beeings") { sourceSet(sourceSets.main.get()) }
-            register("beeings-loadtest") { sourceSet(loadtest) }
+            register("beeings_loadtest") { sourceSet(loadtest) }
         }
         runs {
             register("serverLoadTest") {

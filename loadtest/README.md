@@ -1,8 +1,8 @@
 # Beeings load-test harness
 
-Headless dedicated-server measurement harness for the Beeings mod. It never ships with the
-mod (`loadtest` is its own Gradle source set and its own `beeings-loadtest` Fabric mod that
-exists only on the dev classpath) and it does not change mod behaviour: all mod-side hooks
+Headless dedicated-server measurement harness for the Beeings mod, on Fabric, NeoForge and Forge
+(1.21.11 targets). It never ships with the mod (`loadtest` is its own Gradle source set and its own
+`beeings_loadtest` mod that exists only on the dev classpath) and it does not change mod behaviour: all mod-side hooks
 are read-only loadtest mixins (counters, accessors) plus the public
 `BeeingsServer.setBrain` API used to wrap the brain in a timer.
 
@@ -13,12 +13,18 @@ are read-only loadtest mixins (counters, accessors) plus the public
   `BeePayloads.Bubble` construction, accessors for `BeeingsServer.SERVERS` and
   `BeeReactions.brain/states`, and submit/finish detection at the public
   `BeeingsServer.tick` boundary (watches `State.inFlight` transitions).
-- `java/dev/beeings/loadtest/` — the driver mod entrypoint
-  (`BeeingsLoadTest`), scenario args, timing brain wrapper, state sampler, results writer.
-- `resources/fabric.mod.json`, `resources/beeings-loadtest.mixins.json` — the loadtest mod.
+- `java/dev/beeings/loadtest/` — the driver (`BeeingsLoadTest`), the vanilla fake player
+  (`LoadBot`), scenario args, timing brain wrapper, state sampler, results writer. No loader API:
+  `LoadtestServerMixin` on `MinecraftServer.tickServer`/`stopServer` drives it, so every loader runs
+  the same code.
+- `resources/beeings-loadtest.mixins.json` — the harness mixins (shared).
+- `fabric/`, `neoforge/`, `forge/` — only the mod descriptor per loader (plus an empty `@Mod`
+  class on NeoForge and Forge).
 - `template/server.properties`, `template/eula.txt` — fresh run dir per scenario.
 - `run-all.sh` — the scenario matrix driver (see below).
-- `aggregate.py` — turns `results/*.json` into the markdown results table.
+- `aggregate.py` — turns `results/<loader>/*.json` into the markdown results table
+  (`--results-dir`). Files directly in `results/` are the older Fabric-only runs from before the
+  multi-loader port.
 - `analyze-jfr.py` — top hot methods from a recorded `.jfr` profile.
 
 ## Running
@@ -27,7 +33,12 @@ are read-only loadtest mixins (counters, accessors) plus the public
 export JAVA_HOME=$HOME/.jdks/jdk-25.0.5.1+2   # Gradle runs on Java 25+; the mod still builds for Java 21
 ./loadtest/run-all.sh            # full matrix (~2 h, 28 server runs)
 ./loadtest/run-all.sh quick      # 200-bee smoke (three runs, ~4 min)
+LOADER=neoforge ./loadtest/run-all.sh compare   # cross-loader set (six runs, ~10 min); fabric|neoforge|forge
 ```
+
+Every loader has a `:1.21.11-<loader>:runServerLoadTest` task. On Forge it is an alias: ForgeGradle 7
+only launches runs named like its own configs, so the `server` run switches to load-test mode
+(run dir, harness mod and mixins, scenario properties) when `runServerLoadTest` is requested.
 
 A single scenario:
 
@@ -37,7 +48,7 @@ cp loadtest/template/server.properties loadtest/template/eula.txt run/loadtest/
 cat > run/loadtest/config/beeings.json <<'EOF'
 { "enabled": true, "model": "12m", "maxQueuedJobs": 2, "radius": 16.0, "cooldownSeconds": 6.0 }
 EOF
-./gradlew :1.21.11-fabric:runServerLoadTest -Ploadtest.name=myrun \
+./gradlew :1.21.11-fabric:runServerLoadTest -Ploadtest.name=myrun \   # or -neoforge / -forge
     -Ploadtest.args="bees=200,layout=dense,players=2,model=12m,actions=0,rain=0,jfr=0"
 # results: run/loadtest/results.json (+ run/loadtest/loadtest.jfr with jfr=1)
 ```
@@ -67,7 +78,10 @@ profile, `warmup=T`, `window=T` in ticks (default 400/1200 = 20 s/60 s).
 
 ## Caveats
 
-- Fake players (Fabric API `FakePlayer`) need help to behave like connected clients: the
+- Fake players are `LoadBot`, a plain `ServerPlayer` with a channel-less connection that drops every
+  packet and no per-tick update, the same on every loader (it mirrors Fabric API's `FakePlayer`, which
+  the older Fabric-only results used). Beeings treats bots like vanilla clients: the harness wraps the
+  loader platform so "can send?" is false for them. They need help to behave like connected clients: the
   harness gives them a cylindrical chunk filter and drives their chunk-batch
   acknowledgement manually (`ChunkDataSender.sendChunkBatches` + `onAcknowledgeChunks`).
   Their network handler discards all packets, so bubble *wire encoding* for a real client
