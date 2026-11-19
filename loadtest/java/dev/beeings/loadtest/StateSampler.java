@@ -1,9 +1,8 @@
 package dev.beeings.loadtest;
 
-import net.minecraft.entity.passive.BeeEntity;
-
 import java.lang.reflect.Field;
 import java.util.Map;
+import net.minecraft.world.entity.animal.bee.Bee;
 
 /**
  * Samples Beeings's per-bee state (the private State objects inside BeeReactions) once per second.
@@ -22,7 +21,7 @@ public final class StateSampler {
         public int inFlight;
     }
 
-    public Snapshot sample(Map<BeeEntity, Object> states, long nowTicks) throws ReflectiveOperationException {
+    public Snapshot sample(Map<Bee, Object> states, long nowTicks) throws ReflectiveOperationException {
         Snapshot snapshot = new Snapshot();
         for (Object state : states.values()) {
             snapshot.tracked++;

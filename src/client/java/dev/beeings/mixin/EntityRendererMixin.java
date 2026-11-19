@@ -1,13 +1,13 @@
 package dev.beeings.mixin;
 
+import com.mojang.blaze3d.vertex.PoseStack;
 import dev.beeings.BeeBubble;
-import net.minecraft.client.font.TextRenderer;
-import net.minecraft.client.render.command.OrderedRenderCommandQueue;
-import net.minecraft.client.render.entity.EntityRenderer;
-import net.minecraft.client.render.entity.state.BeeEntityRenderState;
-import net.minecraft.client.render.entity.state.EntityRenderState;
-import net.minecraft.client.render.state.CameraRenderState;
-import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.entity.EntityRenderer;
+import net.minecraft.client.renderer.entity.state.BeeRenderState;
+import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.client.renderer.state.CameraRenderState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -17,15 +17,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(EntityRenderer.class)
 abstract class EntityRendererMixin {
     @Shadow
-    public abstract TextRenderer getTextRenderer();
+    public abstract Font getFont();
 
-    @Inject(method = "render", at = @At("TAIL"))
-    private void beeings$renderBubble(EntityRenderState state, MatrixStack matrices,
-                                      OrderedRenderCommandQueue queue, CameraRenderState camera, CallbackInfo ci) {
-        if (state instanceof BeeEntityRenderState) {
+    @Inject(method = "submit", at = @At("TAIL"))
+    private void beeings$renderBubble(EntityRenderState state, PoseStack matrices,
+                                      SubmitNodeCollector queue, CameraRenderState camera, CallbackInfo ci) {
+        if (state instanceof BeeRenderState) {
             BeeBubble bubble = state.getData(BeeBubble.KEY);
             if (bubble != null) {
-                bubble.submit(state, getTextRenderer(), matrices, queue, camera);
+                bubble.submit(state, getFont(), matrices, queue, camera);
             }
         }
     }

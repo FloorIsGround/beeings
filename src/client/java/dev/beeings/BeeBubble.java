@@ -1,22 +1,21 @@
 package dev.beeings;
 
+import com.mojang.blaze3d.vertex.PoseStack;
 import dev.beeings.brain.BeeReply;
 import net.fabricmc.fabric.api.client.rendering.v1.RenderStateDataKey;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.font.TextRenderer;
-import net.minecraft.client.render.LightmapTextureManager;
-import net.minecraft.client.render.command.OrderedRenderCommandQueue;
-import net.minecraft.client.render.entity.state.EntityRenderState;
-import net.minecraft.client.render.state.CameraRenderState;
-import net.minecraft.client.util.math.MatrixStack;
-import net.minecraft.text.OrderedText;
-import net.minecraft.text.Text;
-
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.renderer.LightTexture;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.client.renderer.state.CameraRenderState;
+import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-public record BeeBubble(List<OrderedText> lines, int rgb, long start, long duration, double radiusSquared) {
+public record BeeBubble(List<FormattedCharSequence> lines, int rgb, long start, long duration, double radiusSquared) {
     public static final RenderStateDataKey<BeeBubble> KEY = RenderStateDataKey.create(() -> "beeings:bubble");
 
     /** How bubbles are drawn; read at render time, so a change applies to bubbles already showing. */
@@ -38,15 +37,15 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
      *  at night and in caves without glowing brighter than the bee itself. */
     private static final int OUTLINE_MIN_LIGHT = 9;
 
-    static BeeBubble create(BeeReply reply, TextRenderer font, long duration, double radiusSquared) {
+    static BeeBubble create(BeeReply reply, Font font, long duration, double radiusSquared) {
         // A mood symbol in front of the text, so the mood reads without relying on colour alone.
         String glyph = symbol(reply.mood());
         String text = glyph == null ? reply.text() : reply.text().isEmpty() ? glyph : glyph + " " + reply.text();
-        List<OrderedText> wrapped = font.wrapLines(Text.literal(text), 125);
-        List<OrderedText> lines = wrapped;
+        List<FormattedCharSequence> wrapped = font.split(Component.literal(text), 125);
+        List<FormattedCharSequence> lines = wrapped;
         if (wrapped.size() > 3) {
             lines = new ArrayList<>(wrapped.subList(0, 3));
-            lines.set(2, OrderedText.concat(lines.get(2), Text.literal("…").asOrderedText()));
+            lines.set(2, FormattedCharSequence.composite(lines.get(2), Component.literal("…").getVisualOrderText()));
         }
         int color = switch (reply.mood()) {
             case "happy" -> reply.high() ? 0xFFDB73 : 0xFFEBB0;
@@ -84,10 +83,10 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
         return now - start >= duration;
     }
 
-    public void submit(EntityRenderState state, TextRenderer font, MatrixStack matrices,
-                       OrderedRenderCommandQueue queue, CameraRenderState camera) {
-        if (state.invisible || state.squaredDistanceToCamera > radiusSquared
-                || hideWithHud && MinecraftClient.getInstance().options.hudHidden) {
+    public void submit(EntityRenderState state, Font font, PoseStack matrices,
+                       SubmitNodeCollector queue, CameraRenderState camera) {
+        if (state.isInvisible || state.distanceToCameraSq > radiusSquared
+                || hideWithHud && Minecraft.getInstance().options.hideGui) {
             return;
         }
         long remaining = duration - (System.nanoTime() - start);
@@ -101,24 +100,24 @@ public record BeeBubble(List<OrderedText> lines, int rgb, long start, long durat
         boolean outlined = style == Style.OUTLINE;
         int background = outlined ? 0 : (Math.round(155 * opacity) << 24) | 0x18130E;
         int outline = outlined ? (alpha << 24) | darken(rgb) : 0;
-        int light = outlined ? LightmapTextureManager.applyEmission(state.light, OUTLINE_MIN_LIGHT) : state.light;
+        int light = outlined ? LightTexture.lightCoordsWithEmission(state.lightCoords, OUTLINE_MIN_LIGHT) : state.lightCoords;
         // Close above the bee so it's clear who is talking; above the name tag when one is shown.
-        double height = state.height + 0.15;
-        if (state.displayName != null && state.nameLabelPos != null) {
-            height = Math.max(height, state.nameLabelPos.y + 0.84);
+        double height = state.boundingBoxHeight + 0.15;
+        if (state.nameTag != null && state.nameTagAttachment != null) {
+            height = Math.max(height, state.nameTagAttachment.y + 0.84);
         }
 
-        matrices.push();
+        matrices.pushPose();
         matrices.translate(0, height, 0);
-        matrices.multiply(camera.orientation);
+        matrices.mulPose(camera.orientation);
         matrices.scale(0.025F, -0.025F, 0.025F);
-        int lineHeight = font.fontHeight + 1;
+        int lineHeight = font.lineHeight + 1;
         int y = -lines.size() * lineHeight;
-        for (OrderedText line : lines) {
-            queue.submitText(matrices, -font.getWidth(line) / 2.0F, y, line, false,
-                    TextRenderer.TextLayerType.NORMAL, light, foreground, background, outline);
+        for (FormattedCharSequence line : lines) {
+            queue.submitText(matrices, -font.width(line) / 2.0F, y, line, false,
+                    Font.DisplayMode.NORMAL, light, foreground, background, outline);
             y += lineHeight;
         }
-        matrices.pop();
+        matrices.popPose();
     }
 }

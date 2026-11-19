@@ -8,19 +8,18 @@ import dev.beeings.mind.BeeMind;
 import dev.beeings.network.BeePayloads;
 import net.fabricmc.fabric.api.networking.v1.PlayerLookup;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
-import net.minecraft.block.Block;
-import net.minecraft.entity.LivingEntity;
-import net.minecraft.entity.mob.Monster;
-import net.minecraft.entity.passive.BeeEntity;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.item.ItemStack;
-import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.network.ServerPlayerEntity;
-import net.minecraft.server.world.ServerWorld;
-import net.minecraft.util.math.Box;
-import net.minecraft.util.math.Vec3d;
-
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.animal.bee.Bee;
+import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -69,9 +68,9 @@ final class BeeReactions implements AutoCloseable {
 
     private final MinecraftServer server;
     private final BeeingsConfig config;
-    private final WeakHashMap<BeeEntity, State> states = new WeakHashMap<>();
+    private final WeakHashMap<Bee, State> states = new WeakHashMap<>();
     /** Bees swept recently (near some player): the only ones dispatch looks at. */
-    private final Set<BeeEntity> active = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<Bee> active = Collections.newSetFromMap(new IdentityHashMap<>());
     /** Per player: ticks at which the bubbles recently started around them expire. */
     private final Map<UUID, ArrayDeque<Long>> screens = new HashMap<>();
     private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
@@ -91,58 +90,58 @@ final class BeeReactions implements AutoCloseable {
         this.brain = config.createBrain();
     }
 
-    void nearby(ServerWorld world, Vec3d origin, Kind kind, LivingEntity actor, Block block) {
+    void nearby(ServerLevel world, Vec3 origin, Kind kind, LivingEntity actor, Block block) {
         if (!config.enabled) return;
         double radius = config.radius;
         var event = new Observation(describe(kind, actor, block == null ? null : block.getName().getString()),
-                actor == null ? null : actor.getUuid(), origin, radius, world.getTime());
-        Box area = new Box(origin, origin).expand(radius);
-        world.getEntitiesByClass(BeeEntity.class, area, bee -> bee.isAlive()
-                        && bee.squaredDistanceTo(origin) <= radius * radius)
-                .stream().sorted(Comparator.comparingDouble(bee -> bee.squaredDistanceTo(origin)))
+                actor == null ? null : actor.getUUID(), origin, radius, world.getGameTime());
+        AABB area = new AABB(origin, origin).inflate(radius);
+        world.getEntitiesOfClass(Bee.class, area, bee -> bee.isAlive()
+                        && bee.distanceToSqr(origin) <= radius * radius)
+                .stream().sorted(Comparator.comparingDouble(bee -> bee.distanceToSqr(origin)))
                 .limit(BEES_PER_EVENT).forEach(bee -> state(bee).remember(event));
     }
 
     /** Once per world tick. */
-    void tick(ServerWorld world) {
+    void tick(ServerLevel world) {
         if (!config.enabled || closed) return;
-        if (server.getTicks() != lastAccrualTick) {
-            lastAccrualTick = server.getTicks();
+        if (server.getTickCount() != lastAccrualTick) {
+            lastAccrualTick = server.getTickCount();
             double rate = config.repliesPerSecond();
             tokens = Math.min(Math.max(1, rate), tokens + rate / 20);
         }
-        List<ServerPlayerEntity> players = world.getPlayers(player -> player.isAlive() && !player.isSpectator());
-        long now = world.getTime();
+        List<ServerPlayer> players = world.getPlayers(player -> player.isAlive() && !player.isSpectator());
+        long now = world.getGameTime();
         if (players.isEmpty()) {
-            active.removeIf(bee -> bee.getEntityWorld() == world);
+            active.removeIf(bee -> bee.level() == world);
             return;
         }
-        for (ServerPlayerEntity player : players) {
+        for (ServerPlayer player : players) {
             if (Math.floorMod(now + player.getId(), SWEEP_INTERVAL) == 0) sweep(world, player, now);
         }
         dispatch(world, players, now);
     }
 
-    private State state(BeeEntity bee) {
+    private State state(Bee bee) {
         return states.computeIfAbsent(bee, ignored -> new State());
     }
 
-    private void sweep(ServerWorld world, ServerPlayerEntity player, long now) {
+    private void sweep(ServerLevel world, ServerPlayer player, long now) {
         double range = config.playerRange;
-        Box area = player.getBoundingBox().expand(range);
+        AABB area = player.getBoundingBox().inflate(range);
         // Bees a little past the player's range still count as company for bees at the edge.
-        List<BeeEntity> bees = world.getEntitiesByClass(BeeEntity.class, area.expand(LONELY_RANGE), BeeEntity::isAlive);
+        List<Bee> bees = world.getEntitiesOfClass(Bee.class, area.inflate(LONELY_RANGE), Bee::isAlive);
         if (bees.isEmpty()) return;
         // Other bees are not "creatures" to a bee: in a farm they are always there, and matching them is what
         // made the old per-bee scan quadratic. Social reactions to other bees use the bee grid instead.
-        List<LivingEntity> creatures = world.getEntitiesByClass(LivingEntity.class, area.expand(CREATURE_RANGE),
-                entity -> !(entity instanceof BeeEntity) && entity.isAlive() && !entity.isSpectator());
-        SpatialGrid<BeeEntity> beeGrid = new SpatialGrid<>(CROWD_RANGE, bees);
+        List<LivingEntity> creatures = world.getEntitiesOfClass(LivingEntity.class, area.inflate(CREATURE_RANGE),
+                entity -> !(entity instanceof Bee) && entity.isAlive() && !entity.isSpectator());
+        SpatialGrid<Bee> beeGrid = new SpatialGrid<>(CROWD_RANGE, bees);
         SpatialGrid<LivingEntity> creatureGrid = creatures.isEmpty() ? null : new SpatialGrid<>(CREATURE_RANGE, creatures);
-        long dayTime = Math.floorMod(world.getTimeOfDay(), 24000L);
-        boolean night = !world.getDimension().hasFixedTime() && dayTime >= 13000 && dayTime < 23000;
-        for (BeeEntity bee : bees) {
-            if (bee.squaredDistanceTo(player) > range * range) continue;
+        long dayTime = Math.floorMod(world.getDayTime(), 24000L);
+        boolean night = !world.dimensionType().hasFixedTime() && dayTime >= 13000 && dayTime < 23000;
+        for (Bee bee : bees) {
+            if (bee.distanceToSqr(player) > range * range) continue;
             State state = state(bee);
             if (now - state.seen < SWEEP_INTERVAL) continue; // already swept via another player
             state.seen = now;
@@ -152,19 +151,19 @@ final class BeeReactions implements AutoCloseable {
         }
     }
 
-    private void observe(ServerWorld world, BeeEntity bee, State state, SpatialGrid<LivingEntity> creatures,
+    private void observe(ServerLevel world, Bee bee, State state, SpatialGrid<LivingEntity> creatures,
                          boolean night, long now) {
-        boolean rain = world.hasRain(bee.getBlockPos());
+        boolean rain = world.isRainingAt(bee.blockPosition());
         Set<UUID> nearby = new HashSet<>();
         if (creatures != null) creatures.forEachNear(bee, CREATURE_RANGE, (actor, distance) -> {
-            nearby.add(actor.getUuid());
-            if (!state.nearby.contains(actor.getUuid())) state.arrivals.add(actor.getUuid());
-            if (actor instanceof PlayerEntity player && distance <= FLOWER_RANGE * FLOWER_RANGE) {
-                ItemStack flower = player.getMainHandStack();
-                if (!flower.isIn(ItemTags.FLOWERS)) flower = player.getOffHandStack();
-                if (flower.isIn(ItemTags.FLOWERS)) {
-                    state.remember(new Observation(describe(Kind.FLOWER_OFFERED, player, flower.getName().getString()),
-                            player.getUuid(), null, FLOWER_RANGE, now));
+            nearby.add(actor.getUUID());
+            if (!state.nearby.contains(actor.getUUID())) state.arrivals.add(actor.getUUID());
+            if (actor instanceof Player player && distance <= FLOWER_RANGE * FLOWER_RANGE) {
+                ItemStack flower = player.getMainHandItem();
+                if (!flower.is(ItemTags.FLOWERS)) flower = player.getOffhandItem();
+                if (flower.is(ItemTags.FLOWERS)) {
+                    state.remember(new Observation(describe(Kind.FLOWER_OFFERED, player, flower.getHoverName().getString()),
+                            player.getUUID(), null, FLOWER_RANGE, now));
                 }
             }
             return true;
@@ -184,9 +183,9 @@ final class BeeReactions implements AutoCloseable {
      * idle remarks become crowd (content) or lonely (sad) remarks, and two bees that newly meet outside a crowd
      * both get a meeting event about each other.
      */
-    private void socialise(BeeEntity bee, State state, SpatialGrid<BeeEntity> bees, long now) {
+    private void socialise(Bee bee, State state, SpatialGrid<Bee> bees, long now) {
         int[] company = {0};
-        BeeEntity[] close = {null};
+        Bee[] close = {null};
         bees.forEachNear(bee, CROWD_RANGE, (other, distance) -> {
             company[0]++;
             if (close[0] == null && distance <= MEET_RANGE * MEET_RANGE) close[0] = other;
@@ -197,11 +196,11 @@ final class BeeReactions implements AutoCloseable {
         if (company[0] > 0 || bees.anyNear(bee, LONELY_RANGE, other -> true)) state.lastCompany = now;
         boolean lonely = now - Math.max(state.lastCompany, state.firstSeen) >= LONELY_TICKS;
 
-        BeeEntity other = close[0];
+        Bee other = close[0];
         if (!crowded && other != null && now - state.firstSeen >= SWEEP_INTERVAL
-                && !(other.getUuid().equals(state.metWith) && now - state.metAt < MEET_COOLDOWN)) {
+                && !(other.getUUID().equals(state.metWith) && now - state.metAt < MEET_COOLDOWN)) {
             State otherState = state(other);
-            if (!(bee.getUuid().equals(otherState.metWith) && now - otherState.metAt < MEET_COOLDOWN)) {
+            if (!(bee.getUUID().equals(otherState.metWith) && now - otherState.metAt < MEET_COOLDOWN)) {
                 meet(bee, state, other, now);
                 meet(other, otherState, bee, now);
             }
@@ -212,28 +211,28 @@ final class BeeReactions implements AutoCloseable {
         }
     }
 
-    private static void meet(BeeEntity bee, State state, BeeEntity other, long now) {
-        state.metWith = other.getUuid();
+    private static void meet(Bee bee, State state, Bee other, long now) {
+        state.metWith = other.getUUID();
         state.metAt = now;
-        state.remember(new Observation(describe(Kind.BEE_MET, other, null), other.getUuid(), null, CREATURE_RANGE, now));
+        state.remember(new Observation(describe(Kind.BEE_MET, other, null), other.getUUID(), null, CREATURE_RANGE, now));
     }
 
     /** Spend the reply budget on the most deserving bees near players. */
-    private void dispatch(ServerWorld world, List<ServerPlayerEntity> players, long now) {
+    private void dispatch(ServerLevel world, List<ServerPlayer> players, long now) {
         int slots = Math.min((int) tokens, config.jobLimit() - inFlight);
         if (slots <= 0) return;
         List<Candidate> candidates = new ArrayList<>();
-        for (Iterator<BeeEntity> iterator = active.iterator(); iterator.hasNext();) {
-            BeeEntity bee = iterator.next();
+        for (Iterator<Bee> iterator = active.iterator(); iterator.hasNext();) {
+            Bee bee = iterator.next();
             State state = states.get(bee);
             if (state == null || bee.isRemoved() || now - state.seen > ACTIVE_TICKS) {
                 iterator.remove();
                 continue;
             }
-            if (bee.getEntityWorld() != world || state.inFlight || now < state.nextAllowed) continue;
+            if (bee.level() != world || state.inFlight || now < state.nextAllowed) continue;
             if (state.pending != null && now - state.pending.time > EVENT_LIFETIME) state.pending = null;
             // An angry bee doesn't chatter: only things that happen to it get a (grumpy) answer until it calms down.
-            if (bee.hasAngerTime() && (state.pending == null || state.pending.ambient())) continue;
+            if (bee.isAngry() && (state.pending == null || state.pending.ambient())) continue;
             boolean ambientReady = now >= state.nextAmbient;
             int priority;
             if (state.pending != null && (!state.pending.ambient() || ambientReady)) {
@@ -243,10 +242,10 @@ final class BeeReactions implements AutoCloseable {
             } else {
                 continue;
             }
-            ServerPlayerEntity nearest = null;
+            ServerPlayer nearest = null;
             double nearestDistance = Double.MAX_VALUE;
-            for (ServerPlayerEntity player : players) {
-                double distance = bee.squaredDistanceTo(player);
+            for (ServerPlayer player : players) {
+                double distance = bee.distanceToSqr(player);
                 if (distance < nearestDistance) {
                     nearest = player;
                     nearestDistance = distance;
@@ -285,11 +284,11 @@ final class BeeReactions implements AutoCloseable {
     }
 
     /** Two bees that met answer together: the other one goes out with the first, even if it costs one extra slot. */
-    private boolean submitPartner(ServerWorld world, BeeEntity bee, Observation observation, long now) {
-        if (!(world.getEntity(observation.actor) instanceof BeeEntity partner)) return false;
+    private boolean submitPartner(ServerLevel world, Bee bee, Observation observation, long now) {
+        if (!(world.getEntity(observation.actor) instanceof Bee partner)) return false;
         State state = states.get(partner);
         if (state == null || state.inFlight || state.pending == null || state.pending.event.kind() != Kind.BEE_MET
-                || !bee.getUuid().equals(state.pending.actor)) return false;
+                || !bee.getUUID().equals(state.pending.actor)) return false;
         Observation meeting = state.pending;
         state.pending = null;
         if (!valid(world, partner, meeting)) return false;
@@ -298,25 +297,25 @@ final class BeeReactions implements AutoCloseable {
         return true;
     }
 
-    private void onScreen(ServerPlayerEntity player, long now, int added) {
-        ArrayDeque<Long> screen = screens.computeIfAbsent(player.getUuid(), ignored -> new ArrayDeque<>());
+    private void onScreen(ServerPlayer player, long now, int added) {
+        ArrayDeque<Long> screen = screens.computeIfAbsent(player.getUUID(), ignored -> new ArrayDeque<>());
         for (int i = 0; i < added; i++) screen.addLast(now + Math.round(config.bubbleDurationSeconds * 20) + 20);
     }
 
-    private int bubblesAround(ServerPlayerEntity player, long now) {
-        ArrayDeque<Long> screen = screens.get(player.getUuid());
+    private int bubblesAround(ServerPlayer player, long now) {
+        ArrayDeque<Long> screen = screens.get(player.getUUID());
         if (screen == null) return 0;
         while (!screen.isEmpty() && screen.peekFirst() <= now) screen.pollFirst();
-        if (screen.isEmpty()) screens.remove(player.getUuid());
+        if (screen.isEmpty()) screens.remove(player.getUUID());
         return screen.size();
     }
 
-    private static Observation nextArrival(ServerWorld world, BeeEntity bee, State state, long now) {
+    private static Observation nextArrival(ServerLevel world, Bee bee, State state, long now) {
         for (var iterator = state.arrivals.iterator(); iterator.hasNext();) {
             UUID id = iterator.next();
             iterator.remove();
             if (world.getEntity(id) instanceof LivingEntity actor && loaded(world, actor)
-                    && !actor.isSpectator() && bee.squaredDistanceTo(actor) <= CREATURE_RANGE * CREATURE_RANGE) {
+                    && !actor.isSpectator() && bee.distanceToSqr(actor) <= CREATURE_RANGE * CREATURE_RANGE) {
                 return new Observation(describe(Kind.CREATURE_NEAR, actor, null), id, null, CREATURE_RANGE, now);
             }
         }
@@ -326,11 +325,11 @@ final class BeeReactions implements AutoCloseable {
     private static BeeEvent describe(Kind kind, LivingEntity actor, String object) {
         String name = actor == null ? null : actor.getName().getString().strip();
         return BeeEvent.byActor(kind, name == null || name.isEmpty() ? null : name,
-                actor instanceof Monster, actor instanceof PlayerEntity)
+                actor instanceof Enemy, actor instanceof Player)
                 .withObject(object == null || object.isBlank() ? null : object);
     }
 
-    private void submit(ServerWorld world, BeeEntity bee, State state, Observation observation, long now) {
+    private void submit(ServerLevel world, Bee bee, State state, Observation observation, long now) {
         state.inFlight = true;
         state.lastSpoke = now;
         inFlight++;
@@ -339,10 +338,10 @@ final class BeeReactions implements AutoCloseable {
         state.nextAllowed = now + cooldown + random.nextLong(cooldown / 4 + 1);
         long ambientCooldown = Math.round(config.ambientCooldownSeconds * 20);
         state.nextAmbient = Math.max(state.nextAmbient, now + ambientCooldown + random.nextLong(ambientCooldown / 2 + 1));
-        long seed = bee.getUuid().getMostSignificantBits() ^ bee.getUuid().getLeastSignificantBits();
+        long seed = bee.getUUID().getMostSignificantBits() ^ bee.getUUID().getLeastSignificantBits();
         double temperament = BeeMind.temperament(seed, config.temperament);
         // A mood caught from a neighbour colours some of this bee's own unprompted remarks (never anger).
-        boolean alreadyAngry = bee.hasAngerTime();
+        boolean alreadyAngry = bee.isAngry();
         String nudge = observation.ambient() && now < state.echoUntil
                 && random.nextDouble() < config.moodSpreadChance ? state.echoMood : null;
         BeeBrain requestBrain = brain;
@@ -362,13 +361,13 @@ final class BeeReactions implements AutoCloseable {
         });
     }
 
-    private void finish(ServerWorld world, BeeEntity bee, State state, Observation observation, BeeMind.Outcome outcome) {
+    private void finish(ServerLevel world, Bee bee, State state, Observation observation, BeeMind.Outcome outcome) {
         state.inFlight = false;
         inFlight--;
-        if (closed || outcome == null || world.getTime() - observation.time > EVENT_LIFETIME
+        if (closed || outcome == null || world.getGameTime() - observation.time > EVENT_LIFETIME
                 || !valid(world, bee, observation)) return;
         // The bee got angry while this reply was being written: a calm or happy line would contradict it.
-        if (bee.hasAngerTime() && !"angry".equals(outcome.reply().mood())) return;
+        if (bee.isAngry() && !"angry".equals(outcome.reply().mood())) return;
 
         LivingEntity actor = observation.actor == null ? null : (LivingEntity) world.getEntity(observation.actor);
         // HARD events are the ones vanilla already angers bees for (revenge, hive break, unsmoked harvest).
@@ -388,11 +387,11 @@ final class BeeReactions implements AutoCloseable {
     }
 
     /** Nearby bees remember this bubble's mood for a while; see {@code nudge} in {@link #submit}. */
-    private void spreadMood(ServerWorld world, BeeEntity bee, String mood) {
+    private void spreadMood(ServerLevel world, Bee bee, String mood) {
         if (config.moodSpreadChance <= 0 || mood.equals("angry") || mood.equals("neutral")) return;
-        long until = world.getTime() + ECHO_TICKS;
-        world.getEntitiesByClass(BeeEntity.class, bee.getBoundingBox().expand(CROWD_RANGE),
-                        other -> other != bee && other.isAlive() && other.squaredDistanceTo(bee) <= CROWD_RANGE * CROWD_RANGE)
+        long until = world.getGameTime() + ECHO_TICKS;
+        world.getEntitiesOfClass(Bee.class, bee.getBoundingBox().inflate(CROWD_RANGE),
+                        other -> other != bee && other.isAlive() && other.distanceToSqr(bee) <= CROWD_RANGE * CROWD_RANGE)
                 .stream().limit(8).forEach(other -> {
                     State state = state(other);
                     state.echoMood = mood;
@@ -400,17 +399,17 @@ final class BeeReactions implements AutoCloseable {
                 });
     }
 
-    private static boolean valid(ServerWorld world, BeeEntity bee, Observation observation) {
+    private static boolean valid(ServerLevel world, Bee bee, Observation observation) {
         if (!loaded(world, bee)) return false;
         double rangeSquared = observation.range * observation.range;
-        if (observation.origin != null && bee.squaredDistanceTo(observation.origin) > rangeSquared) return false;
+        if (observation.origin != null && bee.distanceToSqr(observation.origin) > rangeSquared) return false;
         return observation.actor == null || world.getEntity(observation.actor) instanceof LivingEntity actor
-                && loaded(world, actor) && bee.squaredDistanceTo(actor) <= rangeSquared;
+                && loaded(world, actor) && bee.distanceToSqr(actor) <= rangeSquared;
     }
 
-    static boolean loaded(ServerWorld world, LivingEntity entity) {
-        return entity.isAlive() && !entity.isRemoved() && entity.getEntityWorld() == world
-                && world.getEntity(entity.getUuid()) == entity && world.isPosLoaded(entity.getBlockPos());
+    static boolean loaded(ServerLevel world, LivingEntity entity) {
+        return entity.isAlive() && !entity.isRemoved() && entity.level() == world
+                && world.getEntity(entity.getUUID()) == entity && world.isLoaded(entity.blockPosition());
     }
 
     @Override
@@ -422,9 +421,9 @@ final class BeeReactions implements AutoCloseable {
         screens.clear();
     }
 
-    private record Candidate(BeeEntity bee, State state, ServerPlayerEntity player, double score) {}
+    private record Candidate(Bee bee, State state, ServerPlayer player, double score) {}
 
-    private record Observation(BeeEvent event, UUID actor, Vec3d origin, double range, long time) {
+    private record Observation(BeeEvent event, UUID actor, Vec3 origin, double range, long time) {
         int priority() {
             return switch (event.kind()) {
                 case HURT, HIVE_BROKEN, HONEY_TAKEN -> 3;

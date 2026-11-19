@@ -9,16 +9,16 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
-import net.minecraft.block.BlockState;
-import net.minecraft.entity.LivingEntity;
-import net.minecraft.entity.damage.DamageSource;
-import net.minecraft.entity.passive.BeeEntity;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.world.ServerWorld;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.animal.bee.Bee;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,10 +54,10 @@ public final class BeeingsServer implements ModInitializer {
             if (reactions != null) reactions.tick(world);
         });
         PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, blockEntity) -> {
-            if (world instanceof ServerWorld serverWorld) {
-                if (state.isIn(BlockTags.BEEHIVES)) {
+            if (world instanceof ServerLevel serverWorld) {
+                if (state.is(BlockTags.BEEHIVES)) {
                     blockEvent(serverWorld, pos, state, player, Kind.HIVE_BROKEN);
-                } else if (state.isIn(BlockTags.FLOWERS)) {
+                } else if (state.is(BlockTags.FLOWERS)) {
                     blockEvent(serverWorld, pos, state, player, Kind.FLOWER_BROKEN);
                 }
             }
@@ -70,31 +70,31 @@ public final class BeeingsServer implements ModInitializer {
     }
 
     private static void hurt(LivingEntity entity, DamageSource source) {
-        if (entity instanceof BeeEntity && entity.getEntityWorld() instanceof ServerWorld world) {
+        if (entity instanceof Bee && entity.level() instanceof ServerLevel world) {
             BeeReactions reactions = SERVERS.get(world.getServer());
             if (reactions != null) {
-                LivingEntity actor = source.getAttacker() instanceof LivingEntity living ? living : null;
-                reactions.nearby(world, entity.getEntityPos(), Kind.HURT, actor, null);
+                LivingEntity actor = source.getEntity() instanceof LivingEntity living ? living : null;
+                reactions.nearby(world, entity.position(), Kind.HURT, actor, null);
             }
         }
     }
 
-    public static void placed(ServerWorld world, BlockPos pos, BlockState state, PlayerEntity player) {
-        if (state.isIn(BlockTags.FLOWERS)) {
+    public static void placed(ServerLevel world, BlockPos pos, BlockState state, Player player) {
+        if (state.is(BlockTags.FLOWERS)) {
             blockEvent(world, pos, state, player, Kind.FLOWER_PLACED);
-        } else if (state.isIn(BlockTags.BEEHIVES)) {
+        } else if (state.is(BlockTags.BEEHIVES)) {
             blockEvent(world, pos, state, player, Kind.HIVE_PLACED);
         }
     }
 
-    public static void harvested(ServerWorld world, BlockPos pos, BlockState state, PlayerEntity player, boolean smoked) {
+    public static void harvested(ServerLevel world, BlockPos pos, BlockState state, Player player, boolean smoked) {
         blockEvent(world, pos, state, player, smoked ? Kind.HONEY_TAKEN_SMOKED : Kind.HONEY_TAKEN);
     }
 
-    private static void blockEvent(ServerWorld world, BlockPos pos, BlockState state, PlayerEntity player, Kind kind) {
+    private static void blockEvent(ServerLevel world, BlockPos pos, BlockState state, Player player, Kind kind) {
         BeeReactions reactions = SERVERS.get(world.getServer());
         if (reactions != null) {
-            reactions.nearby(world, Vec3d.ofCenter(pos), kind, player, state.getBlock());
+            reactions.nearby(world, Vec3.atCenterOf(pos), kind, player, state.getBlock());
         }
     }
 

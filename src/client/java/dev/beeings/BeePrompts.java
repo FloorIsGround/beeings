@@ -1,16 +1,15 @@
 package dev.beeings;
 
-import net.minecraft.block.CampfireBlock;
-import net.minecraft.client.network.ClientPlayerEntity;
-import net.minecraft.client.world.ClientWorld;
-import net.minecraft.entity.passive.BeeEntity;
-import net.minecraft.item.ItemStack;
-import net.minecraft.registry.tag.BlockTags;
-import net.minecraft.registry.tag.ItemTags;
-import net.minecraft.util.math.BlockPos;
-
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.world.entity.animal.bee.Bee;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.CampfireBlock;
 
 final class BeePrompts {
     // Earlier entries win when multiple triggers apply.
@@ -45,11 +44,11 @@ final class BeePrompts {
         private Trigger pending;
         private long pendingSince;
 
-        void update(BeeEntity bee, ClientWorld world, long now) {
-            boolean beeAngry = bee.hasAngerTime();
-            boolean beeInRain = world.hasRain(bee.getBlockPos());
-            long dayTime = Math.floorMod(world.getTimeOfDay(), 24000L);
-            boolean beeAtNight = !world.getDimension().hasFixedTime() && dayTime >= 13000 && dayTime < 23000;
+        void update(Bee bee, ClientLevel world, long now) {
+            boolean beeAngry = bee.isAngry();
+            boolean beeInRain = world.isRainingAt(bee.blockPosition());
+            long dayTime = Math.floorMod(world.getDayTime(), 24000L);
+            boolean beeAtNight = !world.dimensionType().hasFixedTime() && dayTime >= 13000 && dayTime < 23000;
 
             if (pending != null && now - pendingSince >= EVENT_LIFETIME) {
                 pending = null;
@@ -81,7 +80,7 @@ final class BeePrompts {
          * @param allowAmbient whether an unprompted remark may start now (the bee's ambient cooldown has passed
          *                     and it isn't angry); pending ambient triggers are kept, not consumed, when false
          */
-        String choose(BeeEntity bee, ClientPlayerEntity player, ClientWorld world, boolean allowCalm, boolean allowAmbient) {
+        String choose(Bee bee, LocalPlayer player, ClientLevel world, boolean allowCalm, boolean allowAmbient) {
             if (pending == Trigger.HURT || pending == Trigger.ANGRY) {
                 return takePending();
             }
@@ -89,12 +88,12 @@ final class BeePrompts {
                 return null;
             }
 
-            if (bee.squaredDistanceTo(player) <= 25) {
-                ItemStack flower = player.getMainHandStack();
-                if (!flower.isIn(ItemTags.FLOWERS)) {
-                    flower = player.getOffHandStack();
+            if (bee.distanceToSqr(player) <= 25) {
+                ItemStack flower = player.getMainHandItem();
+                if (!flower.is(ItemTags.FLOWERS)) {
+                    flower = player.getOffhandItem();
                 }
-                if (flower.isIn(ItemTags.FLOWERS)) {
+                if (flower.is(ItemTags.FLOWERS)) {
                     return Trigger.FLOWER.prompt.formatted(flower.getItem().getName().getString());
                 }
             }
@@ -108,12 +107,12 @@ final class BeePrompts {
             if (bee.hasNectar()) {
                 return Trigger.NECTAR.prompt;
             }
-            if (bee.age % 20 != 0) {
+            if (bee.tickCount % 20 != 0) {
                 return null;
             }
-            for (BlockPos pos : BlockPos.iterateOutwards(bee.getBlockPos(), 4, 3, 4)) {
-                if (world.getBlockState(pos).isIn(BlockTags.BEEHIVES)) {
-                    return CampfireBlock.isLitCampfireInRange(world, pos) ? Trigger.SMOKE.prompt : Trigger.HIVE.prompt;
+            for (BlockPos pos : BlockPos.withinManhattan(bee.blockPosition(), 4, 3, 4)) {
+                if (world.getBlockState(pos).is(BlockTags.BEEHIVES)) {
+                    return CampfireBlock.isSmokeyPos(world, pos) ? Trigger.SMOKE.prompt : Trigger.HIVE.prompt;
                 }
             }
             return ThreadLocalRandom.current().nextInt(20) == 0 ? Trigger.IDLE.prompt : null;
