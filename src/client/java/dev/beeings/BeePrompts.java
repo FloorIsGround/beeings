@@ -76,9 +76,17 @@ final class BeePrompts {
             }
         }
 
-        String choose(BeeEntity bee, ClientPlayerEntity player, ClientWorld world) {
+        /**
+         * @param allowCalm    whether a non-urgent reaction may start now (the player's bubble cap has room)
+         * @param allowAmbient whether an unprompted remark may start now (the bee's ambient cooldown has passed
+         *                     and it isn't angry); pending ambient triggers are kept, not consumed, when false
+         */
+        String choose(BeeEntity bee, ClientPlayerEntity player, ClientWorld world, boolean allowCalm, boolean allowAmbient) {
             if (pending == Trigger.HURT || pending == Trigger.ANGRY) {
                 return takePending();
+            }
+            if (!allowCalm) {
+                return null;
             }
 
             if (bee.squaredDistanceTo(player) <= 25) {
@@ -91,6 +99,9 @@ final class BeePrompts {
                 }
             }
 
+            if (!allowAmbient) {
+                return null;
+            }
             if (pending != null) {
                 return takePending();
             }

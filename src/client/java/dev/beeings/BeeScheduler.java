@@ -25,14 +25,17 @@ final class BeeScheduler {
         return thread;
     });
     private final Map<BeeEntity, BeeState> bees = new IdentityHashMap<>();
+    private final long ambientCooldown;
     private ClientWorld world;
     private int inFlight;
+    private double tokens = 1;
 
     BeeScheduler(BeeingsConfig config) {
         this.config = config;
         radiusSquared = config.radius * config.radius;
         cooldown = secondsToNanos(config.cooldownSeconds);
         bubbleDuration = secondsToNanos(config.bubbleDurationSeconds);
+        ambientCooldown = secondsToNanos(config.ambientCooldownSeconds);
     }
 
     void tick(MinecraftClient client) {
@@ -69,19 +72,34 @@ final class BeeScheduler {
             return false;
         });
 
-        for (BeeEntity bee : nextWorld.getEntitiesByClass(BeeEntity.class,
+        // Same pacing as the server: a reply budget, a cap on bubbles around the player, nearest bees first,
+        // a long cooldown for unprompted remarks, and no chatter from angry bees.
+        double rate = config.repliesPerSecond();
+        tokens = Math.min(Math.max(1, rate), tokens + rate / 20);
+        var nearby = nextWorld.getEntitiesByClass(BeeEntity.class,
                 player.getBoundingBox().expand(config.radius),
                 entity -> entity.isAlive() && !entity.isInvisible()
-                        && entity.squaredDistanceTo(player) <= radiusSquared)) {
-            BeeState state = bees.computeIfAbsent(bee, ignored -> new BeeState(now));
-            state.observations.update(bee, nextWorld, now);
-            if (inFlight >= config.jobLimit() || state.request != null || state.bubble != null
-                    || now - state.nextAllowed < 0) {
+                        && entity.squaredDistanceTo(player) <= radiusSquared);
+        for (BeeEntity bee : nearby) {
+            bees.computeIfAbsent(bee, ignored -> new BeeState(now, ambientCooldown)).observations.update(bee, nextWorld, now);
+        }
+        nearby.sort(java.util.Comparator.comparingDouble(bee -> bee.squaredDistanceTo(player)));
+        int around = inFlight;
+        for (BeeState state : bees.values()) {
+            if (state.bubble != null) around++;
+        }
+        for (BeeEntity bee : nearby) {
+            if (tokens < 1 || inFlight >= config.jobLimit()) break;
+            BeeState state = bees.get(bee);
+            if (state.request != null || state.bubble != null || now - state.nextAllowed < 0) {
                 continue;
             }
-
-            String prompt = state.observations.choose(bee, player, nextWorld);
+            boolean allowCalm = around < config.maxBubblesPerPlayer;
+            boolean allowAmbient = allowCalm && !bee.hasAngerTime() && now - state.nextAmbient >= 0;
+            String prompt = state.observations.choose(bee, player, nextWorld, allowCalm, allowAmbient);
             if (prompt != null) {
+                tokens -= 1;
+                around++;
                 schedule(client, nextWorld, bee, state, prompt, now);
             }
         }
@@ -105,6 +123,7 @@ final class BeeScheduler {
         state.request = request;
         long jitter = ThreadLocalRandom.current().nextLong(cooldown / 4 + 1);
         state.nextAllowed = now + cooldown + jitter;
+        state.nextAmbient = now + ambientCooldown + ThreadLocalRandom.current().nextLong(ambientCooldown / 2 + 1);
         inFlight++;
 
         worker.execute(() -> {
@@ -158,11 +177,14 @@ final class BeeScheduler {
     private static final class BeeState {
         final BeePrompts.Observations observations = new BeePrompts.Observations();
         long nextAllowed;
+        long nextAmbient;
         Request request;
         BeeBubble bubble;
 
-        BeeState(long now) {
+        BeeState(long now, long ambientCooldown) {
             nextAllowed = now;
+            // Spread first remarks over the cooldown, so arriving among many bees doesn't set them all off at once.
+            nextAmbient = now + ThreadLocalRandom.current().nextLong(ambientCooldown + 1);
         }
 
         void cancel() {
