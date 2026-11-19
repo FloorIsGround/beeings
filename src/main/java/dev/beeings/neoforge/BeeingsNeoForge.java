@@ -48,13 +48,14 @@ public final class BeeingsNeoForge implements BeeingsPlatform {
         var registrar = event.registrar("1").optional();
         //? if >=1.21.8 {
         registrar.playToClient(BeePayloads.Bubble.ID, BeePayloads.Bubble.CODEC);
+        registrar.playToClient(BeePayloads.Hello.ID, BeePayloads.HELLO_CODEC);
         //?} else {
         /^// No client-only handler event yet; the lambda only touches client classes once a bubble arrives.
         registrar.playToClient(BeePayloads.Bubble.ID, BeePayloads.Bubble.CODEC,
                 (payload, context) -> dev.beeings.BeeingsClient.bubbleReceived(payload));
+        registrar.playToClient(BeePayloads.Hello.ID, BeePayloads.HELLO_CODEC,
+                (payload, context) -> dev.beeings.BeeingsClient.helloReceived());
         ^///?}
-        // Advertised only, never sent: lets clients see that this server runs Beeings.
-        registrar.playToServer(BeePayloads.Hello.ID, BeePayloads.HELLO_CODEC, (payload, context) -> { });
     }
 
     @Override
@@ -63,13 +64,13 @@ public final class BeeingsNeoForge implements BeeingsPlatform {
     }
 
     @Override
-    public boolean canSendBubble(ServerPlayer player) {
-        return player.connection.hasChannel(BeePayloads.Bubble.ID);
+    public boolean canSend(ServerPlayer player, net.minecraft.network.protocol.common.custom.CustomPacketPayload.Type<?> type) {
+        return player.connection.hasChannel(type);
     }
 
     @Override
-    public void sendBubble(ServerPlayer player, BeePayloads.Bubble bubble) {
-        PacketDistributor.sendToPlayer(player, bubble);
+    public void send(ServerPlayer player, net.minecraft.network.protocol.common.custom.CustomPacketPayload payload) {
+        PacketDistributor.sendToPlayer(player, payload);
     }
 }
 *///?}

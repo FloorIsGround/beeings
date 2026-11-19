@@ -5,7 +5,10 @@ Starts the target's dev server (RCON on), joins it with the target's dev client,
 player, hurts one and hands the player a flower, then captures the game window (only that window, via xwd) and
 checks both logs for mixin or startup errors. Needs X11 (xwd, wmctrl) and ffmpeg. Gradle must run on Java 25+.
 
-Writes build/smoke/<target>.png and build/smoke/<target>.txt; exits non-zero if anything failed.
+With --disabled, the server runs with Beeings turned off: any bubble then comes from the client's local
+fallback, and the client must not log the server announcement.
+
+Writes build/smoke/<target>[-disabled].png and .txt; exits non-zero if anything failed.
 """
 import os
 import re
@@ -94,7 +97,10 @@ def game_window(game_dir):
 
 def main():
     target = sys.argv[1]
+    disabled = "--disabled" in sys.argv[2:]
+    wait = int(sys.argv[sys.argv.index("--wait") + 1]) if "--wait" in sys.argv else 5
     version, loader = target.rsplit("-", 1)
+    name = target + ("-disabled" if disabled else "")
     out_dir = ROOT / "build" / "smoke"
     out_dir.mkdir(parents=True, exist_ok=True)
     server_dir = ROOT / "run" / f"{loader}-{version}-server"
@@ -104,6 +110,8 @@ def main():
     for stale in ("world", "logs/latest.log"):
         subprocess.run(["rm", "-rf", str(server_dir / stale)])
     (server_dir / "eula.txt").write_text("eula=true\n")
+    (server_dir / "config").mkdir(exist_ok=True)
+    (server_dir / "config" / "beeings.json").write_text('{ "enabled": %s }\n' % ("false" if disabled else "true"))
     (server_dir / "server.properties").write_text("\n".join([
         "online-mode=false", f"server-port={PORT}", "enable-rcon=true", f"rcon.port={RCON_PORT}",
         f"rcon.password={PASSWORD}", "level-type=minecraft\\:flat", "gamemode=creative", "spawn-protection=0",
@@ -123,7 +131,7 @@ def main():
     report, ok = [], True
     server_log = server_dir / "logs" / "latest.log"
     server = subprocess.Popen(gradle + [f":{target}:runServer"], cwd=ROOT, env=env,
-                              stdout=open(out_dir / f"{target}-server.out", "w"), stderr=subprocess.STDOUT)
+                              stdout=open(out_dir / f"{name}-server.out", "w"), stderr=subprocess.STDOUT)
     client = None
     try:
         if not wait_for(server_log, r"Done \(", 600, server):
@@ -135,7 +143,7 @@ def main():
             rcon.cmd(c)
         client = subprocess.Popen(gradle + [f":{target}:runClient",
                                             f"-PclientArgs=--quickPlayMultiplayer 127.0.0.1:{PORT} --username {PLAYER}"],
-                                  cwd=ROOT, env=env, stdout=open(out_dir / f"{target}-client.out", "w"),
+                                  cwd=ROOT, env=env, stdout=open(out_dir / f"{name}-client.out", "w"),
                                   stderr=subprocess.STDOUT)
         if not wait_for(server_log, rf"{PLAYER}.*(joined the game|logged in)", 600, client):
             report.append("client did not join")
@@ -150,17 +158,21 @@ def main():
         time.sleep(3)
         report.append(f"> damage: {rcon.cmd(f'damage @e[type=minecraft:bee,limit=1,sort=nearest] 1 minecraft:player_attack by {PLAYER}').strip()}")
         report.append(f"> flower: {rcon.cmd(f'item replace entity {PLAYER} weapon.mainhand with minecraft:poppy').strip()}")
-        time.sleep(5)
-        window = game_window(client_dir.resolve())
-        if window:
-            xwd = out_dir / f"{target}.xwd"
+        # Bubbles last a few seconds, and local (fallback) ones appear sooner than server ones, so take a few shots.
+        window = None
+        for shot, delay in enumerate((2, 2, wait)):
+            time.sleep(delay)
+            window = window or game_window(client_dir.resolve())
+            if not window:
+                continue
+            xwd = out_dir / f"{name}.xwd"
+            png = out_dir / (f"{name}.png" if shot == 0 else f"{name}-{shot}.png")
             subprocess.run(["xwd", "-silent", "-id", window, "-out", str(xwd)], check=False)
-            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(xwd), "-pix_fmt", "rgb24",
-                            str(out_dir / f"{target}.png")],
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(xwd), "-pix_fmt", "rgb24", str(png)],
                            check=False)
             xwd.unlink(missing_ok=True)
-            report.append(f"screenshot: build/smoke/{target}.png")
-        else:
+            report.append(f"screenshot: {png.relative_to(ROOT)}")
+        if not window:
             report.append("no game window found for a screenshot")
         rcon.cmd("stop")
     except Exception as e:  # report and clean up
@@ -174,16 +186,21 @@ def main():
         except subprocess.TimeoutExpired:
             kill_tree(server)
         client_log = client_dir / "logs" / "latest.log"
-        for name, log in (("server", server_log), ("client", client_log)):
+        for side, log in (("server", server_log), ("client", client_log)):
             text = log.read_text(errors="replace") if log.exists() else ""
             hits = [l for l in text.splitlines() if ERRORS.search(l)]
             if hits:
                 ok = False
-                report.append(f"{name} log problems:")
+                report.append(f"{side} log problems:")
                 report.extend("  " + h[:300] for h in hits[:15])
-            report.append(f"{name} log: {log.relative_to(ROOT)} ({len(text.splitlines())} lines)")
-        report.insert(0, f"{target}: {'OK' if ok else 'FAILED'}")
-        (out_dir / f"{target}.txt").write_text("\n".join(report) + "\n")
+            report.append(f"{side} log: {log.relative_to(ROOT)} ({len(text.splitlines())} lines)")
+        client_text = client_log.read_text(errors="replace") if client_log.exists() else ""
+        announced = "Server runs Beeings" in client_text
+        report.append(f"server announced Beeings to the client: {announced} (expected {not disabled})")
+        if announced == disabled:
+            ok = False
+        report.insert(0, f"{name}: {'OK' if ok else 'FAILED'}")
+        (out_dir / f"{name}.txt").write_text("\n".join(report) + "\n")
         print("\n".join(report))
     sys.exit(0 if ok else 1)
 

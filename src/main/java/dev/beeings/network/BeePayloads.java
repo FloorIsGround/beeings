@@ -28,7 +28,8 @@ public final class BeePayloads {
         }
     }
 
-    // Never sent: a server running Beeings advertises this channel, and the client only checks that it exists.
+    // Sent once per connection by a server where Beeings is enabled: from then on the client leaves bubbles to the
+    // server. A disabled server (or one without Beeings) never sends it, so the client keeps its local fallback.
     public record Hello() implements CustomPacketPayload {
         public static final Type<Hello> ID = new Type<>(Identifier.fromNamespaceAndPath("beeings", "hello"));
 

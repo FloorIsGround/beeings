@@ -1,6 +1,6 @@
 package dev.beeings.platform;
 
-import dev.beeings.network.BeePayloads;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.nio.file.Path;
@@ -14,10 +14,10 @@ public interface BeeingsPlatform {
     /** Where {@code beeings.json} lives. */
     Path configDir();
 
-    /** Whether this player's client understands bubble packets (vanilla clients don't). */
-    boolean canSendBubble(ServerPlayer player);
+    /** Whether this player's client understands this Beeings payload (vanilla clients don't). */
+    boolean canSend(ServerPlayer player, CustomPacketPayload.Type<?> type);
 
-    void sendBubble(ServerPlayer player, BeePayloads.Bubble bubble);
+    void send(ServerPlayer player, CustomPacketPayload payload);
 
     static BeeingsPlatform get() {
         return Holder.platform;
