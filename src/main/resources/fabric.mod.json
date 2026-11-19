@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "beeings",
+  "id": "${id}",
   "version": "${version}",
   "name": "Beeings",
   "description": "Bees with moods and a little character: they react to you, the weather, the world and each other, in tiny mood-tinted speech bubbles.",
@@ -17,9 +17,9 @@
   },
   "mixins": ["beeings.mixins.json", {"config": "beeings.client.mixins.json", "environment": "client"}],
   "depends": {
-    "fabricloader": ">=${loader_version}",
-    "minecraft": "${minecraft_version}",
+    "fabricloader": ">=${loader}",
+    "minecraft": "${minecraft}",
     "java": ">=21",
-    "fabric-api": ">=${fabric_api_version}"
+    "fabric-api": ">=${fabric_api}"
   }
 }

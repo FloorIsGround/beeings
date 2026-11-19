@@ -24,7 +24,7 @@ are read-only loadtest mixins (counters, accessors) plus the public
 ## Running
 
 ```bash
-export JAVA_HOME=/home/floor/.jdks/temurin-21.0.13
+export JAVA_HOME=$HOME/.jdks/jdk-25.0.5.1+2   # Gradle runs on Java 25+; the mod still builds for Java 21
 ./loadtest/run-all.sh            # full matrix (~2 h, 28 server runs)
 ./loadtest/run-all.sh quick      # 200-bee smoke (three runs, ~4 min)
 ```
@@ -37,7 +37,7 @@ cp loadtest/template/server.properties loadtest/template/eula.txt run/loadtest/
 cat > run/loadtest/config/beeings.json <<'EOF'
 { "enabled": true, "model": "12m", "maxQueuedJobs": 2, "radius": 16.0, "cooldownSeconds": 6.0 }
 EOF
-./gradlew runServerLoadTest -Ploadtest.name=myrun \
+./gradlew :1.21.11-fabric:runServerLoadTest -Ploadtest.name=myrun \
     -Ploadtest.args="bees=200,layout=dense,players=2,model=12m,actions=0,rain=0,jfr=0"
 # results: run/loadtest/results.json (+ run/loadtest/loadtest.jfr with jfr=1)
 ```

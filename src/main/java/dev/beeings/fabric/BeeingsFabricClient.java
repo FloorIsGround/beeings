@@ -1,5 +1,6 @@
 package dev.beeings.fabric;
 
+//? if fabric {
 import dev.beeings.BeeingsClient;
 import dev.beeings.network.BeePayloads;
 import net.fabricmc.api.ClientModInitializer;
@@ -21,3 +22,4 @@ public final class BeeingsFabricClient implements ClientModInitializer {
                 (payload, context) -> BeeingsClient.bubbleReceived(context.client(), payload));
     }
 }
+//?}

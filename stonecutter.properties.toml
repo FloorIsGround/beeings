@@ -1,0 +1,19 @@
+# Shared and per-version/per-loader properties, read by build.<loader>.gradle.kts as sc.properties["..."].
+mod.id = "beeings"
+mod.name = "Beeings"
+mod.group = "dev.beeings"
+mod.version = "0.1.0"
+
+deps.fabric_loader = "0.20.1"
+loomx.loom_version = "1.19-SNAPSHOT"
+
+["1.21.11"]
+mod.mc_releases = ["1.21.11"]
+
+[fabric."1.21.11"]
+mod.mc_compat = "1.21.11"
+deps.fabric_api = "0.141.6+1.21.11"
+
+[neoforge."1.21.11"]
+mod.mc_compat = "[1.21.11]"
+deps.neo_loader = "21.11.48"
