@@ -5,9 +5,11 @@ import dev.beeings.brain.BeeReply;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.renderer.LightTexture;
+//? if >=1.21.9 {
 import net.minecraft.client.renderer.SubmitNodeCollector;
-import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.client.renderer.state.CameraRenderState;
+//?}
+import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 import java.util.ArrayList;
@@ -87,41 +89,75 @@ public record BeeBubble(List<FormattedCharSequence> lines, int rgb, long start, 
         return now - start >= duration;
     }
 
-    public void submit(EntityRenderState state, Font font, PoseStack matrices,
-                       SubmitNodeCollector queue, CameraRenderState camera) {
+    /** Colours, light and height for one frame, or null when the bubble should not draw. */
+    private Paint paint(EntityRenderState state, int light) {
         if (state.isInvisible || state.distanceToCameraSq > radiusSquared
                 || hideWithHud && Minecraft.getInstance().options.hideGui) {
-            return;
+            return null;
         }
         long remaining = duration - (System.nanoTime() - start);
         long fadeDuration = Math.min(duration, TimeUnit.MILLISECONDS.toNanos(850));
         float opacity = Math.clamp((float) remaining / fadeDuration, 0, 1);
         int alpha = Math.round(255 * opacity);
         if (alpha < 8) {
-            return;
+            return null;
         }
-        int foreground = (alpha << 24) | rgb;
         boolean outlined = style == Style.OUTLINE;
         int background = outlined ? 0 : (Math.round(155 * opacity) << 24) | 0x18130E;
         int outline = outlined ? (alpha << 24) | darken(rgb) : 0;
-        int light = outlined ? LightTexture.lightCoordsWithEmission(state.lightCoords, OUTLINE_MIN_LIGHT) : state.lightCoords;
         // Close above the bee so it's clear who is talking; above the name tag when one is shown.
         double height = state.boundingBoxHeight + 0.15;
         if (state.nameTag != null && state.nameTagAttachment != null) {
             height = Math.max(height, state.nameTagAttachment.y + 0.84);
         }
+        return new Paint(outlined, (alpha << 24) | rgb, background, outline,
+                outlined ? LightTexture.lightCoordsWithEmission(light, OUTLINE_MIN_LIGHT) : light, height);
+    }
 
+    private record Paint(boolean outlined, int foreground, int background, int outline, int light, double height) {
+    }
+
+    //? if >=1.21.9 {
+    public void submit(EntityRenderState state, Font font, PoseStack matrices,
+                       SubmitNodeCollector queue, CameraRenderState camera) {
+        Paint paint = paint(state, state.lightCoords);
+        if (paint == null) return;
         matrices.pushPose();
-        matrices.translate(0, height, 0);
+        matrices.translate(0, paint.height, 0);
         matrices.mulPose(camera.orientation);
         matrices.scale(0.025F, -0.025F, 0.025F);
         int lineHeight = font.lineHeight + 1;
         int y = -lines.size() * lineHeight;
         for (FormattedCharSequence line : lines) {
             queue.submitText(matrices, -font.width(line) / 2.0F, y, line, false,
-                    Font.DisplayMode.NORMAL, light, foreground, background, outline);
+                    Font.DisplayMode.NORMAL, paint.light, paint.foreground, paint.background, paint.outline);
             y += lineHeight;
         }
         matrices.popPose();
     }
+    //?} else {
+    /*public void render(EntityRenderState state, Font font, PoseStack matrices,
+                       net.minecraft.client.renderer.MultiBufferSource buffers, int packedLight) {
+        Paint paint = paint(state, packedLight);
+        if (paint == null) return;
+        matrices.pushPose();
+        matrices.translate(0, paint.height, 0);
+        matrices.mulPose(Minecraft.getInstance().getEntityRenderDispatcher().cameraOrientation());
+        matrices.scale(0.025F, -0.025F, 0.025F);
+        int lineHeight = font.lineHeight + 1;
+        int y = -lines.size() * lineHeight;
+        for (FormattedCharSequence line : lines) {
+            float x = -font.width(line) / 2.0F;
+            var pose = matrices.last().pose();
+            if (paint.outlined) {
+                font.drawInBatch8xOutline(line, x, y, paint.foreground, paint.outline, pose, buffers, paint.light);
+            } else {
+                font.drawInBatch(line, x, y, paint.foreground, false, pose, buffers, Font.DisplayMode.NORMAL,
+                        paint.background, paint.light);
+            }
+            y += lineHeight;
+        }
+        matrices.popPose();
+    }
+    *///?}
 }

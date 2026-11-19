@@ -1,5 +1,6 @@
 package dev.beeings;
 
+import dev.beeings.compat.Flowers;
 import dev.beeings.brain.BeeBrain;
 import dev.beeings.brain.BeeReply;
 import dev.beeings.mind.BeeEvent;
@@ -10,7 +11,6 @@ import dev.beeings.platform.BeeingsPlatform;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.animal.bee.Bee;
 import net.minecraft.world.entity.monster.Enemy;
@@ -159,8 +159,8 @@ final class BeeReactions implements AutoCloseable {
             if (!state.nearby.contains(actor.getUUID())) state.arrivals.add(actor.getUUID());
             if (actor instanceof Player player && distance <= FLOWER_RANGE * FLOWER_RANGE) {
                 ItemStack flower = player.getMainHandItem();
-                if (!flower.is(ItemTags.FLOWERS)) flower = player.getOffhandItem();
-                if (flower.is(ItemTags.FLOWERS)) {
+                if (!Flowers.isFlower(flower)) flower = player.getOffhandItem();
+                if (Flowers.isFlower(flower)) {
                     state.remember(new Observation(describe(Kind.FLOWER_OFFERED, player, flower.getHoverName().getString()),
                             player.getUUID(), null, FLOWER_RANGE, now));
                 }

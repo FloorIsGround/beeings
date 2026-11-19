@@ -46,7 +46,13 @@ public final class BeeingsNeoForge implements BeeingsPlatform {
     private static void registerPayloads(RegisterPayloadHandlersEvent event) {
         // Optional channels: vanilla clients can join, and this client can join vanilla servers.
         var registrar = event.registrar("1").optional();
+        //? if >=1.21.8 {
         registrar.playToClient(BeePayloads.Bubble.ID, BeePayloads.Bubble.CODEC);
+        //?} else {
+        /^// No client-only handler event yet; the lambda only touches client classes once a bubble arrives.
+        registrar.playToClient(BeePayloads.Bubble.ID, BeePayloads.Bubble.CODEC,
+                (payload, context) -> dev.beeings.BeeingsClient.bubbleReceived(payload));
+        ^///?}
         // Advertised only, never sent: lets clients see that this server runs Beeings.
         registrar.playToServer(BeePayloads.Hello.ID, BeePayloads.HELLO_CODEC, (payload, context) -> { });
     }

@@ -1,12 +1,12 @@
 package dev.beeings;
 
+import dev.beeings.compat.Flowers;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
-import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.animal.bee.Bee;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.CampfireBlock;
@@ -90,11 +90,11 @@ final class BeePrompts {
 
             if (bee.distanceToSqr(player) <= 25) {
                 ItemStack flower = player.getMainHandItem();
-                if (!flower.is(ItemTags.FLOWERS)) {
+                if (!Flowers.isFlower(flower)) {
                     flower = player.getOffhandItem();
                 }
-                if (flower.is(ItemTags.FLOWERS)) {
-                    return Trigger.FLOWER.prompt.formatted(flower.getItem().getName().getString());
+                if (Flowers.isFlower(flower)) {
+                    return Trigger.FLOWER.prompt.formatted(flower.getItem().getName(flower).getString());
                 }
             }
 

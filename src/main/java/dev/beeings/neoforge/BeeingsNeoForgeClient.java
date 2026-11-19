@@ -10,7 +10,6 @@ import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
-import net.neoforged.neoforge.client.network.event.RegisterClientPayloadHandlersEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.GameShuttingDownEvent;
 
@@ -22,8 +21,10 @@ public final class BeeingsNeoForgeClient {
             var connection = Minecraft.getInstance().getConnection();
             return connection != null && connection.hasChannel(BeePayloads.Hello.ID);
         }));
-        modBus.addListener((RegisterClientPayloadHandlersEvent event) -> event.register(BeePayloads.Bubble.ID,
-                (payload, context) -> BeeingsClient.bubbleReceived(Minecraft.getInstance(), payload)));
+        //? if >=1.21.8 {
+        modBus.addListener((net.neoforged.neoforge.client.network.event.RegisterClientPayloadHandlersEvent event) ->
+                event.register(BeePayloads.Bubble.ID, (payload, context) -> BeeingsClient.bubbleReceived(payload)));
+        //?}
         NeoForge.EVENT_BUS.addListener((ClientTickEvent.Post event) -> BeeingsClient.tick(Minecraft.getInstance()));
         NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingOut event) -> BeeingsClient.disconnected());
         NeoForge.EVENT_BUS.addListener((GameShuttingDownEvent event) -> BeeingsClient.stopping());

@@ -11,7 +11,7 @@ import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
-import net.minecraft.world.entity.EntityReference;
+import dev.beeings.compat.Anger;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.ai.util.HoverRandomPos;
@@ -80,8 +80,7 @@ public final class BeeDirectiveGoal extends Goal {
                 block, point, world.getGameTime() + duration);
         if (behaviour == Behaviour.ANGER_AT_ACTOR) {
             bee.setTarget(actor);
-            bee.setPersistentAngerTarget(EntityReference.of(actor));
-            bee.setTimeToRemainAngry(duration);
+            Anger.angerAt(bee, actor, duration);
         }
         return behaviour == Behaviour.SPIN ? SPIN_TICKS : 0;
     }
@@ -89,7 +88,7 @@ public final class BeeDirectiveGoal extends Goal {
     public boolean ownsAnger() {
         LivingEntity target = bee.getTarget();
         return directive != null && directive.behaviour == Behaviour.ANGER_AT_ACTOR
-                && bee.getPersistentAngerTarget() != null && directive.actor.equals(bee.getPersistentAngerTarget().getUUID())
+                && directive.actor.equals(Anger.target(bee))
                 && (target == null || directive.actor.equals(target.getUUID()));
     }
 
