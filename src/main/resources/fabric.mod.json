@@ -4,6 +4,12 @@
   "version": "${version}",
   "name": "Beeings",
   "description": "Bees with moods and a little character: they react to you, the weather, the world and each other, in tiny mood-tinted speech bubbles.",
+  "authors": ["FloorIsTired"],
+  "contributors": ["schizophyllume (BeeLLM models, Apache-2.0)"],
+  "contact": {
+    "homepage": "https://modrinth.com/user/flooristired"
+  },
+  "license": ["MIT", "Apache-2.0"],
   "environment": "*",
   "entrypoints": {
     "main": ["dev.beeings.BeeingsServer"],

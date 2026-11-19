@@ -107,3 +107,9 @@ tasks.named('check') {
 loom.runs.named('clientGameTest') {
     property 'fabric.client.gametest.disableNetworkSynchronizer'
 }
+
+jar {
+    from("LICENSE") {
+        rename { "${it}_${project.base.archivesName.get()}" }
+    }
+}

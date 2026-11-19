@@ -20,9 +20,16 @@ Beeings creates `config/beeings.json` on first launch. Restart after editing it.
 | `behaviours` | `true` | Enables the server's temporary behavior directives, including cosmetic spins |
 | `temperament` | `0.3` | Base chance that a bee lets the model override the mood for a soft event, bounded to 0–1 and adjusted per bee |
 | `radius` | `16.0` | Server radius for damage and block events. Also controls client bubble visibility and fallback scheduling. Bounded to 1–64 blocks |
-| `cooldownSeconds` | `6.0` | Per-bee interval between requests, plus up to 25% jitter |
+| `cooldownSeconds` | `6.0` | Per-bee interval between reactions to things that happen to it, plus up to 25% jitter |
 | `maxQueuedJobs` | `2` | Maximum outstanding inference jobs, including the running job. Bounded to 1–16. Existing configs can still use `maxConcurrent` |
 | `bubbleDurationSeconds` | `4.0` | Client bubble lifetime, including the fade |
+| `bubbleStyle` | `"outline"` | Client look: `"outline"` (no background, text outlined in a darker shade of its mood colour) or `"plate"` (dark plate like a name tag) |
+| `hideBubblesWithHud` | `false` | Hide bubbles along with the HUD when F1 is pressed. Off so screenshots keep them |
+| `playerRange` | `24.0` | Bees farther than this from every player stay quiet and cost nothing. Bounded to 4–128 blocks |
+| `ambientCooldownSeconds` | `25.0` | Per-bee wait between unprompted remarks (idle, weather, crowds, passing creatures), plus up to 50% jitter |
+| `maxRepliesPerSecond` | `0` | Server-wide reply budget. `0` picks one for the model: 6 for `12m`, 20 for `1m` and `stub` |
+| `maxBubblesPerPlayer` | `3` | Bubbles that may be around one player at once. Hurt, hive-broken and honey-taken reactions always show |
+| `moodSpreadChance` | `0.2` | Chance a bee's unprompted remark takes the mood a nearby bee recently showed (never anger). `0` turns it off |
 | `model` | `"12m"` | `"12m"` for BeeLLM-2.0-12M-Mood, `"1m"` for the smaller BeeLLM-2.0-1M-Mood, or `"stub"` for canned replies |
 
 ## Connect a brain
@@ -38,3 +45,7 @@ Implement `dev.beeings.brain.BeeBrain` and call `BeeingsServer.setBrain(server, 
 ## Credits
 
 The bundled models are BeeLLM by schizophyllume, Apache-2.0. See `src/main/resources/assets/beeings/models/NOTICE.txt`.
+
+## License
+
+Beeings is MIT licensed (see `LICENSE`). The bundled BeeLLM models are Apache-2.0 and keep their own license and notice files.
