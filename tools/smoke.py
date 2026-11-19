@@ -22,7 +22,7 @@ PLAYER = "Smoke"
 ERRORS = re.compile(r"(Mixin apply|InvalidInjectionException|InvalidMixinException|MixinTransformerError|"
                     r"Critical injection failure|NoSuchMethodError|NoClassDefFoundError: net/minecraft|"
                     r"Exception in thread|Crash report|crash-reports|Failed to load|mixin.*\[ERROR|"
-                    r"Encountered an unexpected exception)", re.IGNORECASE)
+                    r"Encountered an unexpected exception|VerifyError|does not specify \"minVersion\")", re.IGNORECASE)
 
 
 class Rcon:
