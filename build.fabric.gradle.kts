@@ -28,6 +28,13 @@ loom {
     runConfigs.all {
         runDirectory = rootProject.file("run/fabric-${sc.current.version}")
     }
+    runConfigs.named("client") {
+        // Extra game arguments, e.g. -PclientArgs="--quickPlayMultiplayer 127.0.0.1:25570" (tools/smoke.py).
+        findProperty("clientArgs")?.let { programArgs(it.toString().split(" ")) }
+    }
+    runConfigs.named("server") {
+        runDirectory = rootProject.file("run/fabric-${sc.current.version}-server")
+    }
 }
 
 if (primary) {

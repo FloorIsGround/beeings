@@ -21,6 +21,8 @@ neoForge {
         register("client") {
             gameDirectory = rootProject.file("run/neoforge-${sc.current.version}")
             client()
+            // Extra game arguments, e.g. -PclientArgs="--quickPlayMultiplayer 127.0.0.1:25570" (tools/smoke.py).
+            findProperty("clientArgs")?.let { programArguments.addAll(it.toString().split(" ")) }
         }
         register("server") {
             gameDirectory = rootProject.file("run/neoforge-${sc.current.version}-server")

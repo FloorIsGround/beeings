@@ -18,7 +18,7 @@ public final class LlmBrain implements BeeBrain {
 
     /** @param model a bundled model file name, e.g. "BeeLLM-2.0-12M-Mood" */
     public LlmBrain(String model) {
-        this.resource = "/assets/beeings/models/" + model + ".gguf";
+        this.resource = "/beeings/models/" + model + ".gguf";
     }
 
     /** Loads the model now (it is otherwise loaded lazily on the first prompt). */

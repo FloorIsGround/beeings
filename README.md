@@ -50,7 +50,7 @@ Implement `dev.beeings.brain.BeeBrain` and call `BeeingsServer.setBrain(server, 
 
 ## Credits
 
-The bundled models are BeeLLM by schizophyllume, Apache-2.0. See `src/main/resources/assets/beeings/models/NOTICE.txt`.
+The bundled models are BeeLLM by schizophyllume, Apache-2.0. See `src/main/resources/beeings/models/NOTICE.txt`.
 
 ## License
 
