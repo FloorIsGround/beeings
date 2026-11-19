@@ -80,6 +80,8 @@ final class BeeReactions implements AutoCloseable {
     BeeBrain brain;
     private int inFlight;
     private double tokens = 1;
+    /** Players already told this server runs Beeings; weak, so disconnected players drop out. */
+    private final Set<ServerPlayer> announced = Collections.newSetFromMap(new WeakHashMap<>());
     private int lastAccrualTick = -1;
     private boolean closed;
 
@@ -109,6 +111,7 @@ final class BeeReactions implements AutoCloseable {
             double rate = config.repliesPerSecond();
             tokens = Math.min(Math.max(1, rate), tokens + rate / 20);
         }
+        announce(world);
         List<ServerPlayer> players = world.getPlayers(player -> player.isAlive() && !player.isSpectator());
         long now = world.getGameTime();
         if (players.isEmpty()) {
@@ -119,6 +122,18 @@ final class BeeReactions implements AutoCloseable {
             if (Math.floorMod(now + player.getId(), SWEEP_INTERVAL) == 0) sweep(world, player, now);
         }
         dispatch(world, players, now);
+    }
+
+    /** Tells each Beeings client once per connection that this server handles bubbles (see {@link BeePayloads.Hello}).
+     *  Retried every tick until the client's channels are known; vanilla clients never qualify. */
+    private void announce(ServerLevel world) {
+        BeeingsPlatform platform = BeeingsPlatform.get();
+        for (ServerPlayer player : world.players()) {
+            if (!announced.contains(player) && platform.canSend(player, BeePayloads.Hello.ID)) {
+                platform.send(player, new BeePayloads.Hello());
+                announced.add(player);
+            }
+        }
     }
 
     private State state(Bee bee) {
@@ -382,7 +397,7 @@ final class BeeReactions implements AutoCloseable {
         BeeingsPlatform platform = BeeingsPlatform.get();
         // Players with the bee's chunk loaded: the same set that can see the bee, without any loader API.
         for (var player : world.getChunkSource().chunkMap.getPlayers(bee.chunkPosition(), false)) {
-            if (platform.canSendBubble(player)) platform.sendBubble(player, payload);
+            if (platform.canSend(player, BeePayloads.Bubble.ID)) platform.send(player, payload);
         }
         spreadMood(world, bee, mood);
     }

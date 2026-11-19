@@ -25,8 +25,7 @@ import java.nio.file.Path;
 @Mod("beeings")
 public final class BeeingsForge implements BeeingsPlatform {
     private static Channel<CustomPacketPayload> bubbles;
-    /^* Advertised only, never sent: lets clients see that this server runs Beeings. ^/
-    static Channel<CustomPacketPayload> hello;
+    private static Channel<CustomPacketPayload> hello;
 
     public BeeingsForge(FMLJavaModLoadingContext context) {
         BeeingsPlatform.install(this);
@@ -38,8 +37,9 @@ public final class BeeingsForge implements BeeingsPlatform {
                         (payload, ctx) -> dev.beeings.BeeingsClient.bubbleReceived(payload))
                 .build();
         hello = ChannelBuilder.named(BeePayloads.Hello.ID.id()).optional().payloadChannel()
-                .play().serverbound()
-                .add(BeePayloads.Hello.ID, BeePayloads.HELLO_CODEC, (payload, ctx) -> ctx.setPacketHandled(true))
+                .play().clientbound()
+                .addMain(BeePayloads.Hello.ID, BeePayloads.HELLO_CODEC,
+                        (payload, ctx) -> dev.beeings.BeeingsClient.helloReceived())
                 .build();
 
         //? if >=1.21.8 {
@@ -89,13 +89,17 @@ public final class BeeingsForge implements BeeingsPlatform {
     }
 
     @Override
-    public boolean canSendBubble(ServerPlayer player) {
-        return bubbles.isRemotePresent(player.connection.getConnection());
+    public boolean canSend(ServerPlayer player, CustomPacketPayload.Type<?> type) {
+        return channel(type).isRemotePresent(player.connection.getConnection());
     }
 
     @Override
-    public void sendBubble(ServerPlayer player, BeePayloads.Bubble bubble) {
-        bubbles.send(bubble, player.connection.getConnection());
+    public void send(ServerPlayer player, CustomPacketPayload payload) {
+        channel(payload.type()).send(payload, player.connection.getConnection());
+    }
+
+    private static Channel<CustomPacketPayload> channel(CustomPacketPayload.Type<?> type) {
+        return type == BeePayloads.Bubble.ID ? bubbles : hello;
     }
 }
 *///?}

@@ -5,11 +5,12 @@ import dev.beeings.brain.BeeReply;
 import dev.beeings.network.BeePayloads;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.entity.animal.bee.Bee;
+import org.slf4j.LoggerFactory;
+
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
 
 /**
  * Client-side hooks. Loader entrypoints forward their client events here; nothing in this class depends on a loader.
@@ -18,9 +19,11 @@ public final class BeeingsClient {
     private static volatile BeeBrain brain;
     private static BeeScheduler scheduler;
     private static final Map<Bee, ServerReaction> reactions = new WeakHashMap<>();
-    private static boolean receivedServerReaction;
+    /** The connection whose server announced Beeings (or sent a bubble); a new connection starts on the fallback. */
+    private static Object serverConnection;
+    /** The connection seen on the last tick, to drop server bubbles from a previous one. */
+    private static Object lastConnection;
     private static BeeingsConfig config;
-    private static BooleanSupplier serverHasBeeings = () -> false;
 
     private BeeingsClient() {
     }
@@ -53,17 +56,12 @@ public final class BeeingsClient {
     }
 
     static boolean serverAuthoritative() {
-        return receivedServerReaction || Minecraft.getInstance().getConnection() != null
-                && serverHasBeeings.getAsBoolean();
+        Object connection = Minecraft.getInstance().getConnection();
+        return connection != null && connection == serverConnection;
     }
 
-    /**
-     * Call once from the loader's client entrypoint, after the platform is installed.
-     *
-     * @param serverHasBeeings whether the connected server advertises the {@code beeings:hello} channel
-     */
-    public static void init(BooleanSupplier serverHasBeeings) {
-        BeeingsClient.serverHasBeeings = Objects.requireNonNull(serverHasBeeings);
+    /** Call once from the loader's client entrypoint, after the platform is installed. */
+    public static void init() {
         config = BeeingsConfig.load();
         BeeBubble.style = BeeBubble.Style.of(config.bubbleStyle);
         BeeBubble.hideWithHud = config.hideBubblesWithHud;
@@ -71,8 +69,13 @@ public final class BeeingsClient {
         if (config.enabled) scheduler = new BeeScheduler(config);
     }
 
-    /** End of every client tick. */
+    /** End of every client tick (driven by a mixin on {@code Minecraft.tick}, the same on every loader). */
     public static void tick(Minecraft client) {
+        Object connection = client.getConnection();
+        if (connection != lastConnection) {
+            lastConnection = connection;
+            reactions.clear();
+        }
         if (scheduler != null) scheduler.tick(client);
     }
 
@@ -80,9 +83,10 @@ public final class BeeingsClient {
         if (scheduler != null) scheduler.close();
     }
 
-    public static void disconnected() {
-        receivedServerReaction = false;
-        reactions.clear();
+    /** The server announced that it runs Beeings: hand bubbles over to it. Call on the client thread. */
+    public static void helloReceived() {
+        if (!serverAuthoritative()) LoggerFactory.getLogger("Beeings").info("Server runs Beeings; bubbles come from the server");
+        serverConnection = Minecraft.getInstance().getConnection();
     }
 
     /** A bubble packet from the server; call on the client thread. */
@@ -92,7 +96,7 @@ public final class BeeingsClient {
 
     /** A bubble packet from the server; call on the client thread. */
     public static void bubbleReceived(Minecraft client, BeePayloads.Bubble payload) {
-        receivedServerReaction = true;
+        serverConnection = client.getConnection();
         if (!config.enabled || client.level == null || !(client.level.getEntity(payload.entityId()) instanceof Bee bee)) {
             return;
         }

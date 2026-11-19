@@ -6,7 +6,8 @@
   "client": [
     "BeeEntityRendererMixin",
     "BeeRenderStateMixin",
-    "EntityRendererMixin"
+    "EntityRendererMixin",
+    "MinecraftMixin"
   ],
   "injectors": {
     "defaultRequire": 1
