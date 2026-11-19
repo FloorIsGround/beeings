@@ -1,5 +1,6 @@
 package dev.beeings.fabric;
 
+//? if fabric {
 import dev.beeings.BeeingsServer;
 import dev.beeings.network.BeePayloads;
 import dev.beeings.platform.BeeingsPlatform;
@@ -57,3 +58,4 @@ public final class BeeingsFabric implements ModInitializer, BeeingsPlatform {
         ServerPlayNetworking.send(player, bubble);
     }
 }
+//?}

@@ -1,6 +1,6 @@
 # Beeings
 
-Beeings makes Minecraft bees feel a little more alive: they have moods and react to you, the weather, the world around them and each other, in tiny mood-tinted speech bubbles. The bundled [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) mood models run in-process in pure Java. Install Beeings and Fabric API on Minecraft 1.21.11.
+Beeings makes Minecraft bees feel a little more alive: they have moods and react to you, the weather, the world around them and each other, in tiny mood-tinted speech bubbles. The bundled [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) mood models run in-process in pure Java. On Minecraft 1.21.11, install Beeings with Fabric API (Fabric) or on its own (NeoForge).
 
 In singleplayer, the integrated server supplies the replies and controls bee behavior. On multiplayer, install Beeings on the server to enable shared reactions and on each client that should see the bubbles. A Beeings client on a server without Beeings generates cosmetic bubbles locally. Hold a flower within five blocks of a bee, plant one nearby, or watch a bee notice another creature.
 
@@ -8,7 +8,13 @@ Server reactions cover damage, hive and flower placement or breaks, honey harves
 
 ## Build and verify
 
-Use a Java 21 JDK. Run `./gradlew build` for the installable JAR in `build/libs/` and the JUnit suite. Run `./gradlew runClient` to try a development world, or `./gradlew runClientGameTest` to exercise the integrated server with deterministic replies and the real 12M model. The test copies its real-model screenshots to `build/verification/`.
+One source tree builds every loader and Minecraft version with [Stonecutter](https://stonecutter.kikugie.dev): each target is a Gradle subproject named `<minecraft>-<loader>` (see `settings.gradle.kts`), with per-target versions in `stonecutter.properties.toml`. Loader-specific code lives only in `dev.beeings.fabric` / `dev.beeings.neoforge`, guarded by `//? if fabric {` comments; everything else is shared.
+
+Run Gradle on a Java 25 JDK (Stonecutter needs it); the mod itself still compiles for Java 21.
+
+- `./gradlew build`: every target's JAR (in `versions/<target>/build/libs/`) plus the JUnit suite.
+- `./gradlew :1.21.11-fabric:runClient` or `:1.21.11-neoforge:runClient` to try a development world.
+- `./gradlew :1.21.11-fabric:runClientGameTest`: the in-game test suite (Fabric only), with deterministic replies and the real 12M model; screenshots land in `versions/1.21.11-fabric/build/verification/`.
 
 ## Configure
 

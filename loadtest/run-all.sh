@@ -8,13 +8,14 @@
 #
 # Each scenario:
 #   - wipes run/loadtest and writes server.properties / eula / config/beeings.json
-#   - ./gradlew runServerLoadTest with -Ploadtest.name / -Ploadtest.args
+#   - ./gradlew :1.21.11-fabric:runServerLoadTest with -Ploadtest.name / -Ploadtest.args
 #   - the in-process harness (dev.beeings.loadtest) stops the server itself and
 #     writes run/loadtest/results.json, copied to loadtest/results/<name>.json
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export JAVA_HOME="${JAVA_HOME:-/home/floor/.jdks/temurin-21.0.13}"
+# Gradle itself must run on Java 25+ (Stonecutter); the toolchain still compiles the mod for Java 21.
+export JAVA_HOME="${JAVA_HOME:-$HOME/.jdks/jdk-25.0.5.1+2}"
 RUN="$ROOT/run/loadtest"
 RESULTS="$ROOT/loadtest/results"
 QUICK="${1:-}"
@@ -46,7 +47,7 @@ run_scenario() {
 }
 EOF
   local full_args="$args,window=$window,warmup=$warmup"
-  if timeout 480 "$ROOT/gradlew" runServerLoadTest -Ploadtest.name="$name" \
+  if timeout 480 "$ROOT/gradlew" :1.21.11-fabric:runServerLoadTest -Ploadtest.name="$name" \
       -Ploadtest.args="$full_args" --console=plain > "$RESULTS/$name.runlog" 2>&1; then
     if [ -f "$RUN/results.json" ]; then
       cp "$RUN/results.json" "$RESULTS/$name.json"
