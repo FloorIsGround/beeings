@@ -7,7 +7,9 @@
   "authors": ["FloorIsTired"],
   "contributors": ["schizophyllume (BeeLLM models, Apache-2.0)"],
   "contact": {
-    "homepage": "https://modrinth.com/user/flooristired"
+    "homepage": "https://modrinth.com/user/flooristired",
+    "sources": "https://github.com/FloorIsGround/beeings",
+    "issues": "https://github.com/FloorIsGround/beeings/issues"
   },
   "license": ["MIT", "Apache-2.0"],
   "environment": "*",
@@ -19,7 +21,7 @@
   "depends": {
     "fabricloader": ">=${loader}",
     "minecraft": "${minecraft}",
-    "java": ">=21",
+    "java": ">=${java}",
     "fabric-api": ">=${fabric_api}"
   }
 }
