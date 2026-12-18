@@ -20,23 +20,24 @@ are read-only loadtest mixins (counters, accessors) plus the public
 - `resources/beeings-loadtest.mixins.json` — the harness mixins (shared).
 - `fabric/`, `neoforge/`, `forge/` — only the mod descriptor per loader (plus an empty `@Mod`
   class on NeoForge and Forge).
-- `template/server.properties`, `template/eula.txt` — fresh run dir per scenario.
-- `run-all.sh` — the scenario matrix driver (see below).
-- `aggregate.py` — turns `results/<loader>/*.json` into the markdown results table
-  (`--results-dir`). Files directly in `results/` are the older Fabric-only runs from before the
-  multi-loader port.
+- `template/server.properties`, `template/eula.txt` — fresh isolated run dir per scenario (`run/loadtest/<loader>/<name>`).
+- `run-all.sh` — the scenario matrix driver (see below). Uses `:1.21.11-<loader>:prepareLoadtestLaunch` once per run to avoid repeating Gradle configuration per scenario on Fabric/NeoForge, exits non-zero on any failure, never silently reuses stale JSONs without `--resume`, and supports `--interleave` counterbalancing in `compare` mode.
+- `aggregate.py` — validates completion (`reason == "done"`), sample counts, and provenance/JFR compatibility, pools all repeat runs (call-weighted latency means + p95 ranges, mean rates/heap/state), and turns `*.json` into the markdown results table (`--results-dir`, `--strict`). Tested by `test_aggregate.py`.
 - `analyze-jfr.py` — top hot methods from a recorded `.jfr` profile.
 
 ## Running
 
 ```bash
 export JAVA_HOME=$HOME/.jdks/jdk-25.0.5.1+2   # Gradle runs on Java 25+; the mod still builds for Java 21
-./loadtest/run-all.sh            # full matrix (~2 h, 28 server runs)
-./loadtest/run-all.sh quick      # 200-bee smoke (three runs, ~4 min)
-LOADER=neoforge ./loadtest/run-all.sh compare   # cross-loader set (six runs, ~10 min); fabric|neoforge|forge
+./loadtest/run-all.sh                         # full matrix (28 server runs; warmup=400, window=1200)
+./loadtest/run-all.sh quick                   # 200-bee smoke (~1 min, warmup=100, window=200 -> build/loadtest/quick/<loader>)
+./loadtest/run-all.sh compare --loader neoforge --interleave --repeats 3   # counterbalanced cross-loader compare
+./loadtest/run-all.sh compare --fast --interleave --cohort dev             # faster preset (warmup=150, window=300)
+./loadtest/run-all.sh compare --resume                                     # skip scenarios with existing completed JSON
 ```
 
-Every loader has a `:1.21.11-<loader>:runServerLoadTest` task. On Forge it is an alias: ForgeGradle 7
+Every loader has `:1.21.11-<loader>:runServerLoadTest` (supporting `-Ploadtest.runDir=...`) and
+`:1.21.11-<loader>:prepareLoadtestLaunch`. On Forge, `runServerLoadTest` is an alias: ForgeGradle 7
 only launches runs named like its own configs, so the `server` run switches to load-test mode
 (run dir, harness mod and mixins, scenario properties) when `runServerLoadTest` is requested.
 
