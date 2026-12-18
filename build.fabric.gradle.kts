@@ -101,7 +101,7 @@ if (primary) {
             val rawJvmArgs = execTask.allJvmArgs.filterNot {
                 it.startsWith("-Dbeeings.loadtest.") || it.startsWith("-Dbeeings.scout")
             }
-            val nestedArgFiles = rawJvmArgs.filter { it.startsWith("@") }
+            val nestedArgFiles = rawJvmArgs.filter { it.startsWith("@") && file(it.removePrefix("@")).isFile }
             val regularJvmArgs = rawJvmArgs.filterNot { it.startsWith("@") }.toMutableList()
             val hasClasspathInNested = nestedArgFiles.any { af ->
                 val f = file(af.removePrefix("@"))

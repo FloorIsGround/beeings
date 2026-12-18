@@ -108,7 +108,7 @@ tasks {
                 it.startsWith("-Dbeeings.loadtest.") || it.startsWith("-Dbeeings.scout")
             }
             val nestedArgFiles = mutableListOf("@" + moddevClasspathFile.get().asFile.absolutePath)
-            nestedArgFiles += rawJvmArgs.filter { it.startsWith("@") }
+            nestedArgFiles += rawJvmArgs.filter { it.startsWith("@") && file(it.removePrefix("@")).isFile }
             val regularJvmArgs = rawJvmArgs.filterNot { it.startsWith("@") }
             val jvmArgsFile = dir.resolve("jvm.args")
             jvmArgsFile.writeText(regularJvmArgs.joinToString("\n", postfix = "\n") { argQuote(it) })
