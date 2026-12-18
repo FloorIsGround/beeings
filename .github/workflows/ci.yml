@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, multiloader]
+  pull_request:
+    branches: [main, multiloader]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build & Test All Targets
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (1.21.x targets)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Java 25 (Gradle, Stonecutter, and 26.3 targets)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build all targets and run unit tests
+        run: ./gradlew build --stacktrace
+
+      - name: Collect and verify release JARs
+        run: |
+          ./tools/collect-release-jars.sh
+          (cd build/release && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload release JAR artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: beeings-release-jars
+          path: build/release/
+          retention-days: 14
