@@ -54,15 +54,45 @@ class Rcon:
     def cmd(self, command):
         return self._send(2, command)
 
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
-def wait_for(path, pattern, timeout, proc=None):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+
+def connect_rcon(port, password, timeout=10.0, poll_interval=0.2):
+    """Connect to RCON with short retries in case the server log prints Done slightly before RCON binds."""
+    deadline = time.monotonic() + timeout
+    last_err = None
+    while time.monotonic() < deadline:
+        try:
+            return Rcon(port, password)
+        except OSError as e:
+            last_err = e
+            time.sleep(poll_interval)
+    raise ConnectionError(f"Could not connect to RCON on port {port}: {last_err}")
+
+
+def wait_for(path, pattern, timeout, proc=None, poll_interval=0.25):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if path.exists() and re.search(pattern, path.read_text(errors="replace")):
             return True
         if proc is not None and proc.poll() is not None:
             return False
-        time.sleep(2)
+        time.sleep(poll_interval)
+    return False
+
+
+def wait_for_condition(predicate, timeout, proc=None, poll_interval=0.25):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        if proc is not None and proc.poll() is not None:
+            return False
+        time.sleep(poll_interval)
     return False
 
 
@@ -130,39 +160,53 @@ def main():
     gradle = [str(ROOT / "gradlew"), "--console=plain"]
     report, ok = [], True
     server_log = server_dir / "logs" / "latest.log"
+    client_log = client_dir / "logs" / "latest.log"
+    client_log.unlink(missing_ok=True)
     server = subprocess.Popen(gradle + [f":{target}:runServer"], cwd=ROOT, env=env,
+                              stdin=subprocess.DEVNULL,
                               stdout=open(out_dir / f"{name}-server.out", "w"), stderr=subprocess.STDOUT)
     client = None
+    rcon = None
     try:
         if not wait_for(server_log, r"Done \(", 600, server):
             report.append("server did not start")
             ok = False
             return
-        rcon = Rcon(RCON_PORT, PASSWORD)
+        rcon = connect_rcon(RCON_PORT, PASSWORD)
         for c in ["time set noon", "weather clear 100000", "forceload add -16 -16 16 16"]:
             rcon.cmd(c)
         client = subprocess.Popen(gradle + [f":{target}:runClient",
                                             f"-PclientArgs=--quickPlayMultiplayer 127.0.0.1:{PORT} --username {PLAYER}"],
-                                  cwd=ROOT, env=env, stdout=open(out_dir / f"{name}-client.out", "w"),
+                                  cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=open(out_dir / f"{name}-client.out", "w"),
                                   stderr=subprocess.STDOUT)
         if not wait_for(server_log, rf"{PLAYER}.*(joined the game|logged in)", 600, client):
             report.append("client did not join")
             ok = False
             return
-        time.sleep(8)
+        # Wait for the client window and (when enabled) server Beeings announcement instead of a fixed 8 s sleep.
+        window = None
+        client_resolved = client_dir.resolve()
+        if not disabled:
+            wait_for(client_log, r"Server runs Beeings", 10, client)
+        wait_for_condition(lambda: game_window(client_resolved) is not None, 8, client)
+        window = game_window(client_resolved)
+        # Brief settle so client world/camera finishes initial frame before teleport & summon.
+        time.sleep(1.5 if disabled else 0.75)
         for c in [f"tp {PLAYER} 0 -59 -5 0 10", "time set noon",
                   f"execute at {PLAYER} run summon minecraft:bee ~-1.5 ~1.2 ~4 {{NoAI:1b}}",
                   f"execute at {PLAYER} run summon minecraft:bee ~1.5 ~1.2 ~4 {{NoAI:1b}}",
                   f"execute at {PLAYER} run summon minecraft:bee ~0 ~1.8 ~6 {{NoAI:1b}}"]:
             report.append(f"> {c}: {rcon.cmd(c).strip()}")
-        time.sleep(3)
+        # Verify bees exist in the world via RCON instead of a fixed 3 s sleep, plus a short tick settle.
+        wait_for_condition(lambda: "Test passed" in rcon.cmd("execute if entity @e[type=minecraft:bee]"), 5, server)
+        time.sleep(0.5)
         report.append(f"> damage: {rcon.cmd(f'damage @e[type=minecraft:bee,limit=1,sort=nearest] 1 minecraft:player_attack by {PLAYER}').strip()}")
         report.append(f"> flower: {rcon.cmd(f'item replace entity {PLAYER} weapon.mainhand with minecraft:poppy').strip()}")
         # Bubbles last a few seconds, and local (fallback) ones appear sooner than server ones, so take a few shots.
-        window = None
         for shot, delay in enumerate((2, 2, wait)):
             time.sleep(delay)
-            window = window or game_window(client_dir.resolve())
+            window = window or game_window(client_resolved)
             if not window:
                 continue
             xwd = out_dir / f"{name}.xwd"
@@ -179,13 +223,14 @@ def main():
         report.append(f"smoke driver error: {e!r}")
         ok = False
     finally:
+        if rcon is not None:
+            rcon.close()
         if client is not None:
             kill_tree(client)
         try:
             server.wait(60)
         except subprocess.TimeoutExpired:
             kill_tree(server)
-        client_log = client_dir / "logs" / "latest.log"
         for side, log in (("server", server_log), ("client", client_log)):
             text = log.read_text(errors="replace") if log.exists() else ""
             hits = [l for l in text.splitlines() if ERRORS.search(l)]
