@@ -4,7 +4,8 @@ import java.util.Arrays;
 
 /**
  * Llama-architecture transformer forward pass in plain Java (no native code).
- * Weights are immutable and shared; per-generation state lives in {@link State}.
+ * Weights are immutable {@link WeightMatrix} instances (F32/F16 or Q8_0) shared across threads;
+ * per-generation state lives in {@link State}.
  */
 public final class LlamaModel {
     private static final int INITIAL_ROPE_POS = 256;
@@ -13,11 +14,10 @@ public final class LlamaModel {
     final int dim, nLayers, nHeads, nKvHeads, headDim, hiddenDim, vocabSize, ropeDim;
     final float eps, ropeBase;
 
-    final float[] tokenEmbd, outputNorm;
-    final float[][] outputT; // [dim][vocabSize]
+    final WeightMatrix tokenEmbd, output;
+    final float[] outputNorm;
     final float[][] attnNorm, ffnNorm;
-    // Transposed per-layer weights [layer][in][out] so inner loops over contiguous out[] auto-vectorize in HotSpot C2.
-    final float[][][] wqT, wkT, wvT, woT, wGateT, wUpT, wDownT;
+    final WeightMatrix[] wq, wk, wv, wo, wGate, wUp, wDown;
 
     private volatile float[][] ropeCos;
     private volatile float[][] ropeSin;
@@ -35,57 +35,34 @@ public final class LlamaModel {
         eps = g.getFloat("llama.attention.layer_norm_rms_epsilon", 1e-5f);
         ropeBase = g.getFloat("llama.rope.freq_base", 10000f);
 
-        tokenEmbd = g.takeFloats("token_embd.weight");
-        vocabSize = tokenEmbd.length / dim;
+        tokenEmbd = g.takeMatrix("token_embd.weight");
+        vocabSize = tokenEmbd.rows();
         outputNorm = g.takeFloats("output_norm.weight");
-        float[] outputRaw = g.hasTensor("output.weight") ? g.takeFloats("output.weight") : tokenEmbd;
-        outputT = transposeToRows(outputRaw, dim, vocabSize);
-
-        int qDim = nHeads * headDim;
-        int kvDim = kvDim();
+        output = g.hasTensor("output.weight") ? g.takeMatrix("output.weight") : tokenEmbd;
 
         attnNorm = new float[nLayers][];
-        wqT = new float[nLayers][][];
-        wkT = new float[nLayers][][];
-        wvT = new float[nLayers][][];
-        woT = new float[nLayers][][];
+        wq = new WeightMatrix[nLayers];
+        wk = new WeightMatrix[nLayers];
+        wv = new WeightMatrix[nLayers];
+        wo = new WeightMatrix[nLayers];
         ffnNorm = new float[nLayers][];
-        wGateT = new float[nLayers][][];
-        wUpT = new float[nLayers][][];
-        wDownT = new float[nLayers][][];
+        wGate = new WeightMatrix[nLayers];
+        wUp = new WeightMatrix[nLayers];
+        wDown = new WeightMatrix[nLayers];
         for (int l = 0; l < nLayers; l++) {
             String p = "blk." + l + ".";
             attnNorm[l] = g.takeFloats(p + "attn_norm.weight");
-            wqT[l] = transposeToRows(g.takeFloats(p + "attn_q.weight"), dim, qDim);
-            wkT[l] = transposeToRows(g.takeFloats(p + "attn_k.weight"), dim, kvDim);
-            wvT[l] = transposeToRows(g.takeFloats(p + "attn_v.weight"), dim, kvDim);
-            woT[l] = transposeToRows(g.takeFloats(p + "attn_output.weight"), qDim, dim);
+            wq[l] = g.takeMatrix(p + "attn_q.weight");
+            wk[l] = g.takeMatrix(p + "attn_k.weight");
+            wv[l] = g.takeMatrix(p + "attn_v.weight");
+            wo[l] = g.takeMatrix(p + "attn_output.weight");
             ffnNorm[l] = g.takeFloats(p + "ffn_norm.weight");
-            wGateT[l] = transposeToRows(g.takeFloats(p + "ffn_gate.weight"), dim, hiddenDim);
-            wUpT[l] = transposeToRows(g.takeFloats(p + "ffn_up.weight"), dim, hiddenDim);
-            wDownT[l] = transposeToRows(g.takeFloats(p + "ffn_down.weight"), hiddenDim, dim);
+            wGate[l] = g.takeMatrix(p + "ffn_gate.weight");
+            wUp[l] = g.takeMatrix(p + "ffn_up.weight");
+            wDown[l] = g.takeMatrix(p + "ffn_down.weight");
         }
 
         buildRopeTables(INITIAL_ROPE_POS);
-    }
-
-    /** Converts ggml row-major {@code W[outDim][in]} into {@code W_T[in][outDim]} for SIMD-friendly matmul. */
-    private static float[][] transposeToRows(float[] w, int in, int outDim) {
-        float[][] t = new float[in][outDim];
-        final int tile = 32;
-        for (int o0 = 0; o0 < outDim; o0 += tile) {
-            int oEnd = Math.min(o0 + tile, outDim);
-            for (int i0 = 0; i0 < in; i0 += tile) {
-                int iEnd = Math.min(i0 + tile, in);
-                for (int o = o0; o < oEnd; o++) {
-                    int base = o * in;
-                    for (int i = i0; i < iEnd; i++) {
-                        t[i][o] = w[base + i];
-                    }
-                }
-            }
-        }
-        return t;
     }
 
     private synchronized void buildRopeTables(int length) {
@@ -132,6 +109,10 @@ public final class LlamaModel {
         final float[] hb = new float[hiddenDim], hb2 = new float[hiddenDim];
         final float[] logits = new float[vocabSize];
         final float[][] keyCache, valueCache;
+
+        // Reusable Q8_0 matmul block accumulator scratch (zero allocation per token)
+        final float[] matmulScratch = new float[Math.max(vocabSize, Math.max(hiddenDim, Math.max(dim, nHeads * headDim)))];
+        final float[][] batchAcc = new float[4][Math.max(hiddenDim, Math.max(dim, nHeads * headDim))];
 
         // Reusable primitive sampler scratch (zero allocation per token)
         final int[] sampleIdx = new int[vocabSize];
@@ -205,8 +186,8 @@ public final class LlamaModel {
         s.ensureCapacity(pos + 1);
         ensureRopeCapacity(pos + 1);
         float[] x = s.x;
-        System.arraycopy(tokenEmbd, token * dim, x, 0, dim);
-        int qDim = nHeads * headDim;
+        float[] scratch = s.matmulScratch;
+        tokenEmbd.copyRow(token, x);
         int kvDim = kvDim();
         int groups = nHeads / nKvHeads;
         float scale = (float) (1.0 / Math.sqrt(headDim));
@@ -215,9 +196,9 @@ public final class LlamaModel {
 
         for (int l = 0; l < nLayers; l++) {
             rmsnorm(s.xb, x, attnNorm[l], eps);
-            matmulT(s.q, s.xb, wqT[l], dim, qDim);
-            matmulT(s.k, s.xb, wkT[l], dim, kvDim);
-            matmulT(s.v, s.xb, wvT[l], dim, kvDim);
+            wq[l].matmul(s.q, s.xb, scratch);
+            wk[l].matmul(s.k, s.xb, scratch);
+            wv[l].matmul(s.v, s.xb, scratch);
             rope(s.q, nHeads, cos, sin);
             rope(s.k, nKvHeads, cos, sin);
             System.arraycopy(s.k, 0, s.keyCache[l], pos * kvDim, kvDim);
@@ -249,22 +230,22 @@ public final class LlamaModel {
                     for (int i = 0; i < headDim; i++) s.attOut[qOff + i] += a * vc[vOff + i];
                 }
             }
-            matmulT(s.xb, s.attOut, woT[l], qDim, dim);
+            wo[l].matmul(s.xb, s.attOut, scratch);
             for (int i = 0; i < dim; i++) x[i] += s.xb[i];
 
             rmsnorm(s.xb, x, ffnNorm[l], eps);
-            matmulT(s.hb, s.xb, wGateT[l], dim, hiddenDim);
-            matmulT(s.hb2, s.xb, wUpT[l], dim, hiddenDim);
+            wGate[l].matmul(s.hb, s.xb, scratch);
+            wUp[l].matmul(s.hb2, s.xb, scratch);
             for (int i = 0; i < hiddenDim; i++) {
                 float g = s.hb[i];
                 s.hb[i] = g / (1f + (float) Math.exp(-g)) * s.hb2[i];
             }
-            matmulT(s.xb, s.hb, wDownT[l], hiddenDim, dim);
+            wDown[l].matmul(s.xb, s.hb, scratch);
             for (int i = 0; i < dim; i++) x[i] += s.xb[i];
         }
         if (computeLogits) {
             rmsnorm(x, x, outputNorm, eps);
-            matmulT(s.logits, x, outputT, dim, vocabSize);
+            output.matmul(s.logits, x, scratch);
         }
     }
 
@@ -284,7 +265,6 @@ public final class LlamaModel {
         ensureRopeCapacity(endPos);
         s.ensureBatchCapacity(count);
 
-        int qDim = nHeads * headDim;
         int kvDim = kvDim();
         int groups = nHeads / nKvHeads;
         float scale = (float) (1.0 / Math.sqrt(headDim));
@@ -297,11 +277,12 @@ public final class LlamaModel {
         float[][] attOutBatch = s.attOutBatch;
         float[][] hbBatch = s.hbBatch;
         float[][] hb2Batch = s.hb2Batch;
+        float[][] batchAcc = s.batchAcc;
         float[][] cosTab = ropeCos;
         float[][] sinTab = ropeSin;
 
         for (int t = 0; t < count; t++) {
-            System.arraycopy(tokenEmbd, tokens[startPos + t] * dim, xBatch[t], 0, dim);
+            tokenEmbd.copyRow(tokens[startPos + t], xBatch[t]);
         }
 
         for (int l = 0; l < nLayers; l++) {
@@ -310,9 +291,9 @@ public final class LlamaModel {
                 rmsnorm(xbBatch[t], xBatch[t], an, eps);
             }
 
-            matmulBatchT(qBatch, xbBatch, wqT[l], dim, qDim, count);
-            matmulBatchT(kBatch, xbBatch, wkT[l], dim, kvDim, count);
-            matmulBatchT(vBatch, xbBatch, wvT[l], dim, kvDim, count);
+            wq[l].matmulBatch(qBatch, xbBatch, count, batchAcc);
+            wk[l].matmulBatch(kBatch, xbBatch, count, batchAcc);
+            wv[l].matmulBatch(vBatch, xbBatch, count, batchAcc);
 
             float[] kc = s.keyCache[l];
             float[] vc = s.valueCache[l];
@@ -356,7 +337,7 @@ public final class LlamaModel {
                 }
             }
 
-            matmulBatchT(xbBatch, attOutBatch, woT[l], qDim, dim, count);
+            wo[l].matmulBatch(xbBatch, attOutBatch, count, batchAcc);
             for (int t = 0; t < count; t++) {
                 float[] xt = xBatch[t], xbt = xbBatch[t];
                 for (int i = 0; i < dim; i++) xt[i] += xbt[i];
@@ -366,8 +347,8 @@ public final class LlamaModel {
             for (int t = 0; t < count; t++) {
                 rmsnorm(xbBatch[t], xBatch[t], fn, eps);
             }
-            matmulBatchT(hbBatch, xbBatch, wGateT[l], dim, hiddenDim, count);
-            matmulBatchT(hb2Batch, xbBatch, wUpT[l], dim, hiddenDim, count);
+            wGate[l].matmulBatch(hbBatch, xbBatch, count, batchAcc);
+            wUp[l].matmulBatch(hb2Batch, xbBatch, count, batchAcc);
 
             for (int t = 0; t < count; t++) {
                 float[] hbt = hbBatch[t], hb2t = hb2Batch[t];
@@ -377,7 +358,7 @@ public final class LlamaModel {
                 }
             }
 
-            matmulBatchT(xbBatch, hbBatch, wDownT[l], hiddenDim, dim, count);
+            wDown[l].matmulBatch(xbBatch, hbBatch, count, batchAcc);
             for (int t = 0; t < count; t++) {
                 float[] xt = xBatch[t], xbt = xbBatch[t];
                 for (int i = 0; i < dim; i++) xt[i] += xbt[i];
@@ -387,7 +368,7 @@ public final class LlamaModel {
         if (computeLastLogits) {
             System.arraycopy(xBatch[count - 1], 0, s.x, 0, dim);
             rmsnorm(s.x, s.x, outputNorm, eps);
-            matmulT(s.logits, s.x, outputT, dim, vocabSize);
+            output.matmul(s.logits, s.x, s.matmulScratch);
         }
     }
 
@@ -411,74 +392,5 @@ public final class LlamaModel {
         for (float v : x) ss += v * v;
         float inv = (float) (1.0 / Math.sqrt(ss / x.length + eps));
         for (int i = 0; i < x.length; i++) out[i] = x[i] * inv * w[i];
-    }
-
-    /**
-     * Single-token matrix-vector multiply using transposed {@code wT[in][outDim]} with 4-way {@code i}
-     * unrolling. Contiguous inner loops over {@code out[]} auto-vectorize via HotSpot C2 SuperWord
-     * while preserving exact left-to-right FP summation order.
-     */
-    private static void matmulT(float[] out, float[] x, float[][] wT, int in, int outDim) {
-        Arrays.fill(out, 0, outDim, 0f);
-        int i = 0;
-        for (; i + 3 < in; i += 4) {
-            float x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
-            float[] r0 = wT[i], r1 = wT[i + 1], r2 = wT[i + 2], r3 = wT[i + 3];
-            for (int o = 0; o < outDim; o++) {
-                out[o] = (((out[o] + x0 * r0[o]) + x1 * r1[o]) + x2 * r2[o]) + x3 * r3[o];
-            }
-        }
-        for (; i < in; i++) {
-            float xi = x[i];
-            float[] r = wT[i];
-            for (int o = 0; o < outDim; o++) {
-                out[o] += xi * r[o];
-            }
-        }
-    }
-
-    /**
-     * Batched GEMM using transposed {@code wT[in][outDim]}: processes 4 tokens at once per weight row
-     * so each weight vector is loaded once and reused across 4 SIMD output streams with exact FP order.
-     */
-    private static void matmulBatchT(float[][] outRows, float[][] xRows, float[][] wT, int in, int outDim, int count) {
-        int t = 0;
-        for (; t + 3 < count; t += 4) {
-            float[] x0 = xRows[t], x1 = xRows[t + 1], x2 = xRows[t + 2], x3 = xRows[t + 3];
-            float[] o0 = outRows[t], o1 = outRows[t + 1], o2 = outRows[t + 2], o3 = outRows[t + 3];
-            Arrays.fill(o0, 0, outDim, 0f);
-            Arrays.fill(o1, 0, outDim, 0f);
-            Arrays.fill(o2, 0, outDim, 0f);
-            Arrays.fill(o3, 0, outDim, 0f);
-            for (int i = 0; i < in; i++) {
-                float xv0 = x0[i], xv1 = x1[i], xv2 = x2[i], xv3 = x3[i];
-                float[] wRow = wT[i];
-                for (int o = 0; o < outDim; o++) {
-                    float wv = wRow[o];
-                    o0[o] += xv0 * wv;
-                    o1[o] += xv1 * wv;
-                    o2[o] += xv2 * wv;
-                    o3[o] += xv3 * wv;
-                }
-            }
-        }
-        for (; t + 1 < count; t += 2) {
-            float[] x0 = xRows[t], x1 = xRows[t + 1];
-            float[] o0 = outRows[t], o1 = outRows[t + 1];
-            Arrays.fill(o0, 0, outDim, 0f);
-            Arrays.fill(o1, 0, outDim, 0f);
-            for (int i = 0; i < in; i++) {
-                float xv0 = x0[i], xv1 = x1[i];
-                float[] wRow = wT[i];
-                for (int o = 0; o < outDim; o++) {
-                    float wv = wRow[o];
-                    o0[o] += xv0 * wv;
-                    o1[o] += xv1 * wv;
-                }
-            }
-        }
-        if (t < count) {
-            matmulT(outRows[t], xRows[t], wT, in, outDim);
-        }
     }
 }

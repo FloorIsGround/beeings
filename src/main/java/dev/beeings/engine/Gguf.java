@@ -18,18 +18,23 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Minimal GGUF (v2/v3) streaming reader: parses metadata and streams F32/F16 tensors
- * directly into final {@code float[]} arrays without buffering the full file in heap.
+ * Minimal GGUF (v2/v3) streaming reader: parses metadata and streams F32/F16/Q8_0 tensors
+ * directly into their final {@code float[]} or {@link WeightMatrix} buffers without buffering
+ * the full file in heap.
  */
 public final class Gguf {
     private static final int MAGIC = 0x46554747; // "GGUF" little-endian
-    private static final int TYPE_F32 = 0;
-    private static final int TYPE_F16 = 1;
+    public static final int TYPE_F32 = 0;
+    public static final int TYPE_F16 = 1;
+    public static final int TYPE_Q8_0 = 8;
+    private static final int Q8_0_BLOCK_SIZE = WeightMatrix.Q8_0_BLOCK_SIZE;
+    private static final int Q8_0_BLOCK_BYTES = 2 + Q8_0_BLOCK_SIZE; // fp16 scale + 32 int8 quants
     private static final int STREAM_BUF_SIZE = 64 * 1024;
 
     public final Map<String, Object> metadata = new LinkedHashMap<>();
     private final Map<String, TensorInfo> tensors = new LinkedHashMap<>();
     private final Map<String, float[]> tensorFloats = new HashMap<>();
+    private final Map<String, WeightMatrix> tensorMatrices = new HashMap<>();
 
     public record TensorInfo(String name, long[] shape, int type, long offset) {
         public long elementCount() {
@@ -82,7 +87,7 @@ public final class Gguf {
 
         if (tensors.isEmpty()) return;
 
-        // Stream tensors in ascending file-offset order directly into their final float[] arrays.
+        // Stream tensors in ascending file-offset order directly into their final arrays.
         List<TensorInfo> ordered = new ArrayList<>(tensors.values());
         ordered.sort(Comparator.comparingLong(TensorInfo::offset));
 
@@ -91,13 +96,15 @@ public final class Gguf {
         FloatBuffer floatView = chunkView.asFloatBuffer();
 
         TensorInfo prevInfo = null;
-        float[] prevData = null;
+        float[] prevFloats = null;
+        WeightMatrix prevMatrix = null;
 
         for (TensorInfo t : ordered) {
             long targetPos = dataStart + t.offset();
             if (prevInfo != null && t.offset() == prevInfo.offset()
                     && t.type() == prevInfo.type() && t.elementCount() == prevInfo.elementCount()) {
-                tensorFloats.put(t.name(), prevData);
+                if (prevFloats != null) tensorFloats.put(t.name(), prevFloats);
+                if (prevMatrix != null) tensorMatrices.put(t.name(), prevMatrix);
                 continue;
             }
             if (targetPos < r.pos) {
@@ -108,9 +115,9 @@ public final class Gguf {
                 r.skipExact(targetPos - r.pos);
             }
             int n = Math.toIntExact(t.elementCount());
-            float[] out = new float[n];
             switch (t.type()) {
                 case TYPE_F32 -> {
+                    float[] out = new float[n];
                     int maxFloats = chunk.length / 4;
                     int filled = 0;
                     while (filled < n) {
@@ -120,8 +127,12 @@ public final class Gguf {
                         floatView.get(out, filled, take);
                         filled += take;
                     }
+                    tensorFloats.put(t.name(), out);
+                    prevFloats = out;
+                    prevMatrix = null;
                 }
                 case TYPE_F16 -> {
+                    float[] out = new float[n];
                     int maxHalfs = chunk.length / 2;
                     int filled = 0;
                     while (filled < n) {
@@ -132,13 +143,54 @@ public final class Gguf {
                         }
                         filled += take;
                     }
+                    tensorFloats.put(t.name(), out);
+                    prevFloats = out;
+                    prevMatrix = null;
+                }
+                case TYPE_Q8_0 -> {
+                    if (t.shape().length < 1 || t.shape().length > 2) {
+                        throw new IllegalArgumentException(
+                                "Q8_0 tensor " + t.name() + " must be 1D or 2D, got " + Arrays.toString(t.shape()));
+                    }
+                    int cols = Math.toIntExact(t.shape()[0]);
+                    int rows = t.shape().length == 2 ? Math.toIntExact(t.shape()[1]) : 1;
+                    if (cols <= 0 || (cols % Q8_0_BLOCK_SIZE) != 0) {
+                        throw new IllegalArgumentException(
+                                "Q8_0 tensor " + t.name() + " inner dim " + cols + " is not divisible by " + Q8_0_BLOCK_SIZE);
+                    }
+                    int blocksPerRow = cols / Q8_0_BLOCK_SIZE;
+                    int totalBlocks = rows * blocksPerRow;
+                    byte[] q8T = new byte[n];
+                    float[] scalesT = new float[totalBlocks];
+                    int maxBlocks = chunk.length / Q8_0_BLOCK_BYTES;
+                    int blockIdx = 0;
+                    while (blockIdx < totalBlocks) {
+                        int takeBlocks = Math.min(maxBlocks, totalBlocks - blockIdx);
+                        r.readExact(chunk, 0, takeBlocks * Q8_0_BLOCK_BYTES);
+                        int off = 0;
+                        for (int i = 0; i < takeBlocks; i++) {
+                            int gBlock = blockIdx + i;
+                            int row = gBlock / blocksPerRow;
+                            int colBlock = gBlock - row * blocksPerRow;
+                            scalesT[colBlock * rows + row] = Float.float16ToFloat(chunkView.getShort(off));
+                            int colBase = colBlock * Q8_0_BLOCK_SIZE;
+                            int qSrc = off + 2;
+                            for (int j = 0; j < Q8_0_BLOCK_SIZE; j++) {
+                                q8T[(colBase + j) * rows + row] = chunk[qSrc + j];
+                            }
+                            off += Q8_0_BLOCK_BYTES;
+                        }
+                        blockIdx += takeBlocks;
+                    }
+                    WeightMatrix mat = WeightMatrix.ofQ8_0Transposed(q8T, scalesT, rows, cols);
+                    tensorMatrices.put(t.name(), mat);
+                    prevFloats = null;
+                    prevMatrix = mat;
                 }
                 default -> throw new IllegalArgumentException(
-                        "tensor " + t.name() + " has unsupported type " + t.type() + " (only F32/F16)");
+                        "tensor " + t.name() + " has unsupported type " + t.type() + " (only F32/F16/Q8_0)");
             }
-            tensorFloats.put(t.name(), out);
             prevInfo = t;
-            prevData = out;
         }
     }
 
@@ -236,18 +288,54 @@ public final class Gguf {
         return t;
     }
 
-    /** Returns the tensor's elements in ggml order (dimension 0 contiguous). */
+    /** Returns the tensor's elements in ggml order (dimension 0 contiguous), dequantizing Q8_0 if needed. */
     public float[] floats(String name) {
         float[] out = tensorFloats.get(name);
-        if (out == null) throw new IllegalArgumentException("missing tensor " + name);
-        return out;
+        if (out != null) return out;
+        WeightMatrix mat = tensorMatrices.get(name);
+        if (mat != null) return mat.toFloats();
+        throw new IllegalArgumentException("missing tensor " + name);
     }
 
-    /** Removes and returns a tensor's float array so peak heap stays ~1x during weight layout conversion. */
+    /** Removes and returns a tensor's float array so peak heap stays ~1x during model construction. */
     float[] takeFloats(String name) {
         float[] out = tensorFloats.remove(name);
-        if (out == null) throw new IllegalArgumentException("missing tensor " + name);
-        return out;
+        if (out != null) return out;
+        WeightMatrix mat = tensorMatrices.remove(name);
+        if (mat != null) return mat.toFloats();
+        throw new IllegalArgumentException("missing tensor " + name);
+    }
+
+    /** Returns a 2D tensor as a {@link WeightMatrix} ({@code cols = shape[0]}, {@code rows = shape[1]}). */
+    public WeightMatrix matrix(String name) {
+        TensorInfo t = tensorInfo(name);
+        if (t.shape().length != 2) {
+            throw new IllegalArgumentException(
+                    "tensor " + name + " must be 2D, got " + Arrays.toString(t.shape()));
+        }
+        int cols = Math.toIntExact(t.shape()[0]);
+        int rows = Math.toIntExact(t.shape()[1]);
+        WeightMatrix mat = tensorMatrices.get(name);
+        if (mat != null) return mat;
+        float[] data = tensorFloats.get(name);
+        if (data == null) throw new IllegalArgumentException("missing tensor " + name);
+        return WeightMatrix.ofF32(data, rows, cols);
+    }
+
+    /** Removes and returns a 2D tensor as a {@link WeightMatrix} so peak heap stays ~1x during model load. */
+    WeightMatrix takeMatrix(String name) {
+        TensorInfo t = tensorInfo(name);
+        if (t.shape().length != 2) {
+            throw new IllegalArgumentException(
+                    "tensor " + name + " must be 2D, got " + Arrays.toString(t.shape()));
+        }
+        int cols = Math.toIntExact(t.shape()[0]);
+        int rows = Math.toIntExact(t.shape()[1]);
+        WeightMatrix mat = tensorMatrices.remove(name);
+        if (mat != null) return mat;
+        float[] data = tensorFloats.remove(name);
+        if (data == null) throw new IllegalArgumentException("missing tensor " + name);
+        return WeightMatrix.ofF32(data, rows, cols);
     }
 
     public int getInt(String key, int fallback) {
