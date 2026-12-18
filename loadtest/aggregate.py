@@ -293,7 +293,11 @@ def format_report(results_dir, valid_runs, excluded, rows, warnings):
         if vals:
             prov_parts.append(f"{label}={','.join(str(v) for v in vals)}")
     prov_suffix = f"; {', '.join(prov_parts)}" if prov_parts else ""
-    lines.append(f"{len(valid_runs)} valid runs aggregated from `{results_dir}` ({window_note}{prov_suffix}).")
+    try:
+        display_dir = results_dir.resolve().relative_to(pathlib.Path(__file__).resolve().parent.parent)
+    except ValueError:
+        display_dir = results_dir
+    lines.append(f"{len(valid_runs)} valid runs aggregated from `{display_dir}` ({window_note}{prov_suffix}).")
     if excluded:
         lines.append(f"Excluded {len(excluded)} invalid/incomplete run(s): " +
                      ", ".join(f"`{fname}` ({'; '.join(errs)})" for fname, errs in excluded))

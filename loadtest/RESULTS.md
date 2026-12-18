@@ -4,7 +4,7 @@
 > before the player-centred scheduler (about 30 submits/s). The scheduler caps the rate at about 1.6/s.
 > The aggregator now averages repeats. Current numbers for all three loaders are in `RESULTS-loaders.md`.
 
-27 runs aggregated from `/home/floor/.t3/scratch/2026-11-18-how-feasible-do-you-think-85c587ff/beeings/loadtest/results` (60 s window after 20 s warm-up unless noted).
+27 runs aggregated from `loadtest/results` (60 s window after 20 s warm-up unless noted).
 
 | scenario | bees | layout | players | model | MSPT mean | base MSPT | Δ MSPT | MSPT p95 | spread(3 runs) | heap MB (Δ) | obs/s | submit/s | finish/s | bubbles/s | directives/s | submit→finish p95 ms | inference mean/p95 ms | avg pending (expired) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
