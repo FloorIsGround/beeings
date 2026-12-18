@@ -1,26 +1,35 @@
 package dev.beeings.engine;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Minimal GGUF (v2/v3) reader: metadata plus F32/F16 tensors, everything loaded into heap arrays. */
+/**
+ * Minimal GGUF (v2/v3) streaming reader: parses metadata and streams F32/F16 tensors
+ * directly into final {@code float[]} arrays without buffering the full file in heap.
+ */
 public final class Gguf {
     private static final int MAGIC = 0x46554747; // "GGUF" little-endian
     private static final int TYPE_F32 = 0;
     private static final int TYPE_F16 = 1;
+    private static final int STREAM_BUF_SIZE = 64 * 1024;
 
     public final Map<String, Object> metadata = new LinkedHashMap<>();
     private final Map<String, TensorInfo> tensors = new LinkedHashMap<>();
-    private final ByteBuffer buf;
-    private long dataStart;
+    private final Map<String, float[]> tensorFloats = new HashMap<>();
 
     public record TensorInfo(String name, long[] shape, int type, long offset) {
         public long elementCount() {
@@ -30,72 +39,191 @@ public final class Gguf {
         }
     }
 
-    private Gguf(byte[] bytes) {
-        this.buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-        parse();
+    private Gguf(InputStream in) throws IOException {
+        StreamReader r = new StreamReader(in);
+        parseAndStream(r);
     }
 
     public static Gguf read(InputStream in) throws IOException {
-        return new Gguf(in.readAllBytes());
+        InputStream buffered = (in instanceof BufferedInputStream || in instanceof ByteArrayInputStream)
+                ? in : new BufferedInputStream(in, STREAM_BUF_SIZE);
+        return new Gguf(buffered);
     }
 
     public static Gguf read(byte[] bytes) {
-        return new Gguf(bytes);
+        try {
+            return new Gguf(new ByteArrayInputStream(bytes));
+        } catch (IOException e) {
+            throw new IllegalArgumentException("truncated or invalid GGUF data", e);
+        }
     }
 
-    private void parse() {
-        if (buf.getInt() != MAGIC) throw new IllegalArgumentException("not a GGUF file");
-        int version = buf.getInt();
+    private void parseAndStream(StreamReader r) throws IOException {
+        if (r.readIntLE() != MAGIC) throw new IllegalArgumentException("not a GGUF file");
+        int version = r.readIntLE();
         if (version < 2 || version > 3) throw new IllegalArgumentException("unsupported GGUF version " + version);
-        long tensorCount = buf.getLong();
-        long kvCount = buf.getLong();
+        long tensorCount = r.readLongLE();
+        long kvCount = r.readLongLE();
         for (long i = 0; i < kvCount; i++) {
-            String key = readString();
-            metadata.put(key, readValue(buf.getInt()));
+            String key = r.readString();
+            metadata.put(key, readValue(r, r.readIntLE()));
         }
         for (long i = 0; i < tensorCount; i++) {
-            String name = readString();
-            int nDims = buf.getInt();
+            String name = r.readString();
+            int nDims = r.readIntLE();
             long[] shape = new long[nDims];
-            for (int d = 0; d < nDims; d++) shape[d] = buf.getLong();
-            int type = buf.getInt();
-            long offset = buf.getLong();
+            for (int d = 0; d < nDims; d++) shape[d] = r.readLongLE();
+            int type = r.readIntLE();
+            long offset = r.readLongLE();
             tensors.put(name, new TensorInfo(name, shape, type, offset));
         }
         long alignment = metadata.get("general.alignment") instanceof Number n ? n.longValue() : 32;
-        long pos = buf.position();
-        dataStart = (pos + alignment - 1) / alignment * alignment;
+        long dataStart = (r.pos + alignment - 1) / alignment * alignment;
+
+        if (tensors.isEmpty()) return;
+
+        // Stream tensors in ascending file-offset order directly into their final float[] arrays.
+        List<TensorInfo> ordered = new ArrayList<>(tensors.values());
+        ordered.sort(Comparator.comparingLong(TensorInfo::offset));
+
+        byte[] chunk = new byte[STREAM_BUF_SIZE];
+        ByteBuffer chunkView = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN);
+        FloatBuffer floatView = chunkView.asFloatBuffer();
+
+        TensorInfo prevInfo = null;
+        float[] prevData = null;
+
+        for (TensorInfo t : ordered) {
+            long targetPos = dataStart + t.offset();
+            if (prevInfo != null && t.offset() == prevInfo.offset()
+                    && t.type() == prevInfo.type() && t.elementCount() == prevInfo.elementCount()) {
+                tensorFloats.put(t.name(), prevData);
+                continue;
+            }
+            if (targetPos < r.pos) {
+                throw new IllegalArgumentException("overlapping or out-of-order tensor " + t.name()
+                        + " at offset " + t.offset() + " (stream at " + (r.pos - dataStart) + ")");
+            }
+            if (targetPos > r.pos) {
+                r.skipExact(targetPos - r.pos);
+            }
+            int n = Math.toIntExact(t.elementCount());
+            float[] out = new float[n];
+            switch (t.type()) {
+                case TYPE_F32 -> {
+                    int maxFloats = chunk.length / 4;
+                    int filled = 0;
+                    while (filled < n) {
+                        int take = Math.min(maxFloats, n - filled);
+                        r.readExact(chunk, 0, take * 4);
+                        floatView.position(0);
+                        floatView.get(out, filled, take);
+                        filled += take;
+                    }
+                }
+                case TYPE_F16 -> {
+                    int maxHalfs = chunk.length / 2;
+                    int filled = 0;
+                    while (filled < n) {
+                        int take = Math.min(maxHalfs, n - filled);
+                        r.readExact(chunk, 0, take * 2);
+                        for (int i = 0; i < take; i++) {
+                            out[filled + i] = Float.float16ToFloat(chunkView.getShort(i * 2));
+                        }
+                        filled += take;
+                    }
+                }
+                default -> throw new IllegalArgumentException(
+                        "tensor " + t.name() + " has unsupported type " + t.type() + " (only F32/F16)");
+            }
+            tensorFloats.put(t.name(), out);
+            prevInfo = t;
+            prevData = out;
+        }
     }
 
-    private String readString() {
-        long len = buf.getLong();
-        byte[] b = new byte[Math.toIntExact(len)];
-        buf.get(b);
-        return new String(b, StandardCharsets.UTF_8);
-    }
-
-    private Object readValue(int type) {
+    private static Object readValue(StreamReader r, int type) throws IOException {
         return switch (type) {
-            case 0 -> (int) (buf.get() & 0xFF);
-            case 1 -> (int) buf.get();
-            case 2 -> buf.getShort() & 0xFFFF;
-            case 3 -> (int) buf.getShort();
-            case 4 -> buf.getInt() & 0xFFFFFFFFL;
-            case 5 -> buf.getInt();
-            case 6 -> buf.getFloat();
-            case 7 -> buf.get() != 0;
-            case 8 -> readString();
+            case 0 -> r.readByte() & 0xFF;
+            case 1 -> (int) r.readByte();
+            case 2 -> r.readShortLE() & 0xFFFF;
+            case 3 -> (int) r.readShortLE();
+            case 4 -> r.readIntLE() & 0xFFFFFFFFL;
+            case 5 -> r.readIntLE();
+            case 6 -> Float.intBitsToFloat(r.readIntLE());
+            case 7 -> r.readByte() != 0;
+            case 8 -> r.readString();
             case 9 -> {
-                int elemType = buf.getInt();
-                long n = buf.getLong();
+                int elemType = r.readIntLE();
+                long n = r.readLongLE();
                 List<Object> list = new ArrayList<>(Math.toIntExact(n));
-                for (long i = 0; i < n; i++) list.add(readValue(elemType));
+                for (long i = 0; i < n; i++) list.add(readValue(r, elemType));
                 yield list;
             }
-            case 10, 11 -> buf.getLong();
-            case 12 -> buf.getDouble();
+            case 10, 11 -> r.readLongLE();
+            case 12 -> Double.longBitsToDouble(r.readLongLE());
             default -> throw new IllegalArgumentException("unknown GGUF value type " + type);
         };
+    }
+
+    private static final class StreamReader {
+        private final InputStream in;
+        private final byte[] tmp = new byte[8];
+        long pos;
+
+        StreamReader(InputStream in) {
+            this.in = in;
+        }
+
+        void readExact(byte[] dst, int off, int len) throws IOException {
+            int n = in.readNBytes(dst, off, len);
+            if (n != len) throw new EOFException("unexpected EOF in GGUF stream at byte " + (pos + n));
+            pos += len;
+        }
+
+        void skipExact(long n) throws IOException {
+            in.skipNBytes(n);
+            pos += n;
+        }
+
+        byte readByte() throws IOException {
+            int b = in.read();
+            if (b < 0) throw new EOFException("unexpected EOF in GGUF stream at byte " + pos);
+            pos++;
+            return (byte) b;
+        }
+
+        short readShortLE() throws IOException {
+            readExact(tmp, 0, 2);
+            return (short) ((tmp[0] & 0xFF) | ((tmp[1] & 0xFF) << 8));
+        }
+
+        int readIntLE() throws IOException {
+            readExact(tmp, 0, 4);
+            return (tmp[0] & 0xFF)
+                    | ((tmp[1] & 0xFF) << 8)
+                    | ((tmp[2] & 0xFF) << 16)
+                    | ((tmp[3] & 0xFF) << 24);
+        }
+
+        long readLongLE() throws IOException {
+            readExact(tmp, 0, 8);
+            return (tmp[0] & 0xFFL)
+                    | ((tmp[1] & 0xFFL) << 8)
+                    | ((tmp[2] & 0xFFL) << 16)
+                    | ((tmp[3] & 0xFFL) << 24)
+                    | ((tmp[4] & 0xFFL) << 32)
+                    | ((tmp[5] & 0xFFL) << 40)
+                    | ((tmp[6] & 0xFFL) << 48)
+                    | ((tmp[7] & 0xFFL) << 56);
+        }
+
+        String readString() throws IOException {
+            int len = Math.toIntExact(readLongLE());
+            byte[] b = new byte[len];
+            readExact(b, 0, len);
+            return new String(b, StandardCharsets.UTF_8);
+        }
     }
 
     public boolean hasTensor(String name) {
@@ -110,19 +238,15 @@ public final class Gguf {
 
     /** Returns the tensor's elements in ggml order (dimension 0 contiguous). */
     public float[] floats(String name) {
-        TensorInfo t = tensorInfo(name);
-        int n = Math.toIntExact(t.elementCount());
-        float[] out = new float[n];
-        int base = Math.toIntExact(dataStart + t.offset());
-        switch (t.type()) {
-            case TYPE_F32 -> buf.slice(base, n * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(out);
-            case TYPE_F16 -> {
-                ByteBuffer s = buf.slice(base, n * 2).order(ByteOrder.LITTLE_ENDIAN);
-                for (int i = 0; i < n; i++) out[i] = Float.float16ToFloat(s.getShort(i * 2));
-            }
-            default -> throw new IllegalArgumentException(
-                    "tensor " + name + " has unsupported type " + t.type() + " (only F32/F16)");
-        }
+        float[] out = tensorFloats.get(name);
+        if (out == null) throw new IllegalArgumentException("missing tensor " + name);
+        return out;
+    }
+
+    /** Removes and returns a tensor's float array so peak heap stays ~1x during weight layout conversion. */
+    float[] takeFloats(String name) {
+        float[] out = tensorFloats.remove(name);
+        if (out == null) throw new IllegalArgumentException("missing tensor " + name);
         return out;
     }
 
