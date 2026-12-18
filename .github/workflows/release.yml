@@ -15,9 +15,13 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build & Draft GitHub Release
+  validate:
+    name: Validate Release Tag
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -43,6 +47,20 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${MOD_VERSION}" >> "$GITHUB_OUTPUT"
 
+  build:
+    name: Build & Test (${{ matrix.mc }})
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mc: ['1.21.4', '1.21.8', '1.21.11', '26.3']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Set up Java 21 (1.21.x targets)
         uses: actions/setup-java@v4
         with:
@@ -58,17 +76,67 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build all targets and run unit tests
-        run: ./gradlew build --stacktrace
+      - name: Build and test Fabric, NeoForge, and Forge for ${{ matrix.mc }}
+        env:
+          MC: ${{ matrix.mc }}
+        run: |
+          ./gradlew --configure-on-demand --max-workers=2 -Dorg.gradle.jvmargs=-Xmx6g \
+            ":${MC}-fabric:build" \
+            ":${MC}-neoforge:build" \
+            ":${MC}-forge:build" \
+            --stacktrace
 
-      - name: Collect and verify release JARs
+      - name: Stage release JARs for ${{ matrix.mc }}
+        env:
+          MC: ${{ matrix.mc }}
+          MOD_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          MOD_ID="$(sed -nE 's/^mod\.id[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' stonecutter.properties.toml | head -n1)"
+          for loader in fabric neoforge forge; do
+            src="versions/${MC}-${loader}/build/libs/${MOD_ID}-${loader}-${MOD_VERSION}+${MC}.jar"
+            dst="stage/versions/${MC}-${loader}/build/libs"
+            mkdir -p "$dst"
+            cp "$src" "$dst/"
+          done
+
+      - name: Upload target JARs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-jars-${{ matrix.mc }}
+          path: stage/
+          retention-days: 1
+
+  release:
+    name: Collect, Verify & Draft GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 25 (for jar verification)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Download built target JARs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-jars-*
+          merge-multiple: true
+          path: .
+
+      - name: Collect and verify all 12 release JARs
         run: |
           ./tools/collect-release-jars.sh
           (cd build/release && sha256sum -c SHA256SUMS.txt)
 
       - name: Prepare release notes
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           {
             echo "## Beeings ${VERSION}"
@@ -85,20 +153,21 @@ jobs:
             echo
             echo "### Licensing"
             echo "- Beeings is licensed under the **MIT License** (\`LICENSE\`)."
-            echo "- Bundled [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) models by \`schizophyllume\` are licensed under **Apache-2.0** (\`BeeLLM-LICENSE.txt\` and \`NOTICE.txt\` packaged inside every JAR)."
+            echo "- Bundled Q8_0-quantized [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) models by \`schizophyllume\` are licensed under **Apache-2.0** (\`BeeLLM-LICENSE.txt\` and \`NOTICE.txt\` packaged inside every JAR)."
+            echo "- Mod icon artwork by **NyakoHeart**."
           } > build/release/RELEASE-NOTES.md
 
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: beeings-${{ steps.meta.outputs.tag }}
+          name: beeings-${{ needs.validate.outputs.tag }}
           path: build/release/
           retention-days: 30
 
       - name: Create draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.validate.outputs.tag }}
         run: |
           gh release create "$TAG" \
             build/release/*.jar \
