@@ -1,8 +1,16 @@
 # Beeings
 
+<p align="center">
+  <img src="src/main/resources/assets/beeings/icon.png" alt="Beeings icon by NyakoHeart" width="160" />
+</p>
+
 Beeings makes Minecraft bees feel a little more alive: they have moods and react to you, the weather, the world around them, and each other in tiny mood-tinted speech bubbles. The bundled [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) mood models run in-process in pure Java—no external server, API keys, or separate model downloads required.
 
 Available for **Fabric**, **NeoForge**, and **Forge** across **Minecraft 1.21.4, 1.21.8, 1.21.11, and 26.3**.
+
+| | |
+| --- | --- |
+| ![Bees buzzing together with mood bubbles](docs/media/beeings-swarm.png) | ![Bees hovering and reacting in a flower forest](docs/media/beeings-hovers.png) |
 
 ## Supported Versions & Loaders
 
@@ -87,4 +95,5 @@ Implement `dev.beeings.brain.BeeBrain` and call `BeeingsServer.setBrain(server, 
 ## Credits & Licensing
 
 - **Beeings** is licensed under the **MIT License** — see [`LICENSE`](LICENSE).
+- Mod icon artwork by **NyakoHeart** ([`src/main/resources/assets/beeings/icon.png`](src/main/resources/assets/beeings/icon.png)).
 - The bundled **BeeLLM** mood models (`BeeLLM-2.0-12M-Mood.gguf` and `BeeLLM-2.0-1M-Mood.gguf`) are created by **schizophyllume** ([Hugging Face](https://huggingface.co/schizophyllume/BeeLLM)), quantized to symmetric block-32 `Q8_0` (norm tensors kept in `F32`) via `tools/quantize_q8.py`, and distributed under the **Apache License 2.0** — see [`src/main/resources/beeings/models/BeeLLM-LICENSE.txt`](src/main/resources/beeings/models/BeeLLM-LICENSE.txt) and [`src/main/resources/beeings/models/NOTICE.txt`](src/main/resources/beeings/models/NOTICE.txt). Both notice/license files and `LICENSE_beeings` are packaged inside every release JAR.

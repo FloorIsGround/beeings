@@ -111,6 +111,7 @@ verify_jar() {
     local missing=()
     for required in \
         "LICENSE_beeings" \
+        "assets/beeings/icon.png" \
         "beeings/models/BeeLLM-LICENSE.txt" \
         "beeings/models/NOTICE.txt"; do
         if ! grep -Fxq "$required" <<<"$contents"; then
