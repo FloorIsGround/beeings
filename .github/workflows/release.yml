@@ -177,8 +177,12 @@ jobs:
             --notes-file build/release/RELEASE-NOTES.md
 
       - name: Publish release JARs to Modrinth
-        if: ${{ secrets.MODRINTH_TOKEN != '' }}
         env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
           MOD_VERSION: ${{ needs.validate.outputs.version }}
-        run: python3 tools/publish-modrinth.py --version "$MOD_VERSION"
+        run: |
+          if [[ -n "${MODRINTH_TOKEN:-}" ]]; then
+            python3 tools/publish-modrinth.py --version "$MOD_VERSION"
+          else
+            echo "MODRINTH_TOKEN is not configured; skipping Modrinth publish."
+          fi
