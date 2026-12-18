@@ -89,6 +89,7 @@ public final class LoadtestCounters {
         FINISHED.set(0);
         BUBBLES.set(0);
         DIRECTIVES.set(0);
+        SUBMIT_QUEUE.clear();
         synchronized (SUBMIT_TO_FINISH_MS) {
             SUBMIT_TO_FINISH_MS.clear();
         }

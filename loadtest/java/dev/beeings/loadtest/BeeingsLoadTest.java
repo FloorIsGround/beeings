@@ -2,7 +2,9 @@ package dev.beeings.loadtest;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.authlib.GameProfile;
 import dev.beeings.BeeingsServer;
 import dev.beeings.loadtestmixin.LoadtestBeeingsServerAccessor;
@@ -24,9 +26,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
@@ -58,6 +63,8 @@ public final class BeeingsLoadTest {
     private final List<ChunkPos> wantedChunks = new ArrayList<>();
     private Phase phase = Phase.SETUP;
     private int phaseTicks;
+    private int completedWindowTicks;
+    private boolean jfrActive;
     private Recording recording;
     private final StateSampler sampler = new StateSampler();
     private final List<StateSampler.Snapshot> stateSamples = new ArrayList<>();
@@ -181,15 +188,20 @@ public final class BeeingsLoadTest {
         if (args.rain) world.setWeatherParameters(0, 60000, true, false);
         if (args.jfr) {
             recording = Recording.start(gameDir(server).resolve("loadtest.jfr"));
+            jfrActive = recording != null;
+        } else {
+            jfrActive = false;
         }
         LOGGER.info("Window starts: {} bees, {} fake players (world players: {}), first bee tracked by {} players",
                 countBees(), players.size(), world.players().size(), playersTrackingFirstBee());
         phase = Phase.WINDOW;
         phaseTicks = 0;
+        completedWindowTicks = 0;
     }
 
     private void windowTick() {
         movePlayers();
+        completedWindowTicks = phaseTicks;
         if (phaseTicks % 100 == 0) {
             for (long value : server.getTickTimesNanos()) {
                 if (value > 0) msptNanos.add(value);
@@ -362,10 +374,15 @@ public final class BeeingsLoadTest {
             recording.stop();
             recording = null;
         }
+        if (phase != Phase.DONE && server != null) {
+            phase = Phase.DONE;
+            writeResults("interrupted");
+        }
     }
 
     private Path writeResults(String reason) {
         long seconds = Math.max(1, args.windowTicks / 20);
+        int expectedSamples = (args.windowTicks / 100) * 100;
         JsonObject root = new JsonObject();
         root.addProperty("name", System.getProperty("beeings.loadtest.name", "adhoc"));
         root.addProperty("reason", reason);
@@ -376,7 +393,19 @@ public final class BeeingsLoadTest {
         root.addProperty("model", args.model);
         root.addProperty("rain", args.rain);
         root.addProperty("jfr", args.jfr);
+        root.addProperty("jfrEnabled", args.jfr);
+        root.addProperty("jfrRecorded", jfrActive);
+        root.addProperty("loader", resolveLoader());
+        root.addProperty("mcVersion", resolveMcVersion(server));
+        root.addProperty("gitCommit", resolveGitCommit());
+        root.addProperty("warmupTicks", args.warmupTicks);
+        root.addProperty("windowTicks", args.windowTicks);
+        root.addProperty("completedWindowTicks", completedWindowTicks);
+        root.addProperty("completedSamples", msptNanos.size());
+        root.addProperty("expectedSamples", expectedSamples);
         root.addProperty("windowSeconds", seconds);
+
+        attachConfigProvenance(root, gameDir(server).resolve("config").resolve("beeings.json"));
 
         JsonObject worldStats = new JsonObject();
         worldStats.addProperty("beesAlive", countBees());
@@ -460,12 +489,69 @@ public final class BeeingsLoadTest {
         }
         json.addProperty("n", copy.size());
         if (!copy.isEmpty()) {
+            long sum = 0;
+            for (long v : copy) sum += v;
+            json.addProperty("sumMs", sum);
             json.addProperty("meanMs", round(Stats.mean(copy)));
             json.addProperty("p50Ms", round(Stats.percentile(copy, 0.50)));
             json.addProperty("p95Ms", round(Stats.percentile(copy, 0.95)));
             json.addProperty("maxMs", round(Stats.max(copy)));
         }
         return json;
+    }
+
+    private static String resolveLoader() {
+        String prop = System.getProperty("beeings.loadtest.loader", "").strip();
+        if (!prop.isEmpty()) return prop;
+        if (hasClass("net.fabricmc.loader.api.FabricLoader")) return "fabric";
+        if (hasClass("net.neoforged.fml.ModList")) return "neoforge";
+        if (hasClass("net.minecraftforge.fml.ModList")) return "forge";
+        return "unknown";
+    }
+
+    private static boolean hasClass(String name) {
+        try {
+            Class.forName(name, false, BeeingsLoadTest.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String resolveMcVersion(MinecraftServer server) {
+        String prop = System.getProperty("beeings.loadtest.mcVersion", "").strip();
+        if (!prop.isEmpty()) return prop;
+        try {
+            String ver = server.getServerVersion();
+            if (ver != null && !ver.isBlank()) return ver;
+        } catch (Throwable ignored) {
+        }
+        return "unknown";
+    }
+
+    private static String resolveGitCommit() {
+        String prop = System.getProperty("beeings.loadtest.gitCommit", "").strip();
+        return prop.isEmpty() ? "unknown" : prop;
+    }
+
+    private static void attachConfigProvenance(JsonObject root, Path configPath) {
+        String propHash = System.getProperty("beeings.loadtest.configHash", "").strip();
+        if (Files.isRegularFile(configPath)) {
+            try {
+                byte[] bytes = Files.readAllBytes(configPath);
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                String hash = HexFormat.of().formatHex(digest.digest(bytes));
+                root.addProperty("configHash", hash);
+                JsonElement parsed = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
+                if (parsed.isJsonObject()) {
+                    root.add("config", parsed.getAsJsonObject());
+                }
+                return;
+            } catch (Exception e) {
+                LOGGER.warn("Could not read config provenance from {}", configPath, e);
+            }
+        }
+        root.addProperty("configHash", propHash.isEmpty() ? "missing" : propHash);
     }
 
     private static double round(double value) {

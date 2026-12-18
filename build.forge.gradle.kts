@@ -29,8 +29,11 @@ val loadtest = if (primary) sourceSets.create("loadtest") {
     runtimeClasspath += sourceSets.main.get().runtimeClasspath + sourceSets.main.get().output
 } else null
 // ForgeGradle 7 only launches runs named like its userdev configs (client, server, ...), so the load test is the
-// "server" run in another mode, picked when runServerLoadTest is requested.
-val loadtestRun = loadtest != null && gradle.startParameter.taskNames.any { it.endsWith("runServerLoadTest") }
+// "server" run in another mode, picked when runServerLoadTest or prepareLoadtestLaunch is requested.
+val loadtestRun = loadtest != null && gradle.startParameter.taskNames.any {
+    it.endsWith("runServerLoadTest") || it.endsWith("prepareLoadtestLaunch")
+}
+val loadtestRunDir = rootProject.file(findProperty("loadtest.runDir")?.toString() ?: "run/loadtest")
 
 minecraft {
     // 1.21.x ships obfuscated; Forge runs it with Mojang's names. 26.1+ needs no mappings.
@@ -47,7 +50,7 @@ minecraft {
         register("server") {
             if (loadtestRun) {
                 // Load-test mode: the harness mod, its mixins and the scenario properties (loadtest/README.md).
-                workingDir.set(rootProject.layout.projectDirectory.dir("run/loadtest"))
+                workingDir.set(loadtestRunDir)
                 args("--nogui", "--mixin.config=beeings-loadtest.mixins.json")
                 mods {
                     register("beeings") { source(sourceSets.main.get()) }
@@ -56,6 +59,10 @@ minecraft {
                 systemProperty("beeings.loadtest.name", (findProperty("loadtest.name") ?: "adhoc").toString())
                 systemProperty("beeings.loadtest.args",
                     (findProperty("loadtest.args") ?: "bees=0,layout=dense,players=2,model=stub").toString())
+                systemProperty("beeings.loadtest.loader", "forge")
+                systemProperty("beeings.loadtest.mcVersion", minecraftVersion)
+                systemProperty("beeings.loadtest.gitCommit", (findProperty("loadtest.gitCommit") ?: "").toString())
+                systemProperty("beeings.loadtest.configHash", (findProperty("loadtest.configHash") ?: "").toString())
                 systemProperty("beeings.scout", (findProperty("scout") ?: "").toString())
                 jvmArgs("-Xmx4G")
             } else {
@@ -84,14 +91,33 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+// Pure-Java unit tests have zero Minecraft/loader dependencies: run them once on the canonical target
+// during aggregate `./gradlew test|check|build`, while still compiling tests on every target and
+// running them whenever a target is invoked directly (e.g. `./gradlew :1.21.11-forge:test`) or with -PtestAllTargets=true.
+val runAllTargetTests = providers.gradleProperty("testAllTargets").map { it.toBoolean() }.getOrElse(false)
+val explicitTargetTest = gradle.startParameter.taskNames.any { task ->
+    val normalized = task.removePrefix(":")
+    normalized == "${project.name}:test" ||
+        normalized == "${project.name}:check" ||
+        normalized == "${project.name}:build"
+}
+
 tasks {
-    test { useJUnitPlatform() }
+    test {
+        useJUnitPlatform()
+        onlyIf { runAllTargetTests || explicitTargetTest }
+    }
     // Keep `build` honest about the harness compiling, without running it.
     if (loadtest != null) named("check") { dependsOn("compileLoadtestJava") }
     if (loadtest != null) register("runServerLoadTest") {
         group = "minecraft"
         description = "Runs the Beeings load-test server (loadtest/README.md)."
         dependsOn("runServer")
+    }
+    if (loadtest != null) register("prepareLoadtestLaunch") {
+        group = "minecraft"
+        description = "Builds the load-test harness classes before running scenarios."
+        dependsOn("loadtestClasses", "slimeLauncherMetadataForForge")
     }
 
     processResources {
