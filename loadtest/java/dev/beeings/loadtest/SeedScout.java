@@ -1,14 +1,14 @@
 package dev.beeings.loadtest;
 
-import net.minecraft.block.Blocks;
-import net.minecraft.block.entity.BeehiveBlockEntity;
-import net.minecraft.block.entity.BlockEntity;
-import net.minecraft.registry.RegistryKey;
+import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.world.ServerWorld;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.world.chunk.WorldChunk;
-import net.minecraft.world.rule.GameRules;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BeehiveBlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.gamerules.GameRules;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,8 +34,8 @@ final class SeedScout {
     }
 
     static void run(MinecraftServer server, int radiusChunks) {
-        ServerWorld world = server.getOverworld();
-        BlockPos spawn = world.getSpawnPoint().getPos();
+        ServerLevel world = server.overworld();
+        BlockPos spawn = world.getRespawnData().pos();
         int spawnChunkX = spawn.getX() >> 4, spawnChunkZ = spawn.getZ() >> 4;
         record Nest(BlockPos pos, double distance, String biome, int bees) {}
         List<Nest> nests = new ArrayList<>();
@@ -43,15 +43,15 @@ final class SeedScout {
         long started = System.nanoTime();
         for (int dx = -radiusChunks; dx <= radiusChunks; dx++) {
             for (int dz = -radiusChunks; dz <= radiusChunks; dz++) {
-                WorldChunk chunk = world.getChunk(spawnChunkX + dx, spawnChunkZ + dz);
-                BlockPos center = chunk.getPos().getCenterAtY(world.getTopYInclusive() - 1);
-                int surface = world.getTopY(net.minecraft.world.Heightmap.Type.MOTION_BLOCKING, center.getX(), center.getZ());
-                biomes.merge(biomeName(world, center.withY(surface)), 1, Integer::sum);
+                LevelChunk chunk = world.getChunk(spawnChunkX + dx, spawnChunkZ + dz);
+                BlockPos center = chunk.getPos().getMiddleBlockPosition(world.getMaxY() - 1);
+                int surface = world.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, center.getX(), center.getZ());
+                biomes.merge(biomeName(world, center.atY(surface)), 1, Integer::sum);
                 for (BlockEntity entity : chunk.getBlockEntities().values()) {
-                    if (entity instanceof BeehiveBlockEntity hive && hive.getCachedState().isOf(Blocks.BEE_NEST)) {
-                        BlockPos pos = hive.getPos();
-                        nests.add(new Nest(pos, Math.sqrt(pos.getSquaredDistance(spawn)), biomeName(world, pos),
-                                hive.getBeeCount()));
+                    if (entity instanceof BeehiveBlockEntity hive && hive.getBlockState().is(Blocks.BEE_NEST)) {
+                        BlockPos pos = hive.getBlockPos();
+                        nests.add(new Nest(pos, Math.sqrt(pos.distSqr(spawn)), biomeName(world, pos),
+                                hive.getOccupantCount()));
                     }
                 }
             }
@@ -79,14 +79,14 @@ final class SeedScout {
         }
         LOGGER.info("Seed scout done:\n{}", out);
         // Leave the saved world ready to play test in: morning, clear weather, daylight held.
-        world.setTimeOfDay(1500);
-        world.setWeather(200_000, 0, false, false);
-        world.getGameRules().setValue(GameRules.ADVANCE_TIME, false, server);
-        server.stop(false);
+        world.setDayTime(1500);
+        world.setWeatherParameters(200_000, 0, false, false);
+        world.getGameRules().set(GameRules.ADVANCE_TIME, false, server);
+        server.halt(false);
     }
 
-    private static String biomeName(ServerWorld world, BlockPos pos) {
-        return world.getBiome(pos).getKey().map(RegistryKey::getValue).map(Object::toString).orElse("?")
+    private static String biomeName(ServerLevel world, BlockPos pos) {
+        return world.getBiome(pos).unwrapKey().map(ResourceKey::identifier).map(Object::toString).orElse("?")
                 .replace("minecraft:", "");
     }
 }

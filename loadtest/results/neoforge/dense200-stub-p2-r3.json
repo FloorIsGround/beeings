@@ -1,0 +1,67 @@
+{
+  "name": "dense200-stub-p2-r3",
+  "reason": "done",
+  "args": "bees\u003d200,layout\u003ddense,players\u003d2,model\u003dstub,actions\u003d0.25,rain\u003dfalse,jfr\u003dfalse,warmupTicks\u003d400,windowTicks\u003d1200",
+  "bees": 200,
+  "layout": "dense",
+  "players": 2,
+  "model": "stub",
+  "rain": false,
+  "jfr": false,
+  "windowSeconds": 60,
+  "world": {
+    "beesAlive": 199,
+    "playersTrackingFirstBee": 2
+  },
+  "mspt": {
+    "samples": 1200,
+    "meanMs": 2.336,
+    "p50Ms": 2.253,
+    "p95Ms": 3.727,
+    "maxMs": 11.344
+  },
+  "counters": {
+    "observations": 23983,
+    "broadcasts": 0,
+    "creatureNearAttempts": 92,
+    "submitted": 92,
+    "finished": 92,
+    "bubbles": 92,
+    "directives": 92
+  },
+  "rates": {
+    "observationsPerSec": 399.717,
+    "submittedPerSec": 1.533,
+    "finishedPerSec": 1.533,
+    "bubblesPerSec": 1.533,
+    "directivesPerSec": 1.533
+  },
+  "latency": {
+    "submitToFinishMs": {
+      "n": 92,
+      "meanMs": 0.0,
+      "p50Ms": 0.0,
+      "p95Ms": 0.0,
+      "maxMs": 0.0
+    },
+    "inferenceMs": {
+      "n": 92,
+      "meanMs": 0.0,
+      "p50Ms": 0.0,
+      "p95Ms": 0.0,
+      "maxMs": 0.0
+    }
+  },
+  "state": {
+    "trackedBees": 200,
+    "avgPending": 4.9,
+    "avgPendingExpired": 0.0,
+    "maxPendingAgeTicks": 173,
+    "avgInFlight": 0.0
+  },
+  "heap": {
+    "usedAfterGcMb": 192.665,
+    "committedMb": 674.0
+  },
+  "averageTickTimeMsLast": 2
+}

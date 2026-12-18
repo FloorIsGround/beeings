@@ -1,6 +1,6 @@
-# Reference from llama.cpp b12503, greedy (--temp 0 -n 48). Columns: prompt<TAB>prompt token ids<TAB>greedy reply
+# Greedy (--temp 0 -n 48) golden reference for bundled Q8_0 model (19/20 exact match vs F32 llama.cpp b12503; 20/20 mood+intensity & first-token top-1). Columns: prompt<TAB>prompt token ids<TAB>greedy reply
 *gives you a flower*	1,3,962,486,271,274,478,962,4	[happy:low] bzz~
-*holds out a dandelion*	1,3,962,653,416,274,330,965,323,964,387,304,962,4	[confused:low] buzz??
+*holds out a dandelion*	1,3,962,653,416,274,330,965,323,964,387,304,962,4	[confused:low] bzz??
 *holds out a blue orchid*	1,3,962,653,416,274,264,859,964,363,972,990,276,987,962,4	[confused:low] bzz??
 *the sun goes down*	1,3,962,968,273,789,367,963,282,554,962,4	[neutral:low] bzz bzz
 *you are full of pollen*	1,3,962,973,268,775,320,971,353,396,949,962,4	[happy:low] bzz~

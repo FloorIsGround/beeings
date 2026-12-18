@@ -1,11 +1,10 @@
 package dev.beeings.loadtest;
 
-import net.minecraft.entity.passive.BeeEntity;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import net.minecraft.world.entity.animal.bee.Bee;
 
 /**
  * Read-only measurement counters, incremented exclusively by the loadtest mixins in this source set.
@@ -29,10 +28,10 @@ public final class LoadtestCounters {
     public static final List<Long> INFERENCE_MS = new ArrayList<>(4096);
 
     // In-flight detection state, bound and read on the server thread only.
-    private static Map<BeeEntity, Object> states;
+    private static Map<Bee, Object> states;
 
     /** Binds the reactions state map for tick-side in-flight detection. Server thread only. */
-    public static void bindStates(Map<BeeEntity, Object> statesMap) {
+    public static void bindStates(Map<Bee, Object> statesMap) {
         states = statesMap;
     }
 
@@ -90,6 +89,7 @@ public final class LoadtestCounters {
         FINISHED.set(0);
         BUBBLES.set(0);
         DIRECTIVES.set(0);
+        SUBMIT_QUEUE.clear();
         synchronized (SUBMIT_TO_FINISH_MS) {
             SUBMIT_TO_FINISH_MS.clear();
         }
@@ -101,7 +101,7 @@ public final class LoadtestCounters {
     /** Binds the reactions state map through the loadtest accessor. Server thread only. */
     public static void bindToRunningServer(Object reactions) {
         // The accessor interface is applied to the BeeReactions class at runtime.
-        Map<BeeEntity, Object> statesMap = ((dev.beeings.loadtestmixin.LoadtestBeeReactionsAccessor) reactions)
+        Map<Bee, Object> statesMap = ((dev.beeings.loadtestmixin.LoadtestBeeReactionsAccessor) reactions)
                 .beeings$loadtest$states();
         bindStates(statesMap);
     }

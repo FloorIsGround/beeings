@@ -1,12 +1,11 @@
 package dev.beeings.loadtestmixin;
 
 import dev.beeings.mind.BeeEvent;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.phys.Vec3;
 import dev.beeings.loadtest.LoadtestCounters;
-import net.minecraft.entity.LivingEntity;
-import net.minecraft.block.Block;
-import net.minecraft.entity.passive.BeeEntity;
-import net.minecraft.server.world.ServerWorld;
-import net.minecraft.util.math.Vec3d;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -40,7 +39,7 @@ abstract class LoadtestBeeReactionsMixin {
     }
 
     @Inject(method = "nearby", at = @At("HEAD"))
-    private void beeings$loadtest$nearby(ServerWorld world, Vec3d origin, BeeEvent.Kind kind,
+    private void beeings$loadtest$nearby(ServerLevel world, Vec3 origin, BeeEvent.Kind kind,
                                          LivingEntity actor, Block block, CallbackInfo ci) {
         LoadtestCounters.broadcast();
     }

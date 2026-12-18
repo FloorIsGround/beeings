@@ -1,0 +1,27 @@
+modLoader = "javafml"
+loaderVersion = "[1,)"
+license = "MIT AND Apache-2.0"
+issueTrackerURL = "https://github.com/FloorIsGround/beeings/issues"
+
+[[mods]]
+modId = "${id}"
+version = "${version}"
+displayName = "Beeings"
+logoFile = "assets/beeings/icon.png"
+authors = "FloorIsTired"
+credits = "BeeLLM mood models by schizophyllume (Apache-2.0); mod icon by NyakoHeart"
+displayURL = "https://modrinth.com/user/flooristired"
+description = "Bees with moods and a little character: they react to you, the weather, the world and each other, in tiny mood-tinted speech bubbles."
+
+[[mixins]]
+config = "beeings.mixins.json"
+
+[[mixins]]
+config = "beeings.client.mixins.json"
+
+[[dependencies.${id}]]
+modId = "minecraft"
+type = "required"
+versionRange = "${minecraft}"
+ordering = "NONE"
+side = "BOTH"

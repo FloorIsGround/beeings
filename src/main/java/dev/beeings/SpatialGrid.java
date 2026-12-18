@@ -1,14 +1,13 @@
 package dev.beeings;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
-import net.minecraft.entity.Entity;
-import net.minecraft.util.math.ChunkSectionPos;
-import net.minecraft.util.math.MathHelper;
-import net.minecraft.util.math.Vec3d;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Predicate;
+import net.minecraft.core.SectionPos;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Entities bucketed into cubic cells for one sweep, so "who is within r of this bee" only looks at the cells
@@ -21,7 +20,7 @@ final class SpatialGrid<T extends Entity> {
     SpatialGrid(double cell, List<T> entities) {
         this.cell = cell;
         for (T entity : entities) {
-            Vec3d pos = entity.getEntityPos();
+            Vec3 pos = entity.position();
             cells.computeIfAbsent(key(pos.x, pos.y, pos.z), ignored -> new ArrayList<>(4)).add(entity);
         }
     }
@@ -31,7 +30,7 @@ final class SpatialGrid<T extends Entity> {
      * its squared distance and returns false to stop early.
      */
     void forEachNear(Entity self, double radius, Visitor<T> visitor) {
-        Vec3d center = self.getEntityPos();
+        Vec3 center = self.position();
         int minX = cellOf(center.x - radius), maxX = cellOf(center.x + radius);
         int minY = cellOf(center.y - radius), maxY = cellOf(center.y + radius);
         int minZ = cellOf(center.z - radius), maxZ = cellOf(center.z + radius);
@@ -39,11 +38,11 @@ final class SpatialGrid<T extends Entity> {
         for (int x = minX; x <= maxX; x++) {
             for (int y = minY; y <= maxY; y++) {
                 for (int z = minZ; z <= maxZ; z++) {
-                    List<T> bucket = cells.get(ChunkSectionPos.asLong(x, y, z));
+                    List<T> bucket = cells.get(SectionPos.asLong(x, y, z));
                     if (bucket == null) continue;
                     for (T entity : bucket) {
                         if (entity == self) continue;
-                        double distance = entity.squaredDistanceTo(center);
+                        double distance = entity.distanceToSqr(center);
                         if (distance <= radiusSquared && !visitor.visit(entity, distance)) return;
                     }
                 }
@@ -61,11 +60,11 @@ final class SpatialGrid<T extends Entity> {
     }
 
     private int cellOf(double coordinate) {
-        return MathHelper.floor(coordinate / cell);
+        return Mth.floor(coordinate / cell);
     }
 
     private long key(double x, double y, double z) {
-        return ChunkSectionPos.asLong(cellOf(x), cellOf(y), cellOf(z));
+        return SectionPos.asLong(cellOf(x), cellOf(y), cellOf(z));
     }
 
     @FunctionalInterface

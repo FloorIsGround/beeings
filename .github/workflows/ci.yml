@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main, multiloader]
+  pull_request:
+    branches: [main, multiloader]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Test (${{ matrix.mc }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mc: ['1.21.4', '1.21.8', '1.21.11', '26.3']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (1.21.x targets)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Java 25 (Gradle, Stonecutter, and 26.3 targets)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and test Fabric, NeoForge, and Forge for ${{ matrix.mc }}
+        env:
+          MC: ${{ matrix.mc }}
+        run: |
+          ./gradlew --configure-on-demand --max-workers=2 -Dorg.gradle.jvmargs=-Xmx6g \
+            ":${MC}-fabric:build" \
+            ":${MC}-neoforge:build" \
+            ":${MC}-forge:build" \
+            --stacktrace
+
+      - name: Stage release JARs for ${{ matrix.mc }}
+        env:
+          MC: ${{ matrix.mc }}
+        run: |
+          MOD_ID="$(sed -nE 's/^mod\.id[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' stonecutter.properties.toml | head -n1)"
+          MOD_VERSION="$(sed -nE 's/^mod\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' stonecutter.properties.toml | head -n1)"
+          for loader in fabric neoforge forge; do
+            src="versions/${MC}-${loader}/build/libs/${MOD_ID}-${loader}-${MOD_VERSION}+${MC}.jar"
+            dst="stage/versions/${MC}-${loader}/build/libs"
+            mkdir -p "$dst"
+            cp "$src" "$dst/"
+          done
+
+      - name: Upload target JARs
+        uses: actions/upload-artifact@v4
+        with:
+          name: jars-${{ matrix.mc }}
+          path: stage/
+          retention-days: 1
+
+  package:
+    name: Verify & Package All 12 JARs
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 25 (for jar verification)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Download built target JARs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: jars-*
+          merge-multiple: true
+          path: .
+
+      - name: Collect and verify all 12 release JARs
+        run: |
+          ./tools/collect-release-jars.sh
+          (cd build/release && sha256sum -c SHA256SUMS.txt)
+          python3 -m unittest loadtest/test_aggregate.py
+
+      - name: Upload release JAR artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: beeings-release-jars
+          path: build/release/
+          retention-days: 14

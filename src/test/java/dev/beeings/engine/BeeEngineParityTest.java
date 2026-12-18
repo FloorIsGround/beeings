@@ -10,27 +10,44 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-/** Tokenization and greedy output must match llama.cpp (golden files generated with llama.cpp b12503). */
-class BeeEngineParityTest {
+/** Tokenization and greedy output must match the golden references for both bundled Q8_0 models. */
+@Execution(ExecutionMode.CONCURRENT)
+public class BeeEngineParityTest {
     private static final String[] MODELS = {"BeeLLM-2.0-1M-Mood", "BeeLLM-2.0-12M-Mood"};
-    private static final java.util.Map<String, BeeEngine> ENGINES = new java.util.HashMap<>();
+    private static final Map<String, BeeEngine> ENGINES = new ConcurrentHashMap<>();
 
-    static synchronized BeeEngine engine(String model) throws IOException {
-        BeeEngine e = ENGINES.get(model);
-        if (e == null) {
-            try (InputStream in = BeeEngineParityTest.class.getResourceAsStream("/assets/beeings/models/" + model + ".gguf")) {
-                assertNotNull(in, "model resource missing: " + model);
-                e = BeeEngine.load(in);
-            }
-            ENGINES.put(model, e);
+    @BeforeAll
+    static void preloadModels() throws IOException {
+        for (String model : MODELS) {
+            engine(model);
         }
-        return e;
+    }
+
+    public static BeeEngine engine(String model) throws IOException {
+        BeeEngine e = ENGINES.get(model);
+        if (e != null) return e;
+        synchronized (ENGINES) {
+            e = ENGINES.get(model);
+            if (e == null) {
+                try (InputStream in = BeeEngineParityTest.class.getResourceAsStream("/beeings/models/" + model + ".gguf")) {
+                    assertNotNull(in, "model resource missing: " + model);
+                    e = BeeEngine.load(in);
+                }
+                ENGINES.put(model, e);
+            }
+            return e;
+        }
     }
 
     static Stream<Arguments> cases() throws IOException {

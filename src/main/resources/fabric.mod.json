@@ -1,25 +1,31 @@
 {
   "schemaVersion": 1,
-  "id": "beeings",
+  "id": "${id}",
   "version": "${version}",
   "name": "Beeings",
   "description": "Bees with moods and a little character: they react to you, the weather, the world and each other, in tiny mood-tinted speech bubbles.",
   "authors": ["FloorIsTired"],
-  "contributors": ["schizophyllume (BeeLLM models, Apache-2.0)"],
+  "contributors": [
+    "schizophyllume (BeeLLM models, Apache-2.0)",
+    "NyakoHeart (mod icon)"
+  ],
+  "icon": "assets/beeings/icon.png",
   "contact": {
-    "homepage": "https://modrinth.com/user/flooristired"
+    "homepage": "https://modrinth.com/user/flooristired",
+    "sources": "https://github.com/FloorIsGround/beeings",
+    "issues": "https://github.com/FloorIsGround/beeings/issues"
   },
   "license": ["MIT", "Apache-2.0"],
   "environment": "*",
   "entrypoints": {
-    "main": ["dev.beeings.BeeingsServer"],
-    "client": ["dev.beeings.BeeingsClient"]
+    "main": ["dev.beeings.fabric.BeeingsFabric"],
+    "client": ["dev.beeings.fabric.BeeingsFabricClient"]
   },
   "mixins": ["beeings.mixins.json", {"config": "beeings.client.mixins.json", "environment": "client"}],
   "depends": {
-    "fabricloader": ">=${loader_version}",
-    "minecraft": "${minecraft_version}",
-    "java": ">=21",
-    "fabric-api": ">=${fabric_api_version}"
+    "fabricloader": ">=${loader}",
+    "minecraft": "${minecraft}",
+    "java": ">=${java}",
+    "fabric-api": ">=${fabric_api}"
   }
 }

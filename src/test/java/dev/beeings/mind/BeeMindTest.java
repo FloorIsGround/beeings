@@ -6,14 +6,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.beeings.engine.BeeEngine;
+import dev.beeings.engine.BeeEngineParityTest;
 import dev.beeings.mind.BeeEvent.Kind;
 import dev.beeings.mind.BeeEvent.Tier;
 import dev.beeings.mind.BeeMind.Behaviour;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.TreeMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.jupiter.api.Test;
 
 class BeeMindTest {
@@ -138,26 +142,41 @@ class BeeMindTest {
     /** End to end with the real 12M bee: rules hold, and the policy never escalates. */
     @Test
     void realModelLoop() throws Exception {
-        BeeEngine engine;
-        try (InputStream in = getClass().getResourceAsStream("/assets/beeings/models/BeeLLM-2.0-12M-Mood.gguf")) {
-            engine = BeeEngine.load(in);
-        }
+        BeeEngine engine = BeeEngineParityTest.engine("BeeLLM-2.0-12M-Mood");
         BeeEngine.Sampling sp = new BeeEngine.Sampling(0.8f, 40, 0.95f, 32);
-        Random rng = new Random(3);
-        TreeMap<String, TreeMap<String, Integer>> table = new TreeMap<>();
-        for (BeeEvent e : allEvents()) {
-            for (double temperament : new double[] {0, 1}) {
+        List<BeeEvent> events = allEvents();
+        double[] temperaments = {0, 1};
+        List<Callable<String[]>> tasks = new ArrayList<>(events.size() * temperaments.length * 3);
+        int caseIndex = 0;
+        for (BeeEvent e : events) {
+            for (double temperament : temperaments) {
                 for (int i = 0; i < 3; i++) {
-                    BeeMind.Plan plan = BeeMind.plan(e, temperament, rng);
-                    String raw = plan.prefill() == null ? engine.reply(plan.prompt(), sp, rng)
-                            : engine.reply(plan.prompt(), plan.prefill(), sp, rng);
-                    BeeMind.Outcome o = BeeMind.resolve(plan, raw);
-                    if (o.behaviour() == Behaviour.ANGER_AT_ACTOR) assertTrue(angerAllowed(e, plan.rulesDecide()), raw);
-                    if (plan.rulesDecide()) assertEquals(plan.ruleMood(), o.reply().mood(), raw);
-                    String key = e.kind() + (e.actor() == null ? "" : "/" + e.actor()) + (plan.rulesDecide() ? " [rules]" : " [model]");
-                    table.computeIfAbsent(key, k -> new TreeMap<>()).merge(o.reply().mood() + "->" + o.behaviour(), 1, Integer::sum);
+                    long seed = 3L + (caseIndex++) * 1_000_003L;
+                    tasks.add(() -> {
+                        Random rng = new Random(seed);
+                        BeeMind.Plan plan = BeeMind.plan(e, temperament, rng);
+                        String raw = plan.prefill() == null ? engine.reply(plan.prompt(), sp, rng)
+                                : engine.reply(plan.prompt(), plan.prefill(), sp, rng);
+                        BeeMind.Outcome o = BeeMind.resolve(plan, raw);
+                        if (o.behaviour() == Behaviour.ANGER_AT_ACTOR) assertTrue(angerAllowed(e, plan.rulesDecide()), raw);
+                        if (plan.rulesDecide()) assertEquals(plan.ruleMood(), o.reply().mood(), raw);
+                        String key = e.kind() + (e.actor() == null ? "" : "/" + e.actor())
+                                + (plan.rulesDecide() ? " [rules]" : " [model]");
+                        return new String[] {key, o.reply().mood() + "->" + o.behaviour()};
+                    });
                 }
             }
+        }
+        int threads = Math.min(12, Math.max(1, Runtime.getRuntime().availableProcessors()));
+        TreeMap<String, TreeMap<String, Integer>> table = new TreeMap<>();
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (Future<String[]> future : pool.invokeAll(tasks)) {
+                String[] pair = future.get();
+                table.computeIfAbsent(pair[0], k -> new TreeMap<>()).merge(pair[1], 1, Integer::sum);
+            }
+        } finally {
+            pool.shutdownNow();
         }
         table.forEach((k, v) -> System.out.println("[mind] " + k + "  " + v));
     }
