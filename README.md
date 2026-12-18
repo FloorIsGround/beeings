@@ -4,7 +4,7 @@
   <img src="src/main/resources/assets/beeings/icon.png" alt="Beeings icon by NyakoHeart" width="160" />
 </p>
 
-Beeings makes Minecraft bees feel a little more alive: they have moods and react to you, the weather, the world around them, and each other in tiny mood-tinted speech bubbles. The bundled [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) mood models run in-process in pure Java—no external server, API keys, or separate model downloads required.
+Beeings makes Minecraft bees feel a little more alive: they have moods and react to you, the weather, the world around them, and each other in tiny mood-tinted speech bubbles. The bundled [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) mood models run in-process in pure Java, with no external server, API keys, or separate model downloads required.
 
 Available for **Fabric**, **NeoForge**, and **Forge** across **Minecraft 1.21.4, 1.21.8, 1.21.11, and 26.3**.
 
@@ -74,7 +74,7 @@ Beeings creates `config/beeings.json` on first launch. Restart after editing it.
 
 One source tree builds every loader and Minecraft version with [Stonecutter](https://stonecutter.kikugie.dev): each target is a Gradle subproject named `<minecraft>-<loader>` (see [`settings.gradle.kts`](settings.gradle.kts)), with per-target versions in [`stonecutter.properties.toml`](stonecutter.properties.toml). Loader-specific entrypoints live in `dev.beeings.fabric`, `dev.beeings.neoforge`, and `dev.beeings.forge`, guarded by `//? if fabric {` / `neoforge` / `forge` comments; everything else is shared.
 
-Run Gradle on a **Java 25 JDK** (required by Stonecutter and for `26.3` targets). Targets for `1.21.x` compile for Java 21 via Gradle toolchains (so having both Java 21 and Java 25 installed—or allowing Gradle toolchain provisioning—is recommended).
+Run Gradle on a **Java 25 JDK** (required by Stonecutter and for `26.3` targets). Targets for `1.21.x` compile for Java 21 via Gradle toolchains, so having both Java 21 and Java 25 installed (or allowing Gradle toolchain provisioning) is recommended.
 
 - `./gradlew build`: builds all 12 target JARs (in `versions/<target>/build/libs/`) and runs the JUnit test suite.
 - `./gradlew collectReleaseJars` (or `./tools/collect-release-jars.sh` after `build`): collects all 12 downloadable release JARs into `build/release/`, verifies packaged contents, and generates `SHA256SUMS.txt` and `RELEASE-MANIFEST.md`.
@@ -94,6 +94,6 @@ Implement `dev.beeings.brain.BeeBrain` and call `BeeingsServer.setBrain(server, 
 
 ## Credits & Licensing
 
-- **Beeings** is licensed under the **MIT License** — see [`LICENSE`](LICENSE).
+- **Beeings** is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
 - Mod icon artwork by **NyakoHeart** ([`src/main/resources/assets/beeings/icon.png`](src/main/resources/assets/beeings/icon.png)).
-- The bundled **BeeLLM** mood models (`BeeLLM-2.0-12M-Mood.gguf` and `BeeLLM-2.0-1M-Mood.gguf`) are created by **schizophyllume** ([Hugging Face](https://huggingface.co/schizophyllume/BeeLLM)), quantized to symmetric block-32 `Q8_0` (norm tensors kept in `F32`) via `tools/quantize_q8.py`, and distributed under the **Apache License 2.0** — see [`src/main/resources/beeings/models/BeeLLM-LICENSE.txt`](src/main/resources/beeings/models/BeeLLM-LICENSE.txt) and [`src/main/resources/beeings/models/NOTICE.txt`](src/main/resources/beeings/models/NOTICE.txt). Both notice/license files and `LICENSE_beeings` are packaged inside every release JAR.
+- The bundled **BeeLLM** mood models (`BeeLLM-2.0-12M-Mood.gguf` and `BeeLLM-2.0-1M-Mood.gguf`) are created by **schizophyllume** ([Hugging Face](https://huggingface.co/schizophyllume/BeeLLM)), quantized to symmetric block-32 `Q8_0` (norm tensors kept in `F32`) via `tools/quantize_q8.py`, and distributed under the **Apache License 2.0** (see [`src/main/resources/beeings/models/BeeLLM-LICENSE.txt`](src/main/resources/beeings/models/BeeLLM-LICENSE.txt) and [`src/main/resources/beeings/models/NOTICE.txt`](src/main/resources/beeings/models/NOTICE.txt)). Both notice/license files and `LICENSE_beeings` are packaged inside every release JAR.
