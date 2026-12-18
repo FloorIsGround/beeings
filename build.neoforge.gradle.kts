@@ -141,6 +141,7 @@ tasks {
             "id" to sc.properties["mod.id"],
             "version" to project.version.toString(),
             "minecraft" to sc.properties["mod.mc_compat"],
+            "iconKey" to if (sc.eval(sc.current.version, ">=26.1")) "iconFile" else "logoFile",
         )
         inputs.properties(props)
         filesMatching("META-INF/neoforge.mods.toml") { expand(props) }
