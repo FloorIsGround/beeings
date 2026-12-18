@@ -187,13 +187,21 @@ public final class WeightMatrix {
     }
 
     /**
-     * Batched GEMM across {@code count} tokens, reusing each weight row/block across up to 4 tokens
-     * while preserving bit-exact equivalence with sequential {@link #matmul}.
-     * {@code accBatch} must provide at least 4 scratch arrays of length {@code >= rows}.
+     * Batched GEMM across {@code count} tokens while preserving bit-exact equivalence with
+     * sequential {@link #matmul}.
+     *
+     * <p>For F32 weights, streams 4 tokens per weight row ({@link #matmulBatchF32T}). For Q8_0
+     * weights (already 3.5x smaller so each layer matrix stays resident in L2/L3 across the
+     * prefill batch), dispatches per-token {@link #matmulQ8F32} so HotSpot C2 SuperWord keeps full
+     * AVX2/AVX-512 auto-vectorization without register spilling.
+     *
+     * @param scratch caller-owned scratch buffer of length {@code >= rows}
      */
-    void matmulBatch(float[][] outRows, float[][] xRows, int count, float[][] accBatch) {
+    void matmulBatch(float[][] outRows, float[][] xRows, int count, float[] scratch) {
         if (q8T != null) {
-            matmulBatchQ8F32(outRows, xRows, q8T, scalesT, rows, cols, count, accBatch);
+            for (int t = 0; t < count; t++) {
+                matmulQ8F32(outRows[t], xRows[t], q8T, scalesT, rows, cols, scratch);
+            }
         } else {
             matmulBatchF32T(outRows, xRows, f32T, cols, rows, count);
         }
@@ -315,118 +323,6 @@ public final class WeightMatrix {
                 out[k] += acc[k] * scT[sIdx + k];
             }
             sIdx += outDim;
-        }
-    }
-
-    /**
-     * Batched Q8_0 x F32 GEMM: reuses each unpacked Q8_0 weight block and scale vector across up to
-     * 4 tokens while preserving bit-exact equivalence with {@link #matmulQ8F32}.
-     */
-    private static void matmulBatchQ8F32(
-            float[][] outRows,
-            float[][] xRows,
-            byte[] qsT,
-            float[] scT,
-            int outDim,
-            int inDim,
-            int count,
-            float[][] accBatch) {
-        int blocksPerRow = inDim / Q8_0_BLOCK_SIZE;
-        float[] acc0 = accBatch[0];
-        float[] acc1 = accBatch[1];
-        float[] acc2 = accBatch[2];
-        float[] acc3 = accBatch[3];
-        int t = 0;
-        for (; t + 3 < count; t += 4) {
-            float[] xr0 = xRows[t], xr1 = xRows[t + 1], xr2 = xRows[t + 2], xr3 = xRows[t + 3];
-            float[] o0 = outRows[t], o1 = outRows[t + 1], o2 = outRows[t + 2], o3 = outRows[t + 3];
-            Arrays.fill(o0, 0, outDim, 0f);
-            Arrays.fill(o1, 0, outDim, 0f);
-            Arrays.fill(o2, 0, outDim, 0f);
-            Arrays.fill(o3, 0, outDim, 0f);
-            int qIdx = 0;
-            int sIdx = 0;
-            for (int b = 0; b < blocksPerRow; b++) {
-                int xOff = b * Q8_0_BLOCK_SIZE;
-                float x00 = xr0[xOff], x01 = xr0[xOff + 1], x02 = xr0[xOff + 2], x03 = xr0[xOff + 3];
-                float x10 = xr1[xOff], x11 = xr1[xOff + 1], x12 = xr1[xOff + 2], x13 = xr1[xOff + 3];
-                float x20 = xr2[xOff], x21 = xr2[xOff + 1], x22 = xr2[xOff + 2], x23 = xr2[xOff + 3];
-                float x30 = xr3[xOff], x31 = xr3[xOff + 1], x32 = xr3[xOff + 2], x33 = xr3[xOff + 3];
-                int q0 = qIdx, q1 = q0 + outDim, q2 = q1 + outDim, q3 = q2 + outDim;
-                qIdx += 4 * outDim;
-                for (int k = 0; k < outDim; k++) {
-                    float w0 = qsT[q0 + k], w1 = qsT[q1 + k], w2 = qsT[q2 + k], w3 = qsT[q3 + k];
-                    acc0[k] = w0 * x00 + w1 * x01 + w2 * x02 + w3 * x03;
-                    acc1[k] = w0 * x10 + w1 * x11 + w2 * x12 + w3 * x13;
-                    acc2[k] = w0 * x20 + w1 * x21 + w2 * x22 + w3 * x23;
-                    acc3[k] = w0 * x30 + w1 * x31 + w2 * x32 + w3 * x33;
-                }
-                for (int j = 4; j < Q8_0_BLOCK_SIZE; j += 4) {
-                    int xj = xOff + j;
-                    x00 = xr0[xj]; x01 = xr0[xj + 1]; x02 = xr0[xj + 2]; x03 = xr0[xj + 3];
-                    x10 = xr1[xj]; x11 = xr1[xj + 1]; x12 = xr1[xj + 2]; x13 = xr1[xj + 3];
-                    x20 = xr2[xj]; x21 = xr2[xj + 1]; x22 = xr2[xj + 2]; x23 = xr2[xj + 3];
-                    x30 = xr3[xj]; x31 = xr3[xj + 1]; x32 = xr3[xj + 2]; x33 = xr3[xj + 3];
-                    q0 = qIdx; q1 = q0 + outDim; q2 = q1 + outDim; q3 = q2 + outDim;
-                    qIdx += 4 * outDim;
-                    for (int k = 0; k < outDim; k++) {
-                        float w0 = qsT[q0 + k], w1 = qsT[q1 + k], w2 = qsT[q2 + k], w3 = qsT[q3 + k];
-                        acc0[k] += w0 * x00 + w1 * x01 + w2 * x02 + w3 * x03;
-                        acc1[k] += w0 * x10 + w1 * x11 + w2 * x12 + w3 * x13;
-                        acc2[k] += w0 * x20 + w1 * x21 + w2 * x22 + w3 * x23;
-                        acc3[k] += w0 * x30 + w1 * x31 + w2 * x32 + w3 * x33;
-                    }
-                }
-                for (int k = 0; k < outDim; k++) {
-                    float sc = scT[sIdx + k];
-                    o0[k] += acc0[k] * sc;
-                    o1[k] += acc1[k] * sc;
-                    o2[k] += acc2[k] * sc;
-                    o3[k] += acc3[k] * sc;
-                }
-                sIdx += outDim;
-            }
-        }
-        for (; t + 1 < count; t += 2) {
-            float[] xr0 = xRows[t], xr1 = xRows[t + 1];
-            float[] o0 = outRows[t], o1 = outRows[t + 1];
-            Arrays.fill(o0, 0, outDim, 0f);
-            Arrays.fill(o1, 0, outDim, 0f);
-            int qIdx = 0;
-            int sIdx = 0;
-            for (int b = 0; b < blocksPerRow; b++) {
-                int xOff = b * Q8_0_BLOCK_SIZE;
-                float x00 = xr0[xOff], x01 = xr0[xOff + 1], x02 = xr0[xOff + 2], x03 = xr0[xOff + 3];
-                float x10 = xr1[xOff], x11 = xr1[xOff + 1], x12 = xr1[xOff + 2], x13 = xr1[xOff + 3];
-                int q0 = qIdx, q1 = q0 + outDim, q2 = q1 + outDim, q3 = q2 + outDim;
-                qIdx += 4 * outDim;
-                for (int k = 0; k < outDim; k++) {
-                    float w0 = qsT[q0 + k], w1 = qsT[q1 + k], w2 = qsT[q2 + k], w3 = qsT[q3 + k];
-                    acc0[k] = w0 * x00 + w1 * x01 + w2 * x02 + w3 * x03;
-                    acc1[k] = w0 * x10 + w1 * x11 + w2 * x12 + w3 * x13;
-                }
-                for (int j = 4; j < Q8_0_BLOCK_SIZE; j += 4) {
-                    int xj = xOff + j;
-                    x00 = xr0[xj]; x01 = xr0[xj + 1]; x02 = xr0[xj + 2]; x03 = xr0[xj + 3];
-                    x10 = xr1[xj]; x11 = xr1[xj + 1]; x12 = xr1[xj + 2]; x13 = xr1[xj + 3];
-                    q0 = qIdx; q1 = q0 + outDim; q2 = q1 + outDim; q3 = q2 + outDim;
-                    qIdx += 4 * outDim;
-                    for (int k = 0; k < outDim; k++) {
-                        float w0 = qsT[q0 + k], w1 = qsT[q1 + k], w2 = qsT[q2 + k], w3 = qsT[q3 + k];
-                        acc0[k] += w0 * x00 + w1 * x01 + w2 * x02 + w3 * x03;
-                        acc1[k] += w0 * x10 + w1 * x11 + w2 * x12 + w3 * x13;
-                    }
-                }
-                for (int k = 0; k < outDim; k++) {
-                    float sc = scT[sIdx + k];
-                    o0[k] += acc0[k] * sc;
-                    o1[k] += acc1[k] * sc;
-                }
-                sIdx += outDim;
-            }
-        }
-        if (t < count) {
-            matmulQ8F32(outRows[t], xRows[t], qsT, scT, outDim, inDim, acc0);
         }
     }
 }

@@ -112,7 +112,6 @@ public final class LlamaModel {
 
         // Reusable Q8_0 matmul block accumulator scratch (zero allocation per token)
         final float[] matmulScratch = new float[Math.max(vocabSize, Math.max(hiddenDim, Math.max(dim, nHeads * headDim)))];
-        final float[][] batchAcc = new float[4][Math.max(hiddenDim, Math.max(dim, nHeads * headDim))];
 
         // Reusable primitive sampler scratch (zero allocation per token)
         final int[] sampleIdx = new int[vocabSize];
@@ -277,7 +276,7 @@ public final class LlamaModel {
         float[][] attOutBatch = s.attOutBatch;
         float[][] hbBatch = s.hbBatch;
         float[][] hb2Batch = s.hb2Batch;
-        float[][] batchAcc = s.batchAcc;
+        float[] scratch = s.matmulScratch;
         float[][] cosTab = ropeCos;
         float[][] sinTab = ropeSin;
 
@@ -291,9 +290,9 @@ public final class LlamaModel {
                 rmsnorm(xbBatch[t], xBatch[t], an, eps);
             }
 
-            wq[l].matmulBatch(qBatch, xbBatch, count, batchAcc);
-            wk[l].matmulBatch(kBatch, xbBatch, count, batchAcc);
-            wv[l].matmulBatch(vBatch, xbBatch, count, batchAcc);
+            wq[l].matmulBatch(qBatch, xbBatch, count, scratch);
+            wk[l].matmulBatch(kBatch, xbBatch, count, scratch);
+            wv[l].matmulBatch(vBatch, xbBatch, count, scratch);
 
             float[] kc = s.keyCache[l];
             float[] vc = s.valueCache[l];
@@ -337,7 +336,7 @@ public final class LlamaModel {
                 }
             }
 
-            wo[l].matmulBatch(xbBatch, attOutBatch, count, batchAcc);
+            wo[l].matmulBatch(xbBatch, attOutBatch, count, scratch);
             for (int t = 0; t < count; t++) {
                 float[] xt = xBatch[t], xbt = xbBatch[t];
                 for (int i = 0; i < dim; i++) xt[i] += xbt[i];
@@ -347,8 +346,8 @@ public final class LlamaModel {
             for (int t = 0; t < count; t++) {
                 rmsnorm(xbBatch[t], xBatch[t], fn, eps);
             }
-            wGate[l].matmulBatch(hbBatch, xbBatch, count, batchAcc);
-            wUp[l].matmulBatch(hb2Batch, xbBatch, count, batchAcc);
+            wGate[l].matmulBatch(hbBatch, xbBatch, count, scratch);
+            wUp[l].matmulBatch(hb2Batch, xbBatch, count, scratch);
 
             for (int t = 0; t < count; t++) {
                 float[] hbt = hbBatch[t], hb2t = hb2Batch[t];
@@ -358,7 +357,7 @@ public final class LlamaModel {
                 }
             }
 
-            wDown[l].matmulBatch(xbBatch, hbBatch, count, batchAcc);
+            wDown[l].matmulBatch(xbBatch, hbBatch, count, scratch);
             for (int t = 0; t < count; t++) {
                 float[] xt = xBatch[t], xbt = xbBatch[t];
                 for (int i = 0; i < dim; i++) xt[i] += xbt[i];

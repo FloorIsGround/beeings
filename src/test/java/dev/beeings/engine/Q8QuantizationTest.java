@@ -75,7 +75,7 @@ class Q8QuantizationTest {
             }
 
             // matmulBatch must match single-token matmul bit-for-bit across odd & even counts
-            float[][] accBatch = new float[4][rows];
+            float[] batchScratch = new float[rows];
             for (int count : new int[] {1, 2, 3, 4, 5, 7}) {
                 float[][] xs = new float[count][cols];
                 float[][] batchQ8 = new float[count][rows];
@@ -83,8 +83,8 @@ class Q8QuantizationTest {
                 for (int t = 0; t < count; t++) {
                     for (int c = 0; c < cols; c++) xs[t][c] = (float) rng.nextGaussian();
                 }
-                q8.matmulBatch(batchQ8, xs, count, accBatch);
-                f32.matmulBatch(batchF32, xs, count, accBatch);
+                q8.matmulBatch(batchQ8, xs, count, batchScratch);
+                f32.matmulBatch(batchF32, xs, count, batchScratch);
                 for (int t = 0; t < count; t++) {
                     float[] refQ8 = new float[rows];
                     float[] refF32 = new float[rows];
