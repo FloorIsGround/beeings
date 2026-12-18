@@ -1,6 +1,7 @@
 modLoader = "javafml"
 loaderVersion = "[1,)"
 license = "MIT AND Apache-2.0"
+issueTrackerURL = "https://github.com/FloorIsGround/beeings/issues"
 
 [[mods]]
 modId = "${id}"

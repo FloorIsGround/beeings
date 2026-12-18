@@ -98,6 +98,7 @@ tasks {
             "minecraft" to sc.properties["mod.mc_compat"],
             "loader" to sc.properties["deps.fabric_loader"],
             "fabric_api" to sc.properties["deps.fabric_api"],
+            "java" to requiredJava.majorVersion,
         )
         inputs.properties(props)
         filesMatching("fabric.mod.json") { expand(props) }
