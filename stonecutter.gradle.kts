@@ -39,3 +39,11 @@ stonecutter parameters {
         }
     }
 }
+
+tasks.register<Exec>("collectReleaseJars") {
+    group = "distribution"
+    description = "Assembles all targets and collects downloadable release JARs, SHA256SUMS.txt, and RELEASE-MANIFEST.md into build/release/."
+    dependsOn(subprojects.map { "${it.path}:assemble" })
+    environment("JAVA_HOME", System.getProperty("java.home"))
+    commandLine("bash", rootProject.file("tools/collect-release-jars.sh").absolutePath)
+}
