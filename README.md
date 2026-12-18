@@ -29,7 +29,7 @@ Every release ships 12 pre-built JARs covering all supported Minecraft versions 
 
 ## Installation
 
-Download the JAR matching your Minecraft version and mod loader from [GitHub Releases](https://github.com/FloorIsGround/beeings/releases) and drop it into your `mods/` folder.
+Download the JAR matching your Minecraft version and mod loader from [GitHub Releases](https://github.com/FloorIsGround/beeings/releases) or [Modrinth](https://modrinth.com/mod/beeings) and drop it into your `mods/` folder.
 
 ### Singleplayer
 Install Beeings (plus Fabric API if you use Fabric) in your client `mods/` folder. The integrated server generates replies, updates bee moods, and drives bee behaviors automatically.
