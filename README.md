@@ -80,11 +80,11 @@ Implement `dev.beeings.brain.BeeBrain` and call `BeeingsServer.setBrain(server, 
 
 ## Inference Engine
 
-`dev.beeings.engine` is a self-contained llama-architecture runner (GGUF reader, SentencePiece tokenizer, forward pass, sampler) with zero external runtime dependencies. `BeeEngineParityTest` checks prompt tokenization and greedy replies across 20 prompts on both bundled models against golden output from `llama.cpp` b12503 (`src/test/resources/golden/`).
+`dev.beeings.engine` is a self-contained llama-architecture runner (streaming GGUF reader, SentencePiece tokenizer, F32/F16/Q8_0 SIMD-friendly forward pass with batched prefill and LRU KV prefix cache, zero-allocation sampler) with zero external runtime dependencies. `BeeEngineParityTest` checks prompt tokenization and greedy replies across 20 prompts on both bundled Q8_0 models (`src/test/resources/golden/`), `BeeEngineOptimizationTest` verifies batched prefill, prefix caching, streaming GGUF, and truncation edge cases, and `Q8QuantizationTest` verifies F32/F16/Q8_0 loading and quantization math.
 
 `BeeEngine.reply(prompt, prefill, …)` forces the start of the bee's reply (for example `[angry:high]`) and lets the model continue it. `complete(text, …)` performs raw continuation without the chat format.
 
 ## Credits & Licensing
 
 - **Beeings** is licensed under the **MIT License** — see [`LICENSE`](LICENSE).
-- The bundled **BeeLLM** mood models (`BeeLLM-2.0-12M-Mood.gguf` and `BeeLLM-2.0-1M-Mood.gguf`) are created by **schizophyllume** ([Hugging Face](https://huggingface.co/schizophyllume/BeeLLM)) and are distributed unmodified under the **Apache License 2.0** — see [`src/main/resources/beeings/models/BeeLLM-LICENSE.txt`](src/main/resources/beeings/models/BeeLLM-LICENSE.txt) and [`src/main/resources/beeings/models/NOTICE.txt`](src/main/resources/beeings/models/NOTICE.txt). Both notice/license files and `LICENSE_beeings` are packaged inside every release JAR.
+- The bundled **BeeLLM** mood models (`BeeLLM-2.0-12M-Mood.gguf` and `BeeLLM-2.0-1M-Mood.gguf`) are created by **schizophyllume** ([Hugging Face](https://huggingface.co/schizophyllume/BeeLLM)), quantized to symmetric block-32 `Q8_0` (norm tensors kept in `F32`) via `tools/quantize_q8.py`, and distributed under the **Apache License 2.0** — see [`src/main/resources/beeings/models/BeeLLM-LICENSE.txt`](src/main/resources/beeings/models/BeeLLM-LICENSE.txt) and [`src/main/resources/beeings/models/NOTICE.txt`](src/main/resources/beeings/models/NOTICE.txt). Both notice/license files and `LICENSE_beeings` are packaged inside every release JAR.

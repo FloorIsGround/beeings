@@ -1,4 +1,4 @@
-# Reference from llama.cpp b12503, greedy (--temp 0 -n 48). Columns: prompt<TAB>prompt token ids<TAB>greedy reply
+# Greedy (--temp 0 -n 48) golden reference for bundled Q8_0 model (19/20 exact match vs F32 llama.cpp b12503; 20/20 mood+intensity & first-token top-1). Columns: prompt<TAB>prompt token ids<TAB>greedy reply
 *gives you a flower*	1,3,1986,486,271,274,478,1986,4	[happy:low] buzz buzz!
 *holds out a dandelion*	1,3,1986,653,416,274,1066,323,1988,387,304,1986,4	[happy:high]id bzzt! bzzzzz~! * bzzt! *dives head*
 *holds out a blue orchid*	1,3,1986,653,416,274,1581,1425,2014,276,2011,1986,4	[confused:low] bz? bz?
@@ -11,7 +11,7 @@
 *pets you gently*	1,3,1986,1146,271,651,1986,4	[happy:low] buzz buzz!
 what is your name?	1,3,768,691,351,1110,2026,4	[happy:high] bzzt! *points at herself. Scintilla.* *wiggles bee butt*
 I love bees!!!	1,3,2017,1030,1106,346,4	[loving:low] mmm~
-  double  spaces   here	1,3,1984,330,268,442,1984,305,551,793,1984,1984,1047,4	[happy:low] brrz~ mmm~
+  double  spaces   here	1,3,1984,330,268,442,1984,305,551,793,1984,1984,1047,4	[happy:low] brrz~ mmm~ zzZishakes no*
 café naïve über	1,3,687,2016,200,174,1980,200,180,338,1984,200,193,631,4	[loving:low] zzz~
 🐝 honey 🍯	1,3,245,164,149,162,625,1984,245,164,146,180,4	[loving:low] mmm~ bzz~ stay.
 *offers honey bottle* (please?)	1,3,1986,1987,778,1079,625,264,527,1992,324,1986,1984,45,1938,2026,2042,4	[loving:low] mmm~ bzz~
