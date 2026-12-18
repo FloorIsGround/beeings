@@ -21,7 +21,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-/** Tokenization and greedy output must match llama.cpp (golden files generated with llama.cpp b12503). */
+/** Tokenization and greedy output must match the golden references for both bundled Q8_0 models. */
 @Execution(ExecutionMode.CONCURRENT)
 public class BeeEngineParityTest {
     private static final String[] MODELS = {"BeeLLM-2.0-1M-Mood", "BeeLLM-2.0-12M-Mood"};

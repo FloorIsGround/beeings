@@ -1,6 +1,10 @@
-The *.gguf files in this directory are BeeLLM models by schizophyllume (skizy),
-https://huggingface.co/schizophyllume/BeeLLM, distributed unmodified under the
-Apache License, Version 2.0 (see BeeLLM-LICENSE.txt in this directory).
+The *.gguf files in this directory are quantized from BeeLLM models by
+schizophyllume (skizy), https://huggingface.co/schizophyllume/BeeLLM,
+distributed under the Apache License, Version 2.0 (see BeeLLM-LICENSE.txt
+in this directory).
 
-  BeeLLM-2.0-1M-Mood.gguf   from mood/BeeLLM-2.0-1M-Mood.gguf
-  BeeLLM-2.0-12M-Mood.gguf  from mood/BeeLLM-2.0-12M-Mood.gguf
+Modified from the upstream F32 GGUF weights via symmetric block-32 Q8_0
+quantization (norm tensors kept in F32) using tools/quantize_q8.py:
+
+  BeeLLM-2.0-1M-Mood.gguf   quantized to Q8_0 from mood/BeeLLM-2.0-1M-Mood.gguf
+  BeeLLM-2.0-12M-Mood.gguf  quantized to Q8_0 from mood/BeeLLM-2.0-12M-Mood.gguf
