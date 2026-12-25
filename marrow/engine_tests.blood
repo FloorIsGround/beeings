@@ -1,0 +1,474 @@
+namespace beeings
+
+// Unit and golden-parity tests for the pure-Blood Beeings inference engine.
+
+@derive(Show)
+priv struct TestError {
+    priv msg: str
+}
+
+priv fn expect_ok<T: ?Discard>(move res: Result<T, str>) -> T fails { TestError } {
+    match move res {
+        .Ok(v) => move v,
+        .Err(msg) => { dbg(msg.clone()); fail TestError { msg: msg } }
+    }
+}
+
+priv fn read_asset(rel: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    match std.sys.Env.var("BEEINGS_REPO_ROOT") {
+        .Some(root) => {
+            let p = std.path.join(root, rel)
+            if std.sys.Fs.exists(p)? {
+                return std.sys.Fs.read(p)?
+            }
+        }
+        .None => {}
+    }
+    let p_dot = std.path.join(".", rel)
+    if std.sys.Fs.exists(p_dot)? {
+        return std.sys.Fs.read(p_dot)?
+    }
+    let p_up = std.path.join("..", rel)
+    if std.sys.Fs.exists(p_up)? {
+        return std.sys.Fs.read(p_up)?
+    }
+    if std.sys.Env.var("BEEINGS_REPO_ROOT").is_none() {
+        return std.sys.Fs.read("BEEINGS_REPO_ROOT not set and asset not found")?
+    }
+    std.sys.Fs.read(std.path.join(".", rel))?
+}
+
+priv fn load_repo_engine(rel: str) -> Result<BeeEngine, str> needs { std.sys.Fs, std.sys.Env } {
+    let raw = try {
+        read_asset(rel)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read model asset; set BEEINGS_REPO_ROOT")
+    }
+    bee_engine_load_bytes(raw)
+}
+
+priv fn read_repo_text(rel: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let raw = try {
+        read_asset(rel)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read golden asset; set BEEINGS_REPO_ROOT")
+    }
+    let text = try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => return .Err("golden file is not valid UTF-8")
+    }
+    .Ok(text)
+}
+
+test "f16_to_f32 matches IEEE-754 half conversion for every bit pattern" {
+    let h: u32 = 0u32
+    while h < 65536u32 {
+        let bits = h.to_u16()
+        let got = f16_to_f32(bits)
+        let want = std.f16.to_f32(std.f16.from_bits(bits))
+        if std.f32.is_nan(want) {
+            assert std.f32.is_nan(got)
+        } else {
+            assert got.to_bits() == want.to_bits()
+        }
+        h += 1u32
+    }
+    assert f16_to_f32(0x0000u16).to_bits() == 0u32
+    assert f16_to_f32(0x8000u16).to_bits() == 0x8000_0000u32
+    assert f16_to_f32(0x3C00u16) == 1.0f32
+    assert f16_to_f32(0xBC00u16) == -1.0f32
+    assert f16_to_f32(0x0001u16).to_bits() == 0x3380_0000u32
+    assert f16_to_f32(0x7BFFu16) == 65504.0f32
+    assert std.f32.is_infinite(f16_to_f32(0x7C00u16))
+    assert std.f32.is_infinite(f16_to_f32(0xFC00u16))
+}
+
+priv fn encode_q8_test(vals: [f32]) -> (Vec<i8>, Vec<f32>) {
+    let blocks = vals.len() / 32u64
+    let qs = Vec.with_capacity(vals.len())
+    let scales = Vec.with_capacity(blocks)
+    let blk: u64 = 0u64
+    while blk < blocks {
+        let off = blk * 32u64
+        let amax: f32 = 0.0f32
+        let j: u64 = 0u64
+        while j < 32u64 {
+            let a = if vals[off + j] < 0.0f32 { -vals[off + j] } else { vals[off + j] }
+            if a > amax {
+                amax = a
+            }
+            j += 1u64
+        }
+        let d = amax / 127.0f32
+        let d16_bits = std.f16.to_bits(std.f32.to_f16(d))
+        let d_dec = f16_to_f32(d16_bits)
+        scales.push(d_dec)
+        let id: f32 = if d_dec != 0.0f32 { 1.0f32 / d_dec } else { 0.0f32 }
+        let k: u64 = 0u64
+        while k < 32u64 {
+            let s = vals[off + k] * id
+            let q_i: i32 = if s >= 0.0f32 { (s + 0.5f32).to_i32() } else { (s - 0.5f32).to_i32() }
+            let qc: i32 = if q_i > 127i32 { 127i32 } else if q_i < -127i32 { -127i32 } else { q_i }
+            qs.push(qc.to_i8())
+            k += 1u64
+        }
+        blk += 1u64
+    }
+    (qs, scales)
+}
+
+test "q8_0 block decoding and mat_vec parity vs F32" {
+    let rows = 3u64
+    let cols = 64u64
+    let src = Vec.with_capacity(rows * cols)
+    let seed: u64 = 12345u64
+    let i: u64 = 0u64
+    while i < rows * cols {
+        if i >= 32u64 && i < 64u64 {
+            src.push(0.0f32)
+        } else {
+            let t = i.to_f32() * 0.37f32 + seed.to_f32() * 0.001f32
+            let v = (t.to_f64().sin() * 2.0f64).to_f32()
+            src.push(v)
+        }
+        i += 1u64
+    }
+    let (qs, scales) = encode_q8_test(src.view_of())
+    let q = expect_ok(weight_from_q8(move qs, move scales, rows, cols))?
+    assert q.is_quantized()
+    let deq = q.to_floats()
+    // Zero block dequantizes to exact 0.0.
+    let z: u64 = 32u64
+    while z < 64u64 {
+        assert deq[z] == 0.0f32
+        z += 1u64
+    }
+    let f = expect_ok(weight_from_f32(deq.clone(), rows, cols))?
+    let x = Vec.with_capacity(cols)
+    let j: u64 = 0u64
+    while j < cols {
+        x.push((j.to_f32() * 0.11f32).to_f64().sin().to_f32())
+        j += 1u64
+    }
+    let out_q = Vec.filled<f32>(rows, 0.0f32)
+    let out_f = Vec.filled<f32>(rows, 0.0f32)
+    q.mat_vec(mut out_q, x.view_of())
+    f.mat_vec(mut out_f, x.view_of())
+    let r: u64 = 0u64
+    while r < rows {
+        let diff = out_q[r] - out_f[r]
+        let ad = if diff < 0.0f32 { -diff } else { diff }
+        assert ad < 1e-4f32
+        r += 1u64
+    }
+    // embed_row must match to_floats row slices bit-for-bit.
+    let rowbuf = Vec.filled<f32>(cols, 0.0f32)
+    let check_row: u64 = 1u64
+    q.embed_row(check_row, mut rowbuf)
+    let c: u64 = 0u64
+    while c < cols {
+        assert rowbuf[c] == deq[check_row * cols + c]
+        c += 1u64
+    }
+}
+
+priv fn bytes_push_u16(mut b: std.bytes.Bytes, v: u16) {
+    b.push_u16_le(v)
+}
+priv fn bytes_push_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+priv fn bytes_push_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+priv fn bytes_push_str(mut b: std.bytes.Bytes, s: str) {
+    bytes_push_u64(mut b, s.len())
+    b.push_str(s)
+}
+priv fn bytes_pad32(mut b: std.bytes.Bytes) {
+    while (b.len() % 32u64) != 0u64 {
+        b.push_byte(0u8)
+    }
+}
+
+priv fn build_synthetic_gguf() -> Vec<u8> {
+    let h = std.bytes.Bytes.with_capacity(1024u64)
+    bytes_push_u32(mut h, GGUF_MAGIC)
+    bytes_push_u32(mut h, 3u32)
+    bytes_push_u64(mut h, 3u64) // tensors
+    bytes_push_u64(mut h, 10u64) // kvs
+    bytes_push_str(mut h, "general.name")
+    bytes_push_u32(mut h, 8u32)
+    bytes_push_str(mut h, "synthetic")
+    bytes_push_str(mut h, "general.alignment")
+    bytes_push_u32(mut h, 4u32)
+    bytes_push_u32(mut h, 32u32)
+    bytes_push_str(mut h, "meta.u8")
+    bytes_push_u32(mut h, 0u32)
+    h.push_byte(200u8)
+    bytes_push_str(mut h, "meta.u16")
+    bytes_push_u32(mut h, 2u32)
+    bytes_push_u16(mut h, 65535u16)
+    bytes_push_str(mut h, "meta.i16")
+    bytes_push_u32(mut h, 3u32)
+    bytes_push_u16(mut h, std.u16.wrapping_sub(0u16, 7u16))
+    bytes_push_str(mut h, "meta.f32")
+    bytes_push_u32(mut h, 6u32)
+    bytes_push_u32(mut h, 1.5f32.to_bits())
+    bytes_push_str(mut h, "meta.f64")
+    bytes_push_u32(mut h, 12u32)
+    bytes_push_u64(mut h, 2.25f64.to_bits())
+    bytes_push_str(mut h, "meta.bool")
+    bytes_push_u32(mut h, 7u32)
+    h.push_byte(1u8)
+    bytes_push_str(mut h, "meta.str")
+    bytes_push_u32(mut h, 8u32)
+    bytes_push_str(mut h, "hello")
+    bytes_push_str(mut h, "meta.arr")
+    bytes_push_u32(mut h, 9u32)
+    bytes_push_u32(mut h, 5u32) // int32 array
+    bytes_push_u64(mut h, 3u64)
+    bytes_push_u32(mut h, 10u32)
+    bytes_push_u32(mut h, (-20i32).to_u32())
+    bytes_push_u32(mut h, 30u32)
+    // Tensors: t_f32 (2x2), t_f16 (3), t_q8 (3x64) listed out of offset order.
+    // Offsets relative to data_start: q8 at 128, f16 at 32, f32 at 0.
+    bytes_push_str(mut h, "t_q8")
+    bytes_push_u32(mut h, 2u32)
+    bytes_push_u64(mut h, 64u64)
+    bytes_push_u64(mut h, 3u64)
+    bytes_push_u32(mut h, GGUF_TYPE_Q8_0)
+    bytes_push_u64(mut h, 128u64)
+    bytes_push_str(mut h, "t_f16")
+    bytes_push_u32(mut h, 1u32)
+    bytes_push_u64(mut h, 3u64)
+    bytes_push_u32(mut h, GGUF_TYPE_F16)
+    bytes_push_u64(mut h, 32u64)
+    bytes_push_str(mut h, "t_f32")
+    bytes_push_u32(mut h, 2u32)
+    bytes_push_u64(mut h, 2u64)
+    bytes_push_u64(mut h, 2u64)
+    bytes_push_u32(mut h, GGUF_TYPE_F32)
+    bytes_push_u64(mut h, 0u64)
+    bytes_pad32(mut h)
+    // Offset 0: 4 f32 values (16 bytes) then 16 bytes padding to offset 32.
+    bytes_push_u32(mut h, 1.5f32.to_bits())
+    bytes_push_u32(mut h, (-2.25f32).to_bits())
+    bytes_push_u32(mut h, 3.0f32.to_bits())
+    bytes_push_u32(mut h, 0.5f32.to_bits())
+    let pad: u64 = 0u64
+    while pad < 16u64 {
+        h.push_byte(0u8)
+        pad += 1u64
+    }
+    // Offset 32: 3 f16 values (6 bytes), pad to offset 128.
+    let h1 = std.f16.to_bits(std.f32.to_f16(1.0f32))
+    let h2 = std.f16.to_bits(std.f32.to_f16(-0.5f32))
+    let h3 = std.f16.to_bits(std.f32.to_f16(2.5f32))
+    bytes_push_u16(mut h, h1)
+    bytes_push_u16(mut h, h2)
+    bytes_push_u16(mut h, h3)
+    let pad2: u64 = 0u64
+    while pad2 < 122u64 - 32u64 {
+        h.push_byte(0u8)
+        pad2 += 1u64
+    }
+    // Offset 128: Q8_0 3 rows x 64 cols = 6 blocks of 34 bytes.
+    let qrows = 3u64
+    let qcols = 64u64
+    let r: u64 = 0u64
+    while r < qrows {
+        let b: u64 = 0u64
+        while b < 2u64 {
+            // exact scale 0.5 as fp16 0x3800
+            bytes_push_u16(mut h, 0x3800u16)
+            let k: u64 = 0u64
+            while k < 32u64 {
+                let raw: i32 = ((r * qcols + b * 32u64 + k) % 9u64).to_i32() - 4i32
+                h.push_byte(raw.to_i8().to_u8())
+                k += 1u64
+            }
+            b += 1u64
+        }
+        r += 1u64
+    }
+    h.into_vec()
+}
+
+test "synthetic GGUF parses metadata, alignment, F32, F16, and Q8_0" {
+    let raw = build_synthetic_gguf()
+    let g = expect_ok(gguf_parse(raw.view_of()))?
+    assert g.get_string("general.name") == .Some("synthetic".clone())
+    assert g.get_int("general.alignment", 0i64) == 32i64
+    assert g.get_int("meta.u8", 0i64) == 200i64
+    assert g.get_int("meta.i16", 0i64) == -7i64
+    let mf = g.get_float("meta.f32", 0.0f32)
+    assert mf == 1.5f32
+    let mdf = g.get_float("meta.f64", 0.0f32)
+    assert mdf == 2.25f32
+    assert g.get_bool("meta.bool", false)
+    assert g.get_string("meta.str") == .Some("hello".clone())
+    assert g.has_tensor("t_f32") && g.has_tensor("t_f16") && g.has_tensor("t_q8")
+    assert g.tensor_type("t_q8") == .Ok(GGUF_TYPE_Q8_0)
+    let f32_vals = expect_ok(g.floats("t_f32"))?
+    assert f32_vals.len() == 4u64
+    assert f32_vals[0u64] == 1.5f32
+    assert f32_vals[1u64] == -2.25f32
+    assert f32_vals[2u64] == 3.0f32
+    assert f32_vals[3u64] == 0.5f32
+    let f16_vals = expect_ok(g.floats("t_f16"))?
+    assert f16_vals.len() == 3u64
+    assert f16_vals[0u64] == 1.0f32
+    assert f16_vals[1u64] == -0.5f32
+    assert f16_vals[2u64] == 2.5f32
+    let qm = expect_ok(g.matrix("t_q8"))?
+    assert qm.is_quantized()
+    assert qm.rows == 3u64 && qm.cols == 64u64
+    let qf = qm.to_floats()
+    assert qf.len() == 192u64
+    // Scale 0.5 and raw quant 0 for element index 4 -> exact 0.0.
+    assert qf[4u64] == 0.0f32
+    // raw quant -4 * 0.5 = -2.0 at index 0.
+    assert qf[0u64] == -2.0f32
+    // Metadata arrays.
+    let arr = expect_ok(g.get_i32s("meta.arr"))?
+    assert arr.len() == 3u64 && arr[0u64] == 10i32 && arr[1u64] == -20i32 && arr[2u64] == 30i32
+}
+
+priv fn golden_rows(text: str) -> Vec<(str, Vec<u32>, str)> {
+    let rows: Vec<(str, Vec<u32>, str)> = Vec.new()
+    let lines = text.lines()
+    for line in lines {
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let cols = line.split("\t")
+        assert cols.len() == 3u64
+        let ids: Vec<u32> = Vec.new()
+        let parts = cols[1u64].split(",")
+        for part in parts {
+            let id = std.text.parse_u64(part) ?? 0u64
+            ids.push(id.to_u32())
+        }
+        rows.push((cols[0u64].clone(), ids, cols[2u64].clone()))
+    }
+    rows
+}
+
+test "golden parity 1M model tokenization and greedy replies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let eng = expect_ok(load_repo_engine("src/main/resources/beeings/models/BeeLLM-2.0-1M-Mood.gguf"))?
+        let tsv = expect_ok(read_repo_text("src/test/resources/golden/BeeLLM-2.0-1M-Mood.tsv"))?
+        let rows = golden_rows(tsv)
+        assert rows.len() == 20u64
+        let passed_ids: u64 = 0u64
+        let passed_replies: u64 = 0u64
+        for row in rows {
+            let prompt = row.0
+            let want_ids = row.1
+            let want_reply = row.2
+            let got_ids = bee_engine_encode_chat_prompt(eng, prompt, "")
+            assert got_ids.len() == want_ids.len()
+            let i: u64 = 0u64
+            while i < want_ids.len() {
+                assert got_ids[i] == want_ids[i]
+                i += 1u64
+            }
+            passed_ids += 1u64
+            let got_reply = bee_engine_reply(mut eng, prompt, "", gen_options_greedy(48u32))
+            assert got_reply == want_reply
+            passed_replies += 1u64
+        }
+        assert passed_ids == 20u64
+        assert passed_replies == 20u64
+    }
+
+}
+
+test "golden parity 12M model tokenization and greedy replies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let eng = expect_ok(load_repo_engine("src/main/resources/beeings/models/BeeLLM-2.0-12M-Mood.gguf"))?
+        let tsv = expect_ok(read_repo_text("src/test/resources/golden/BeeLLM-2.0-12M-Mood.tsv"))?
+        let rows = golden_rows(tsv)
+        assert rows.len() == 20u64
+        let passed_ids: u64 = 0u64
+        let passed_replies: u64 = 0u64
+        for row in rows {
+            let prompt = row.0
+            let want_ids = row.1
+            let want_reply = row.2
+            let got_ids = bee_engine_encode_chat_prompt(eng, prompt, "")
+            assert got_ids.len() == want_ids.len()
+            let i: u64 = 0u64
+            while i < want_ids.len() {
+                assert got_ids[i] == want_ids[i]
+                i += 1u64
+            }
+            passed_ids += 1u64
+            let got_reply = bee_engine_reply(mut eng, prompt, "", gen_options_greedy(48u32))
+            assert got_reply == want_reply
+            passed_replies += 1u64
+        }
+        assert passed_ids == 20u64
+        assert passed_replies == 20u64
+    }
+
+}
+
+test "prefix cache hit equals cold miss and incremental step(1) equals synchronous reply" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let eng = expect_ok(load_repo_engine("src/main/resources/beeings/models/BeeLLM-2.0-1M-Mood.gguf"))?
+        let opts = gen_options_greedy(12u32)
+        let prompt = "*gives you a flower*"
+        bee_engine_clear_prefix_cache(mut eng)
+        let cold = bee_engine_reply(mut eng, prompt, "", opts)
+        let hits = bee_engine_prefix_cache_len(eng)
+        assert hits > 0u64
+        let hit = bee_engine_reply(mut eng, prompt, "", opts)
+        assert cold == hit
+        let sync = bee_engine_reply(mut eng, "*buzzes around*", "", opts)
+        let sess = bee_engine_start_reply(eng, "*buzzes around*", "", opts)
+        let done = false
+        let inc: str = ""
+        while !done {
+            let step = bee_engine_step(mut eng, mut sess, 1u32)
+            match step {
+                .Finished { text } => {
+                    inc = text
+                    done = true
+                }
+                .InProgress { generated_tokens: _ } => {}
+            }
+        }
+        assert inc == sync
+    }
+
+}
+
+test "sampler honors greedy ties, repeat penalty, seeded determinism, and utf8 trimming" {
+    let ties: Vec<f32> = [1.0f32, 2.0f32, 2.0f32, 0.0f32]
+    let (tie_tok, _) = sampler_sample(ties.view_of(), gen_options_greedy(1u32), [], 0u64)
+    assert tie_tok == 1u32
+
+    let penalized: Vec<f32> = [3.0f32, 2.0f32]
+    let popts = GenOptions { max_tokens: 1u32, temperature: 0.0f32, top_k: 0u32, top_p: 1.0f32, repeat_penalty: 2.0f32, seed: 0u64 }
+    let hist: Vec<u32> = [0u32]
+    let (pen_tok, _) = sampler_sample(penalized.view_of(), popts, hist.view_of(), 0u64)
+    assert pen_tok == 1u32
+
+    let logits: Vec<f32> = [0.1f32, 0.2f32, 0.3f32]
+    let sopts = gen_options_default(4242u64)
+    let (a, r1) = sampler_sample(logits.view_of(), sopts, [], 123u64)
+    let (b, _) = sampler_sample(logits.view_of(), sopts, [], 123u64)
+    assert a == b && a < 3u32 && r1 != 123u64
+
+    let cafe = std.bytes.of_str("café")
+    assert decode_utf8_trim_incomplete(cafe.view_of()[0..(cafe.len() - 1u64)]) == "caf"
+    let euro = std.bytes.of_str("a€")
+    assert decode_utf8_trim_incomplete(euro.view_of()[0..(euro.len() - 2u64)]) == "a"
+    let bee = std.bytes.of_str("hi 🐝")
+    assert decode_utf8_trim_incomplete(bee.view_of()[0..(bee.len() - 3u64)]) == "hi "
+    let bad: Vec<u8> = [0xF0u8, 0x9Fu8]
+    assert decode_utf8_trim_incomplete(bad.view_of()) == ""
+}

@@ -1,0 +1,886 @@
+namespace beeings
+
+// Pure-Blood GGUF v2/v3 reader and Q8_0/F32/F16 weight matrix support.
+// No filesystem, OS, or FFI capabilities are used here; callers pass the raw bytes.
+
+/// GGUF magic value "GGUF" read as a little-endian u32.
+pub const GGUF_MAGIC: u32 = 0x4655_4747u32
+
+/// GGUF tensor type code for F32.
+pub const GGUF_TYPE_F32: u32 = 0u32
+
+/// GGUF tensor type code for IEEE-754 F16.
+pub const GGUF_TYPE_F16: u32 = 1u32
+
+/// GGUF tensor type code for symmetric block-32 Q8_0.
+pub const GGUF_TYPE_Q8_0: u32 = 8u32
+
+/// Number of weights in one Q8_0 quantization block.
+pub const Q8_0_BLOCK_SIZE: u64 = 32u64
+
+/// Byte size of one on-disk Q8_0 block (fp16 scale + 32 signed quants).
+pub const Q8_0_BLOCK_BYTES: u64 = 34u64
+
+/// Convert IEEE-754 binary16 bits to the exact nearest f32 value.
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign: u32 = (h.to_u32() & 0x8000u32) << 16u32
+    let exp: u32 = (h.to_u32() >> 10u32) & 0x1Fu32
+    let frac: u32 = h.to_u32() & 0x03FFu32
+    if exp == 0u32 {
+        if frac == 0u32 {
+            f32.from_bits(sign)
+        } else {
+            let n: u32 = frac
+            let k: u32 = 0u32
+            let stop: bool = false
+            while !stop {
+                if (n & 0x0400u32) != 0u32 {
+                    stop = true
+                } else {
+                    n = n << 1u32
+                    k = k + 1u32
+                }
+            }
+            let exp32: u32 = 113u32 - k
+            let mant: u32 = (n & 0x03FFu32) << 13u32
+            f32.from_bits(sign | (exp32 << 23u32) | mant)
+        }
+    } else if exp == 0x1Fu32 {
+        if frac == 0u32 {
+            f32.from_bits(sign | 0x7F80_0000u32)
+        } else {
+            f32.from_bits(sign | 0x7F80_0000u32 | (frac << 13u32))
+        }
+    } else {
+        let exp32: u32 = (exp + 112u32) << 23u32
+        let mant: u32 = frac << 13u32
+        f32.from_bits(sign | exp32 | mant)
+    }
+}
+
+/// Read a little-endian u16 from a byte slice at offset `at`.
+pub fn load_u16_le(d: [u8], at: u64) -> u16 {
+    let b0: u32 = d[at].to_u32()
+    let b1: u32 = d[at + 1u64].to_u32()
+    (b0 | (b1 << 8u32)).to_u16()
+}
+
+/// Read a little-endian u32 from a byte slice at offset `at`.
+pub fn load_u32_le(d: [u8], at: u64) -> u32 {
+    let b0: u32 = d[at].to_u32()
+    let b1: u32 = d[at + 1u64].to_u32()
+    let b2: u32 = d[at + 2u64].to_u32()
+    let b3: u32 = d[at + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Read a little-endian u64 from a byte slice at offset `at`.
+pub fn load_u64_le(d: [u8], at: u64) -> u64 {
+    let lo: u64 = load_u32_le(d, at).to_u64()
+    let hi: u64 = load_u32_le(d, at + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Metadata value parsed from a GGUF key-value entry.
+pub enum Meta {
+    UInt(u64)
+    Int(i64)
+    F32(f32)
+    F64(f64)
+    Bool(bool)
+    Str(str)
+    UInts(Vec<u64>)
+    Ints(Vec<i64>)
+    F32s(Vec<f32>)
+    F64s(Vec<f64>)
+    Bools(Vec<bool>)
+    Strs(Vec<str>)
+}
+
+/// Parsed GGUF file metadata and tensor payloads.
+pub struct Gguf {
+    pub metadata: Map<str, Meta>
+    pub tensor_order: Vec<str>
+    pub tensor_types: Map<str, u32>
+    pub tensor_shapes: Map<str, Vec<u64>>
+    pub tensor_offsets: Map<str, u64>
+    pub float_tensors: Map<str, Vec<f32>>
+    pub q8_tensors: Map<str, Q8Matrix>
+    pub alignment: u64
+    pub data_start: u64
+}
+
+/// Parsed GGUF reader cursor over raw bytes.
+priv struct Cursor {
+    priv raw: [u8]
+    priv pos: u64
+}
+
+/// Whether `name` is present in the parsed tensor directory.
+pub fn Gguf.has_tensor(g: Gguf, name: str) -> bool {
+    g.tensor_types.contains_str(name)
+}
+
+/// Tensor type code for `name`, or an error when absent.
+pub fn Gguf.tensor_type(g: Gguf, name: str) -> Result<u32, str> {
+    match g.tensor_types.lookup_str(name) {
+        .Some(t) => .Ok(t)
+        .None => .Err(gguf_missing(name))
+    }
+}
+
+/// Shape vector for tensor `name`, or an error when absent.
+pub fn Gguf.tensor_shape(g: Gguf, name: str) -> Result<Vec<u64>, str> {
+    match g.tensor_shapes.lookup_str(name) {
+        .Some(s) => .Ok(s)
+        .None => .Err(gguf_missing(name))
+    }
+}
+
+/// Integer metadata getter with a fallback when the key is absent or not numeric.
+pub fn Gguf.get_int(g: Gguf, key: str, fallback: i64) -> i64 {
+    match g.metadata.lookup_str(key) {
+        .Some(m) => match m {
+            .UInt(v) => v.to_i64()
+            .Int(v) => v
+            .F32(v) => v.to_i64()
+            .F64(v) => v.to_i64()
+            .Bool(v) => if v { 1i64 } else { 0i64 }
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+/// Single-precision float metadata getter with a fallback.
+pub fn Gguf.get_float(g: Gguf, key: str, fallback: f32) -> f32 {
+    match g.metadata.lookup_str(key) {
+        .Some(m) => match m {
+            .F32(v) => v
+            .F64(v) => v.to_f32()
+            .UInt(v) => v.to_f32()
+            .Int(v) => v.to_f32()
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+/// Boolean metadata getter with a fallback.
+pub fn Gguf.get_bool(g: Gguf, key: str, fallback: bool) -> bool {
+    match g.metadata.lookup_str(key) {
+        .Some(m) => match m {
+            .Bool(v) => v
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+/// String metadata getter as an owned optional string.
+pub fn Gguf.get_string(g: Gguf, key: str) -> Option<str> {
+    match g.metadata.lookup_str(key) {
+        .Some(m) => match m {
+            .Str(v) => .Some(v.clone())
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// String-array metadata getter; fails when the key is missing or not a string array.
+pub fn Gguf.get_strings(g: Gguf, key: str) -> Result<Vec<str>, str> {
+    match g.metadata.lookup_str(key) {
+        .Some(m) => match m {
+            .Strs(v) => {
+                let out = Vec.with_capacity(v.len())
+                for s in v {
+                    out.push(s.clone())
+                }
+                .Ok(out)
+            }
+            _ => .Err(gguf_bad_meta(key))
+        }
+        .None => .Err(gguf_bad_meta(key))
+    }
+}
+
+/// Float-array metadata getter; fails when the key is missing or not numeric.
+pub fn Gguf.get_f32s(g: Gguf, key: str) -> Result<Vec<f32>, str> {
+    match g.metadata.lookup_str(key) {
+        .Some(m) => match m {
+            .F32s(v) => {
+                let out = Vec.with_capacity(v.len())
+                for x in v {
+                    out.push(x)
+                }
+                .Ok(out)
+            }
+            .F64s(v) => {
+                let out = Vec.with_capacity(v.len())
+                for x in v {
+                    out.push(x.to_f32())
+                }
+                .Ok(out)
+            }
+            .UInts(v) => {
+                let out = Vec.with_capacity(v.len())
+                for x in v {
+                    out.push(x.to_f32())
+                }
+                .Ok(out)
+            }
+            .Ints(v) => {
+                let out = Vec.with_capacity(v.len())
+                for x in v {
+                    out.push(x.to_f32())
+                }
+                .Ok(out)
+            }
+            _ => .Err(gguf_bad_meta(key))
+        }
+        .None => .Err(gguf_bad_meta(key))
+    }
+}
+
+/// Integer-array metadata getter; fails when the key is missing or not integral.
+pub fn Gguf.get_i32s(g: Gguf, key: str) -> Result<Vec<i32>, str> {
+    match g.metadata.lookup_str(key) {
+        .Some(m) => match m {
+            .Ints(v) => {
+                let out = Vec.with_capacity(v.len())
+                for x in v {
+                    out.push(x.to_i32())
+                }
+                .Ok(out)
+            }
+            .UInts(v) => {
+                let out = Vec.with_capacity(v.len())
+                for x in v {
+                    out.push(x.to_i32())
+                }
+                .Ok(out)
+            }
+            _ => .Err(gguf_bad_meta(key))
+        }
+        .None => .Err(gguf_bad_meta(key))
+    }
+}
+
+/// Return tensor `name` as a WeightMatrix, cloning quantized storage when needed.
+pub fn Gguf.matrix(g: Gguf, name: str) -> Result<WeightMatrix, str> {
+    match g.q8_tensors.lookup_str(name) {
+        .Some(q) => return .Ok(q.as_weight_matrix()),
+        .None => {}
+    }
+    match g.float_tensors.lookup_str(name) {
+        .Some(f) => {
+            let shape = g.tensor_shape(name)?
+            if shape.len() != 2u64 {
+                return .Err(gguf_bad_shape(name))
+            }
+            let cols: u64 = shape[0]
+            let rows: u64 = shape[1]
+            weight_from_f32(move f, rows, cols)
+        }
+        .None => .Err(gguf_missing(name))
+    }
+}
+
+/// Move tensor `name` out as a WeightMatrix, consuming its parsed storage.
+pub fn Gguf.take_matrix(mut g: Gguf, name: str) -> Result<WeightMatrix, str> {
+    match g.q8_tensors.remove(name) {
+        .Some(q) => return .Ok(q.into_weight_matrix()),
+        .None => {}
+    }
+    let shape = g.tensor_shape(name)?
+    if shape.len() != 2u64 {
+        return .Err(gguf_bad_shape(name))
+    }
+    let cols: u64 = shape[0]
+    let rows: u64 = shape[1]
+    match g.float_tensors.remove(name) {
+        .Some(f) => weight_from_f32(move f, rows, cols)
+        .None => .Err(gguf_missing(name))
+    }
+}
+
+/// Clone tensor `name` as a flat float vector in ggml row-major order.
+/// Q8_0 tensors are dequantized.
+pub fn Gguf.floats(g: Gguf, name: str) -> Result<Vec<f32>, str> {
+    match g.float_tensors.lookup_str(name) {
+        .Some(f) => return .Ok(f),
+        .None => {}
+    }
+    match g.q8_tensors.lookup_str(name) {
+        .Some(q) => .Ok(q.to_floats()),
+        .None => .Err(gguf_missing(name))
+    }
+}
+
+/// Move a 1D F32/F16 tensor out as a float vector.
+pub fn Gguf.take_floats(mut g: Gguf, name: str) -> Result<Vec<f32>, str> {
+    match g.float_tensors.remove(name) {
+        .Some(f) => .Ok(f)
+        .None => .Err(gguf_missing(name))
+    }
+}
+
+/// Parse a GGUF v2 or v3 byte buffer into metadata and tensors.
+pub fn gguf_parse(raw: [u8]) -> Result<Gguf, str> {
+    let c = Cursor { raw: raw, pos: 0u64 }
+    let magic = cursor_u32(mut c)?
+    if magic != GGUF_MAGIC {
+        return .Err("not a GGUF file")
+    }
+    let version = cursor_u32(mut c)?
+    if version < 2u32 || version > 3u32 {
+        return .Err("unsupported GGUF version")
+    }
+    let tensor_count = cursor_u64(mut c)?
+    let kv_count = cursor_u64(mut c)?
+    let metadata: Map<str, Meta> = Map.new()
+    let k: u64 = 0u64
+    while k < kv_count {
+        let key = cursor_string(mut c)?
+        let vtype = cursor_u32(mut c)?
+        let value = read_meta(mut c, vtype)?
+        metadata.insert(key, value)
+        k += 1u64
+    }
+    let tensor_order = Vec.with_capacity(tensor_count)
+    let tensor_types: Map<str, u32> = Map.new()
+    let tensor_shapes: Map<str, Vec<u64>> = Map.new()
+    let tensor_offsets: Map<str, u64> = Map.new()
+    let ti: u64 = 0u64
+    while ti < tensor_count {
+        let name = cursor_string(mut c)?
+        let n_dims = cursor_u32(mut c)?.to_u64()
+        let shape = Vec.with_capacity(n_dims)
+        let d: u64 = 0u64
+        while d < n_dims {
+            shape.push(cursor_u64(mut c)?)
+            d += 1u64
+        }
+        let ty = cursor_u32(mut c)?
+        let offset = cursor_u64(mut c)?
+        tensor_order.push(name.clone())
+        tensor_types.insert(name.clone(), ty)
+        tensor_shapes.insert(name.clone(), shape)
+        tensor_offsets.insert(name, offset)
+        ti += 1u64
+    }
+    let alignment: u64 = match metadata.lookup_str("general.alignment") {
+        .Some(m) => match m {
+            .UInt(v) => if v == 0u64 { 32u64 } else { v }
+            .Int(v) => if v <= 0i64 { 32u64 } else { v.to_u64() }
+            _ => 32u64
+        }
+        .None => 32u64
+    }
+    let data_start: u64 = ((c.pos + alignment - 1u64) / alignment) * alignment
+    let float_tensors: Map<str, Vec<f32>> = Map.new()
+    let q8_tensors: Map<str, Q8Matrix> = Map.new()
+    let idx: u64 = 0u64
+    while idx < tensor_order.len() {
+        let name = tensor_order[idx].clone()
+        let ty = tensor_types.lookup_str(name) ?? 0u32
+        let shape = tensor_shapes.lookup_str(name) ?? Vec.new<u64>()
+        let offset = tensor_offsets.lookup_str(name) ?? 0u64
+        if offset > raw.len() || data_start > raw.len() {
+            return .Err("tensor offset outside GGUF data")
+        }
+        let file_pos = data_start + offset
+        if file_pos > raw.len() {
+            return .Err("tensor offset outside GGUF data")
+        }
+        let n = element_count(shape)?
+        if ty == GGUF_TYPE_F32 {
+            if n * 4u64 > raw.len() - file_pos {
+                return .Err("truncated F32 tensor")
+            }
+            let data = Vec.with_capacity(n)
+            let e: u64 = 0u64
+            while e < n {
+                let bits = load_u32_le(raw, file_pos + e * 4u64)
+                data.push(f32.from_bits(bits))
+                e += 1u64
+            }
+            float_tensors.insert(name, data)
+        } else if ty == GGUF_TYPE_F16 {
+            if n * 2u64 > raw.len() - file_pos {
+                return .Err("truncated F16 tensor")
+            }
+            let data = Vec.with_capacity(n)
+            let e: u64 = 0u64
+            while e < n {
+                let bits = load_u16_le(raw, file_pos + e * 2u64)
+                data.push(f16_to_f32(bits))
+                e += 1u64
+            }
+            float_tensors.insert(name, data)
+        } else if ty == GGUF_TYPE_Q8_0 {
+            if shape.len() < 1u64 || shape.len() > 2u64 {
+                return .Err("Q8_0 tensor must be 1D or 2D")
+            }
+            let cols: u64 = shape[0]
+            let rows: u64 = if shape.len() == 2u64 { shape[1] } else { 1u64 }
+            if cols == 0u64 || (cols % Q8_0_BLOCK_SIZE) != 0u64 {
+                return .Err("Q8_0 inner dimension is not divisible by 32")
+            }
+            let blocks_per_row: u64 = cols / Q8_0_BLOCK_SIZE
+            let total_blocks: u64 = rows * blocks_per_row
+            if total_blocks * Q8_0_BLOCK_BYTES > raw.len() - file_pos {
+                return .Err("truncated Q8_0 tensor")
+            }
+            let qs = Vec.with_capacity(rows * cols)
+            let scales = Vec.with_capacity(total_blocks)
+            let r: u64 = 0u64
+            while r < rows {
+                let b: u64 = 0u64
+                while b < blocks_per_row {
+                    let bp = file_pos + (r * blocks_per_row + b) * Q8_0_BLOCK_BYTES
+                    scales.push(f16_to_f32(load_u16_le(raw, bp)))
+                    let j: u64 = 0u64
+                    while j < Q8_0_BLOCK_SIZE {
+                        qs.push(raw[bp + 2u64 + j].to_i8())
+                        j += 1u64
+                    }
+                    b += 1u64
+                }
+                r += 1u64
+            }
+            let mat = q8_matrix_new(move qs, move scales, rows, cols)?
+            q8_tensors.insert(name, mat)
+        } else {
+            return .Err("unsupported GGUF tensor type")
+        }
+        idx += 1u64
+    }
+    .Ok(Gguf {
+        metadata: metadata
+        tensor_order: tensor_order
+        tensor_types: tensor_types
+        tensor_shapes: tensor_shapes
+        tensor_offsets: tensor_offsets
+        float_tensors: float_tensors
+        q8_tensors: q8_tensors
+        alignment: alignment
+        data_start: data_start
+    })
+}
+
+priv fn element_count(shape: Vec<u64>) -> Result<u64, str> {
+    let n: u64 = 1u64
+    let i: u64 = 0u64
+    while i < shape.len() {
+        let d = shape[i]
+        if d == 0u64 || n > 0xFFFF_FFFF_FFFF_FFFFu64 / d {
+            return .Err("invalid tensor shape")
+        }
+        n = n * d
+        i += 1u64
+    }
+    .Ok(n)
+}
+
+priv fn gguf_missing(name: str) -> str {
+    let m = "missing tensor "
+    m.push(name)
+    m
+}
+
+priv fn gguf_bad_meta(key: str) -> str {
+    let m = "missing or invalid metadata "
+    m.push(key)
+    m
+}
+
+priv fn gguf_bad_shape(name: str) -> str {
+    let m = "tensor must be 2D: "
+    m.push(name)
+    m
+}
+
+priv fn cursor_u8(mut c: Cursor) -> Result<u8, str> {
+    if c.pos >= c.raw.len() {
+        return .Err("unexpected EOF in GGUF data")
+    }
+    let v = c.raw[c.pos]
+    c.pos += 1u64
+    .Ok(v)
+}
+
+priv fn cursor_u16(mut c: Cursor) -> Result<u16, str> {
+    if c.pos + 2u64 > c.raw.len() {
+        return .Err("unexpected EOF in GGUF data")
+    }
+    let v = load_u16_le(c.raw, c.pos)
+    c.pos += 2u64
+    .Ok(v)
+}
+
+priv fn cursor_u32(mut c: Cursor) -> Result<u32, str> {
+    if c.pos + 4u64 > c.raw.len() {
+        return .Err("unexpected EOF in GGUF data")
+    }
+    let v = load_u32_le(c.raw, c.pos)
+    c.pos += 4u64
+    .Ok(v)
+}
+
+priv fn cursor_u64(mut c: Cursor) -> Result<u64, str> {
+    if c.pos + 8u64 > c.raw.len() {
+        return .Err("unexpected EOF in GGUF data")
+    }
+    let v = load_u64_le(c.raw, c.pos)
+    c.pos += 8u64
+    .Ok(v)
+}
+
+priv fn cursor_string(mut c: Cursor) -> Result<str, str> {
+    let n = cursor_u64(mut c)?
+    if n > c.raw.len() - c.pos {
+        return .Err("unexpected EOF in GGUF string")
+    }
+    let start = c.pos
+    c.pos += n
+    let s = try {
+        std.text.from_utf8_slice(c.raw[start..c.pos])?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 in GGUF string")
+    }
+    .Ok(s)
+}
+
+priv fn read_meta(mut c: Cursor, ty: u32) -> Result<Meta, str> {
+    if ty == 0u32 {
+        .Ok(.UInt(cursor_u8(mut c)?.to_u64()))
+    } else if ty == 1u32 {
+        .Ok(.Int(cursor_u8(mut c)?.to_i8().to_i64()))
+    } else if ty == 2u32 {
+        .Ok(.UInt(cursor_u16(mut c)?.to_u64()))
+    } else if ty == 3u32 {
+        .Ok(.Int(cursor_u16(mut c)?.to_i16().to_i64()))
+    } else if ty == 4u32 {
+        .Ok(.UInt(cursor_u32(mut c)?.to_u64()))
+    } else if ty == 5u32 {
+        .Ok(.Int(cursor_u32(mut c)?.to_i32().to_i64()))
+    } else if ty == 6u32 {
+        .Ok(.F32(f32.from_bits(cursor_u32(mut c)?)))
+    } else if ty == 7u32 {
+        .Ok(.Bool(cursor_u8(mut c)? != 0u8))
+    } else if ty == 8u32 {
+        .Ok(.Str(cursor_string(mut c)?))
+    } else if ty == 9u32 {
+        let elem = cursor_u32(mut c)?
+        let n = cursor_u64(mut c)?
+        read_meta_array(mut c, elem, n)
+    } else if ty == 10u32 {
+        .Ok(.UInt(cursor_u64(mut c)?))
+    } else if ty == 11u32 {
+        .Ok(.Int(cursor_u64(mut c)?.to_i64()))
+    } else if ty == 12u32 {
+        .Ok(.F64(f64.from_bits(cursor_u64(mut c)?)))
+    } else {
+        .Err("unknown GGUF metadata value type")
+    }
+}
+
+priv fn read_meta_array(mut c: Cursor, elem: u32, n: u64) -> Result<Meta, str> {
+    if elem == 0u32 || elem == 2u32 || elem == 4u32 || elem == 10u32 {
+        let out = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            match read_meta(mut c, elem)? {
+                .UInt(v) => out.push(v)
+                _ => return .Err("invalid unsigned GGUF array")
+            }
+            i += 1u64
+        }
+        .Ok(.UInts(out))
+    } else if elem == 1u32 || elem == 3u32 || elem == 5u32 || elem == 11u32 {
+        let out = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            match read_meta(mut c, elem)? {
+                .Int(v) => out.push(v)
+                _ => return .Err("invalid signed GGUF array")
+            }
+            i += 1u64
+        }
+        .Ok(.Ints(out))
+    } else if elem == 6u32 {
+        let out = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            match read_meta(mut c, elem)? {
+                .F32(v) => out.push(v)
+                _ => return .Err("invalid float32 GGUF array")
+            }
+            i += 1u64
+        }
+        .Ok(.F32s(out))
+    } else if elem == 12u32 {
+        let out = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            match read_meta(mut c, elem)? {
+                .F64(v) => out.push(v)
+                _ => return .Err("invalid float64 GGUF array")
+            }
+            i += 1u64
+        }
+        .Ok(.F64s(out))
+    } else if elem == 7u32 {
+        let out = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            match read_meta(mut c, elem)? {
+                .Bool(v) => out.push(v)
+                _ => return .Err("invalid bool GGUF array")
+            }
+            i += 1u64
+        }
+        .Ok(.Bools(out))
+    } else if elem == 8u32 {
+        let out = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            match read_meta(mut c, elem)? {
+                .Str(v) => out.push(v)
+                _ => return .Err("invalid string GGUF array")
+            }
+            i += 1u64
+        }
+        .Ok(.Strs(out))
+    } else {
+        .Err("unsupported GGUF metadata array element type")
+    }
+}
+
+/// Row-major symmetric block-32 Q8_0 matrix with decoded fp16 block scales.
+pub struct Q8Matrix {
+    pub rows: u64
+    pub cols: u64
+    pub q8: Vec<i8>
+    pub scales: Vec<f32>
+}
+
+/// Validate Q8_0 shape and buffer lengths and build a Q8Matrix.
+pub fn q8_matrix_new(move q8: Vec<i8>, move scales: Vec<f32>, rows: u64, cols: u64) -> Result<Q8Matrix, str> {
+    if rows == 0u64 || cols == 0u64 || (cols % Q8_0_BLOCK_SIZE) != 0u64 {
+        return .Err("Q8_0 requires positive rows and cols divisible by 32")
+    }
+    let blocks_per_row = cols / Q8_0_BLOCK_SIZE
+    if q8.len() != rows * cols || scales.len() != rows * blocks_per_row {
+        return .Err("invalid Q8_0 buffer lengths")
+    }
+    .Ok(Q8Matrix { rows: rows, cols: cols, q8: q8, scales: scales })
+}
+
+/// Clone a Q8Matrix into a WeightMatrix.
+pub fn Q8Matrix.as_weight_matrix(q: Q8Matrix) -> WeightMatrix {
+    let qc = Vec.with_capacity(q.q8.len())
+    for x in q.q8 {
+        qc.push(x)
+    }
+    let sc = Vec.with_capacity(q.scales.len())
+    for x in q.scales {
+        sc.push(x)
+    }
+    WeightMatrix { rows: q.rows, cols: q.cols, quantized: true, f32_data: Vec.new<f32>(), q8: qc, scales: sc }
+}
+
+/// Move a Q8Matrix into a WeightMatrix without copying.
+pub fn Q8Matrix.into_weight_matrix(move q: Q8Matrix) -> WeightMatrix {
+    WeightMatrix { rows: q.rows, cols: q.cols, quantized: true, f32_data: Vec.new<f32>(), q8: q.q8, scales: q.scales }
+}
+
+/// Dequantize a Q8Matrix into ggml row-major floats.
+pub fn Q8Matrix.to_floats(q: Q8Matrix) -> Vec<f32> {
+    let out = Vec.filled<f32>(q.rows * q.cols, 0.0f32)
+    let blocks = q.cols / Q8_0_BLOCK_SIZE
+    let r: u64 = 0u64
+    while r < q.rows {
+        let b: u64 = 0u64
+        while b < blocks {
+            let d = q.scales[r * blocks + b]
+            let row_base = r * q.cols + b * Q8_0_BLOCK_SIZE
+            let j: u64 = 0u64
+            while j < Q8_0_BLOCK_SIZE {
+                let v = q.q8[row_base + j].to_i32().to_f32() * d
+                out.items.set(row_base + j, v)
+                j += 1u64
+            }
+            b += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+/// A 2D weight matrix supporting both row-major F32 and block-32 Q8_0 storage.
+pub struct WeightMatrix {
+    pub rows: u64
+    pub cols: u64
+    pub quantized: bool
+    pub f32_data: Vec<f32>
+    pub q8: Vec<i8>
+    pub scales: Vec<f32>
+}
+
+/// Build a non-quantized WeightMatrix from row-major F32 data.
+pub fn weight_from_f32(move data: Vec<f32>, rows: u64, cols: u64) -> Result<WeightMatrix, str> {
+    if rows == 0u64 || cols == 0u64 || data.len() != rows * cols {
+        return .Err("invalid F32 matrix shape")
+    }
+    .Ok(WeightMatrix { rows: rows, cols: cols, quantized: false, f32_data: data, q8: Vec.new<i8>(), scales: Vec.new<f32>() })
+}
+
+/// Build a Q8_0 WeightMatrix from row-major signed quants and per-block scales.
+pub fn weight_from_q8(move qs: Vec<i8>, move scales: Vec<f32>, rows: u64, cols: u64) -> Result<WeightMatrix, str> {
+    let q = q8_matrix_new(move qs, move scales, rows, cols)?
+    .Ok(q.into_weight_matrix())
+}
+
+/// Clone a WeightMatrix, copying its backing vectors.
+pub fn WeightMatrix.clone_matrix(w: WeightMatrix) -> WeightMatrix {
+    let f = Vec.with_capacity(w.f32_data.len())
+    for x in w.f32_data {
+        f.push(x)
+    }
+    let q = Vec.with_capacity(w.q8.len())
+    for x in w.q8 {
+        q.push(x)
+    }
+    let sc = Vec.with_capacity(w.scales.len())
+    for x in w.scales {
+        sc.push(x)
+    }
+    WeightMatrix { rows: w.rows, cols: w.cols, quantized: w.quantized, f32_data: f, q8: q, scales: sc }
+}
+
+/// Whether the matrix is stored in Q8_0 form.
+pub fn WeightMatrix.is_quantized(w: WeightMatrix) -> bool {
+    w.quantized
+}
+
+/// Copy (dequantizing when needed) one row of length `cols` into `dst[0..cols]`.
+pub fn WeightMatrix.embed_row(w: WeightMatrix, row: u64, mut dst: [f32]) {
+    if row >= w.rows {
+        return
+    }
+    if !w.quantized {
+        let base = row * w.cols
+        let c: u64 = 0u64
+        while c < w.cols {
+            dst[c] = w.f32_data[base + c]
+            c += 1u64
+        }
+    } else {
+        let blocks = w.cols / Q8_0_BLOCK_SIZE
+        let b: u64 = 0u64
+        while b < blocks {
+            let d = w.scales[row * blocks + b]
+            let base = row * w.cols + b * Q8_0_BLOCK_SIZE
+            let j: u64 = 0u64
+            while j < Q8_0_BLOCK_SIZE {
+                dst[b * Q8_0_BLOCK_SIZE + j] = w.q8[base + j].to_i32().to_f32() * d
+                j += 1u64
+            }
+            b += 1u64
+        }
+    }
+}
+
+/// Dequantize or copy the whole matrix into row-major ggml order.
+pub fn WeightMatrix.to_floats(w: WeightMatrix) -> Vec<f32> {
+    let out = Vec.filled<f32>(w.rows * w.cols, 0.0f32)
+    let r: u64 = 0u64
+    while r < w.rows {
+        let base = r * w.cols
+        if !w.quantized {
+            let c: u64 = 0u64
+            while c < w.cols {
+                out.items.set(base + c, w.f32_data[base + c])
+                c += 1u64
+            }
+        } else {
+            let blocks = w.cols / Q8_0_BLOCK_SIZE
+            let b: u64 = 0u64
+            while b < blocks {
+                let d = w.scales[r * blocks + b]
+                let j: u64 = 0u64
+                while j < Q8_0_BLOCK_SIZE {
+                    let v = w.q8[base + b * Q8_0_BLOCK_SIZE + j].to_i32().to_f32() * d
+                    out.items.set(base + b * Q8_0_BLOCK_SIZE + j, v)
+                    j += 1u64
+                }
+                b += 1u64
+            }
+        }
+        r += 1u64
+    }
+    out
+}
+
+/// Matrix-vector product `out[o] = sum_i W[o, i] * x[i]`.
+/// F32 uses exact left-to-right accumulation; Q8_0 matches the reference block grouping.
+pub fn WeightMatrix.mat_vec(w: WeightMatrix, mut out: [f32], x: [f32]) {
+    if w.rows > out.len() || w.cols > x.len() {
+        return
+    }
+    if !w.quantized {
+        let o: u64 = 0u64
+        while o < w.rows {
+            let base = o * w.cols
+            let acc: f32 = 0.0f32
+            let i: u64 = 0u64
+            while i < w.cols {
+                acc = acc + w.f32_data[base + i] * x[i]
+                i += 1u64
+            }
+            out[o] = acc
+            o += 1u64
+        }
+    } else {
+        let blocks = w.cols / Q8_0_BLOCK_SIZE
+        let o: u64 = 0u64
+        while o < w.rows {
+            let base = o * w.cols
+            let total: f32 = 0.0f32
+            let b: u64 = 0u64
+            while b < blocks {
+                let xb = b * Q8_0_BLOCK_SIZE
+                let qb = base + xb
+                let q0 = w.q8[qb].to_i32().to_f32()
+                let q1 = w.q8[qb + 1u64].to_i32().to_f32()
+                let q2 = w.q8[qb + 2u64].to_i32().to_f32()
+                let q3 = w.q8[qb + 3u64].to_i32().to_f32()
+                let acc: f32 = ((q0 * x[xb] + q1 * x[xb + 1u64]) + q2 * x[xb + 2u64]) + q3 * x[xb + 3u64]
+                let j: u64 = 4u64
+                while j < Q8_0_BLOCK_SIZE {
+                    let z0 = w.q8[qb + j].to_i32().to_f32()
+                    let z1 = w.q8[qb + j + 1u64].to_i32().to_f32()
+                    let z2 = w.q8[qb + j + 2u64].to_i32().to_f32()
+                    let z3 = w.q8[qb + j + 3u64].to_i32().to_f32()
+                    let sum4 = ((z0 * x[xb + j] + z1 * x[xb + j + 1u64]) + z2 * x[xb + j + 2u64]) + z3 * x[xb + j + 3u64]
+                    acc = acc + sum4
+                    j += 4u64
+                }
+                total = total + acc * w.scales[o * blocks + b]
+                b += 1u64
+            }
+            out[o] = total
+            o += 1u64
+        }
+    }
+}
+
+/// Matrix-vector product into an owned `Vec<f32>` result of length `rows`.
+pub fn WeightMatrix.mat_vec_new(w: WeightMatrix, x: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(w.rows, 0.0f32)
+    w.mat_vec(mut out, x)
+    out
+}

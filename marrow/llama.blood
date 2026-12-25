@@ -1,0 +1,475 @@
+namespace beeings
+
+// Llama-architecture transformer forward pass in pure Blood.
+// Matches the Beeings Java LlamaModel math and KV-cache layout.
+
+/// Default initial state sequence capacity (matching the Java engine).
+pub const LLAMA_INITIAL_STATE_SEQ: u64 = 128u64
+
+/// Loaded Llama model weights and hyperparameters.
+pub struct LlamaModel {
+    pub dim: u64
+    pub n_layers: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub hidden_dim: u64
+    pub vocab_size: u64
+    pub rope_dim: u64
+    pub eps: f32
+    pub rope_base: f32
+    pub token_embd: WeightMatrix
+    pub output: WeightMatrix
+    pub output_norm: Vec<f32>
+    pub attn_norm: Vec<Vec<f32>>
+    pub ffn_norm: Vec<Vec<f32>>
+    pub wq: Vec<WeightMatrix>
+    pub wk: Vec<WeightMatrix>
+    pub wv: Vec<WeightMatrix>
+    pub wo: Vec<WeightMatrix>
+    pub w_gate: Vec<WeightMatrix>
+    pub w_up: Vec<WeightMatrix>
+    pub w_down: Vec<WeightMatrix>
+    pub inv_freq: Vec<f64>
+}
+
+/// Reusable per-sequence KV cache and scratch buffers for one LlamaModel.
+pub struct LlamaState {
+    pub max_seq: u64
+    pub capacity: u64
+    pub x: Vec<f32>
+    pub xb: Vec<f32>
+    pub q: Vec<f32>
+    pub k: Vec<f32>
+    pub v: Vec<f32>
+    pub att: Vec<f32>
+    pub att_out: Vec<f32>
+    pub hb: Vec<f32>
+    pub hb2: Vec<f32>
+    pub logits: Vec<f32>
+    pub key_cache: Vec<Vec<f32>>
+    pub value_cache: Vec<Vec<f32>>
+}
+
+/// Load a LlamaModel from a parsed GGUF file, consuming tensor payloads.
+pub fn llama_model_from_gguf(mut g: Gguf) -> Result<LlamaModel, str> {
+    match g.get_string("general.architecture") {
+        .Some(arch) => {
+            if arch != "llama" {
+                return .Err("unsupported architecture")
+            }
+        }
+        .None => return .Err("missing general.architecture")
+    }
+    let dim_i = g.get_int("llama.embedding_length", -1i64)
+    let layers_i = g.get_int("llama.block_count", -1i64)
+    let heads_i = g.get_int("llama.attention.head_count", -1i64)
+    let hidden_i = g.get_int("llama.feed_forward_length", -1i64)
+    if dim_i <= 0i64 || layers_i <= 0i64 || heads_i <= 0i64 || hidden_i <= 0i64 {
+        return .Err("missing or invalid llama dimensions")
+    }
+    let dim = dim_i.to_u64()
+    let n_layers = layers_i.to_u64()
+    let n_heads = heads_i.to_u64()
+    let n_kv_heads = g.get_int("llama.attention.head_count_kv", heads_i).to_u64()
+    if n_kv_heads == 0u64 {
+        return .Err("invalid head_count_kv")
+    }
+    let head_dim = g.get_int("llama.attention.key_length", (dim / n_heads).to_i64()).to_u64()
+    let hidden_dim = hidden_i.to_u64()
+    let rope_dim = g.get_int("llama.rope.dimension_count", head_dim.to_i64()).to_u64()
+    if head_dim == 0u64 || rope_dim == 0u64 || rope_dim > head_dim {
+        return .Err("invalid llama head/rope dimensions")
+    }
+    let eps = g.get_float("llama.attention.layer_norm_rms_epsilon", 1e-5f32)
+    let rope_base = g.get_float("llama.rope.freq_base", 10000.0f32)
+
+    let token_embd = g.take_matrix("token_embd.weight")?
+    let vocab_size = token_embd.rows
+    let output_norm = g.take_floats("output_norm.weight")?
+    if output_norm.len() != dim {
+        return .Err("output_norm length mismatch")
+    }
+    let output: WeightMatrix = if g.has_tensor("output.weight") {
+        g.take_matrix("output.weight")?
+    } else {
+        token_embd.clone_matrix()
+    }
+
+    let attn_norm: Vec<Vec<f32>> = Vec.with_capacity(n_layers)
+    let ffn_norm: Vec<Vec<f32>> = Vec.with_capacity(n_layers)
+    let wq: Vec<WeightMatrix> = Vec.with_capacity(n_layers)
+    let wk: Vec<WeightMatrix> = Vec.with_capacity(n_layers)
+    let wv: Vec<WeightMatrix> = Vec.with_capacity(n_layers)
+    let wo: Vec<WeightMatrix> = Vec.with_capacity(n_layers)
+    let w_gate: Vec<WeightMatrix> = Vec.with_capacity(n_layers)
+    let w_up: Vec<WeightMatrix> = Vec.with_capacity(n_layers)
+    let w_down: Vec<WeightMatrix> = Vec.with_capacity(n_layers)
+    let l: u64 = 0u64
+    while l < n_layers {
+        let an = g.take_floats(layer_weight_name(l, "attn_norm.weight"))?
+        if an.len() != dim {
+            return .Err("attn_norm length mismatch")
+        }
+        attn_norm.push(an)
+        wq.push(g.take_matrix(layer_weight_name(l, "attn_q.weight"))?)
+        wk.push(g.take_matrix(layer_weight_name(l, "attn_k.weight"))?)
+        wv.push(g.take_matrix(layer_weight_name(l, "attn_v.weight"))?)
+        wo.push(g.take_matrix(layer_weight_name(l, "attn_output.weight"))?)
+        let fnorm = g.take_floats(layer_weight_name(l, "ffn_norm.weight"))?
+        if fnorm.len() != dim {
+            return .Err("ffn_norm length mismatch")
+        }
+        ffn_norm.push(fnorm)
+        w_gate.push(g.take_matrix(layer_weight_name(l, "ffn_gate.weight"))?)
+        w_up.push(g.take_matrix(layer_weight_name(l, "ffn_up.weight"))?)
+        w_down.push(g.take_matrix(layer_weight_name(l, "ffn_down.weight"))?)
+        l += 1u64
+    }
+
+    let half = rope_dim / 2u64
+    let inv_freq = Vec.with_capacity(half)
+    let p: u64 = 0u64
+    while p < half {
+        let exponent: f64 = -(2.0f64 * p.to_f64()) / rope_dim.to_f64()
+        inv_freq.push(rope_base.to_f64().pow(exponent))
+        p += 1u64
+    }
+
+    .Ok(LlamaModel {
+        dim: dim
+        n_layers: n_layers
+        n_heads: n_heads
+        n_kv_heads: n_kv_heads
+        head_dim: head_dim
+        hidden_dim: hidden_dim
+        vocab_size: vocab_size
+        rope_dim: rope_dim
+        eps: eps
+        rope_base: rope_base
+        token_embd: token_embd
+        output: output
+        output_norm: output_norm
+        attn_norm: attn_norm
+        ffn_norm: ffn_norm
+        wq: wq
+        wk: wk
+        wv: wv
+        wo: wo
+        w_gate: w_gate
+        w_up: w_up
+        w_down: w_down
+        inv_freq: inv_freq
+    })
+}
+
+/// K/V cache width (`n_kv_heads * head_dim`).
+pub fn kv_dim(m: LlamaModel) -> u64 {
+    m.n_kv_heads * m.head_dim
+}
+
+/// Allocate a fresh sequence state with the Java engine's initial capacity of 128.
+pub fn llama_new_state(m: LlamaModel, max_seq: u64) -> LlamaState {
+    let capacity: u64 = if max_seq < LLAMA_INITIAL_STATE_SEQ { max_seq } else { LLAMA_INITIAL_STATE_SEQ }
+    let kv = kv_dim(m)
+    let key_cache: Vec<Vec<f32>> = Vec.with_capacity(m.n_layers)
+    let value_cache: Vec<Vec<f32>> = Vec.with_capacity(m.n_layers)
+    let l: u64 = 0u64
+    while l < m.n_layers {
+        key_cache.push(Vec.filled<f32>(capacity * kv, 0.0f32))
+        value_cache.push(Vec.filled<f32>(capacity * kv, 0.0f32))
+        l += 1u64
+    }
+    LlamaState {
+        max_seq: max_seq
+        capacity: capacity
+        x: Vec.filled<f32>(m.dim, 0.0f32)
+        xb: Vec.filled<f32>(m.dim, 0.0f32)
+        q: Vec.filled<f32>(m.n_heads * m.head_dim, 0.0f32)
+        k: Vec.filled<f32>(kv, 0.0f32)
+        v: Vec.filled<f32>(kv, 0.0f32)
+        att: Vec.filled<f32>(capacity, 0.0f32)
+        att_out: Vec.filled<f32>(m.n_heads * m.head_dim, 0.0f32)
+        hb: Vec.filled<f32>(m.hidden_dim, 0.0f32)
+        hb2: Vec.filled<f32>(m.hidden_dim, 0.0f32)
+        logits: Vec.filled<f32>(m.vocab_size, 0.0f32)
+        key_cache: key_cache
+        value_cache: value_cache
+    }
+}
+
+/// Grow state capacity lazily (128 -> 256), failing when `needed` exceeds `max_seq`.
+pub fn llama_ensure_capacity(mut s: LlamaState, m: LlamaModel, needed: u64) -> Result<(), str> {
+    if needed > s.max_seq {
+        return .Err("sequence too long")
+    }
+    if needed <= s.capacity {
+        return .Ok(())
+    }
+    let candidate = if needed > s.capacity * 2u64 { needed } else { s.capacity * 2u64 }
+    let next = if candidate > s.max_seq { s.max_seq } else { candidate }
+    let kv = kv_dim(m)
+    let l: u64 = 0u64
+    while l < m.n_layers {
+        let new_k = grow_f32_copy(s.key_cache[l].view_of(), next * kv)
+        let new_v = grow_f32_copy(s.value_cache[l].view_of(), next * kv)
+        s.key_cache.items.set(l, new_k)
+        s.value_cache.items.set(l, new_v)
+        l += 1u64
+    }
+    let new_att = grow_f32_copy(s.att.view_of(), next)
+    s.att = new_att
+    s.capacity = next
+    .Ok(())
+}
+
+priv fn grow_f32_copy(old: [f32], new_len: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(new_len, 0.0f32)
+    let n: u64 = if old.len() < new_len { old.len() } else { new_len }
+    let i: u64 = 0u64
+    while i < n {
+        out.items.set(i, old[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Run one token at position `pos`, updating the KV cache and optionally filling logits.
+pub fn llama_forward(m: LlamaModel, mut s: LlamaState, token: u32, pos: u64, compute_logits: bool) -> Result<(), str> {
+    let needed = pos + 1u64
+    llama_ensure_capacity(mut s, m, needed)?
+    m.token_embd.embed_row(token.to_u64(), mut s.x)
+    let kv = kv_dim(m)
+    let groups = m.n_heads / m.n_kv_heads
+    let scale: f32 = (1.0f64 / m.head_dim.to_f64().sqrt()).to_f32()
+    let half = m.rope_dim / 2u64
+    let cos = Vec.filled<f32>(half, 0.0f32)
+    let sin = Vec.filled<f32>(half, 0.0f32)
+    let p: u64 = 0u64
+    while p < half {
+        let theta: f64 = pos.to_f64() * m.inv_freq[p]
+        cos.items.set(p, theta.cos().to_f32())
+        sin.items.set(p, theta.sin().to_f32())
+        p += 1u64
+    }
+
+    let l: u64 = 0u64
+    while l < m.n_layers {
+        {
+            let an = m.attn_norm[l]
+            rmsnorm(mut s.xb, s.x, an, m.eps)
+        }
+        {
+            let w = m.wq[l]
+            w.mat_vec(mut s.q, s.xb)
+        }
+        {
+            let w = m.wk[l]
+            w.mat_vec(mut s.k, s.xb)
+        }
+        {
+            let w = m.wv[l]
+            w.mat_vec(mut s.v, s.xb)
+        }
+        apply_rope(mut s.q, m.n_heads, m.head_dim, m.rope_dim, cos, sin)
+        apply_rope(mut s.k, m.n_kv_heads, m.head_dim, m.rope_dim, cos, sin)
+        let kv_base = pos * kv
+        let cp: u64 = 0u64
+        while cp < kv {
+            s.key_cache[l].items.set(kv_base + cp, s.k[cp])
+            s.value_cache[l].items.set(kv_base + cp, s.v[cp])
+            cp += 1u64
+        }
+
+        // Causal self-attention per query head.
+        let h: u64 = 0u64
+        while h < m.n_heads {
+            let q_off = h * m.head_dim
+            let kv_off = (h / groups) * m.head_dim
+            let mut_max: f32 = std.f32.NEG_INFINITY
+            let t: u64 = 0u64
+            while t <= pos {
+                let k_off = t * kv + kv_off
+                let dot: f32 = 0.0f32
+                let i: u64 = 0u64
+                while i < m.head_dim {
+                    dot = dot + s.q[q_off + i] * s.key_cache[l][k_off + i]
+                    i += 1u64
+                }
+                let scaled = dot * scale
+                s.att.items.set(t, scaled)
+                if scaled > mut_max {
+                    mut_max = scaled
+                }
+                t += 1u64
+            }
+            let sum: f32 = 0.0f32
+            let t2: u64 = 0u64
+            while t2 <= pos {
+                let e: f32 = (s.att[t2] - mut_max).to_f64().exp().to_f32()
+                s.att.items.set(t2, e)
+                sum = sum + e
+                t2 += 1u64
+            }
+            let i2: u64 = 0u64
+            while i2 < m.head_dim {
+                s.att_out.items.set(q_off + i2, 0.0f32)
+                i2 += 1u64
+            }
+            let t3: u64 = 0u64
+            while t3 <= pos {
+                let a = s.att[t3] / sum
+                let v_off = t3 * kv + kv_off
+                let i3: u64 = 0u64
+                while i3 < m.head_dim {
+                    let cur = s.att_out[q_off + i3]
+                    s.att_out.items.set(q_off + i3, cur + a * s.value_cache[l][v_off + i3])
+                    i3 += 1u64
+                }
+                t3 += 1u64
+            }
+            h += 1u64
+        }
+        {
+            let w = m.wo[l]
+            w.mat_vec(mut s.xb, s.att_out)
+        }
+        let r: u64 = 0u64
+        while r < m.dim {
+            let cur = s.x[r]
+            s.x.items.set(r, cur + s.xb[r])
+            r += 1u64
+        }
+
+        {
+            let fnorm = m.ffn_norm[l]
+            rmsnorm(mut s.xb, s.x, fnorm, m.eps)
+        }
+        {
+            let w = m.w_gate[l]
+            w.mat_vec(mut s.hb, s.xb)
+        }
+        {
+            let w = m.w_up[l]
+            w.mat_vec(mut s.hb2, s.xb)
+        }
+        let j: u64 = 0u64
+        while j < m.hidden_dim {
+            let g = s.hb[j]
+            let sig = g / (1.0f32 + (-g).to_f64().exp().to_f32())
+            let out = sig * s.hb2[j]
+            s.hb.items.set(j, out)
+            j += 1u64
+        }
+        {
+            let w = m.w_down[l]
+            w.mat_vec(mut s.xb, s.hb)
+        }
+        let r2: u64 = 0u64
+        while r2 < m.dim {
+            let cur = s.x[r2]
+            s.x.items.set(r2, cur + s.xb[r2])
+            r2 += 1u64
+        }
+        l += 1u64
+    }
+
+    if compute_logits {
+        rmsnorm_in_place(mut s.x, m.output_norm, m.eps)
+        let w = m.output
+        w.mat_vec(mut s.logits, s.x)
+    }
+    .Ok(())
+}
+
+/// Run a batched prefill of `count` tokens starting at position `start_pos`.
+/// Math is bit-exact with sequential `llama_forward` calls.
+pub fn llama_forward_batch(
+    m: LlamaModel,
+    mut s: LlamaState,
+    tokens: [u32],
+    start_pos: u64,
+    count: u64,
+    compute_last_logits: bool,
+) -> Result<(), str> {
+    if count == 0u64 {
+        return .Ok(())
+    }
+    if start_pos + count > s.max_seq {
+        return .Err("sequence too long")
+    }
+    if count == 1u64 {
+        return llama_forward(m, mut s, tokens[start_pos], start_pos, compute_last_logits)
+    }
+    let t: u64 = 0u64
+    while t < count {
+        let want_logits = compute_last_logits && (t + 1u64 == count)
+        llama_forward(m, mut s, tokens[start_pos + t], start_pos + t, want_logits)?
+        t += 1u64
+    }
+    .Ok(())
+}
+
+/// llama.cpp "normal" RoPE: rotate adjacent pairs within each head.
+priv fn apply_rope(mut vec: [f32], heads: u64, head_dim: u64, rope_dim: u64, cos: [f32], sin: [f32]) {
+    let half = rope_dim / 2u64
+    let h: u64 = 0u64
+    while h < heads {
+        let off = h * head_dim
+        let p: u64 = 0u64
+        while p < half {
+            let i = off + p * 2u64
+            let a = vec[i]
+            let b = vec[i + 1u64]
+            let c = cos[p]
+            let sn = sin[p]
+            vec[i] = a * c - b * sn
+            vec[i + 1u64] = a * sn + b * c
+            p += 1u64
+        }
+        h += 1u64
+    }
+}
+
+priv fn rmsnorm(mut out: [f32], x: [f32], w: [f32], eps: f32) {
+    let ss: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < x.len() {
+        let v = x[i]
+        let p = v * v
+        ss = ss + p.to_f64()
+        i += 1u64
+    }
+    let inv: f32 = (1.0f64 / (ss / x.len().to_f64() + eps.to_f64()).sqrt()).to_f32()
+    let j: u64 = 0u64
+    while j < x.len() {
+        out[j] = x[j] * inv * w[j]
+        j += 1u64
+    }
+}
+
+priv fn rmsnorm_in_place(mut x: [f32], w: [f32], eps: f32) {
+    let ss: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < x.len() {
+        let v = x[i]
+        let p = v * v
+        ss = ss + p.to_f64()
+        i += 1u64
+    }
+    let inv: f32 = (1.0f64 / (ss / x.len().to_f64() + eps.to_f64()).sqrt()).to_f32()
+    let j: u64 = 0u64
+    while j < x.len() {
+        let cur = x[j]
+        x[j] = cur * inv * w[j]
+        j += 1u64
+    }
+}
+
+priv fn layer_weight_name(layer: u64, suffix: str) -> str {
+    let out = "blk."
+    out.push_u64(layer)
+    out.push(".")
+    out.push(suffix)
+    out
+}
