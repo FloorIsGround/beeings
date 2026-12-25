@@ -24,6 +24,9 @@ priv const EVENT_MAX_BEES: u64 = 4u64
 /// Maximum block changes drained per server tick.
 priv const BLOCK_CHANGES_PER_TICK: u32 = 64u32
 
+// Client ticks without a server tick after which positions are taken to come from a remote server.
+priv const SERVER_QUIET_TICKS: u32 = 20u32
+
 /// Packed block coordinate key including dimension.
 @derive(Copy, Eq, Hash)
 priv struct BlockCoordKey {
@@ -72,6 +75,8 @@ priv struct BeeingsState {
     priv client_hello_sent: bool
     priv client_authoritative: bool
     priv client_files_checked: bool
+    // Client ticks since the last server tick in this process. Small only while an integrated server runs.
+    priv server_quiet_ticks: u32
     priv bubbles: Vec<BeeBubble>
     priv client_job: Option<ActiveGen>
     priv client_next_allowed: Map<u64, u64>
@@ -93,6 +98,7 @@ priv fn beeings_state_new() -> BeeingsState {
         client_hello_sent: false
         client_authoritative: false
         client_files_checked: false
+        server_quiet_ticks: SERVER_QUIET_TICKS
         bubbles: Vec.new<BeeBubble>()
         client_job: .None
         client_next_allowed: Map.new<u64, u64>()
@@ -969,7 +975,7 @@ priv fn finalize_client_bubble(
     raw: str,
     now_tick: u64,
     now_ns: u64,
-) needs { marrow.Core } {
+) needs { marrow.Core, marrow.Gpu } {
     let reply: BeeReply = reply_parse(raw)
     let duration_ns_raw: f64 = st.cfg.bubble_duration_seconds * 1_000_000_000.0f64
     let duration_ns: u64 = if std.f64.is_finite(duration_ns_raw) && duration_ns_raw > 0.0f64 {
@@ -978,19 +984,16 @@ priv fn finalize_client_bubble(
         4_000_000_000u64
     }
     if !reply.text.is_empty() {
-        let b: BeeBubble = BeeBubble {
-            bee_id: ai.EntityId { bits: bee_bits }
-            text: reply.text
-            mood: reply.mood
-            intensity: reply.intensity
-            created_ns: now_ns
-            duration_ns: duration_ns
-            urgent: false
-            last_world_x: pos.x
-            last_world_y: pos.y
-            last_world_z: pos.z
-            dim: dim
-        }
+        let b: BeeBubble = bubble_new(
+            ai.EntityId { bits: bee_bits },
+            reply.text,
+            reply.mood,
+            reply.intensity,
+            now_ns,
+            duration_ns,
+            false,
+            .Some(pos),
+        )
         let _added: bool = bubbles_add(mut st.bubbles, move b, st.cfg.max_bubbles_per_player)
     }
     let cooldown_s: f64 = st.cfg.cooldown_seconds
@@ -1007,7 +1010,7 @@ priv fn finalize_client_bubble(
     st.client_next_allowed.insert(bee_bits, next)
 }
 
-priv fn client_pump_job(mut st: BeeingsState, now_tick: u64, now_ns: u64) needs { marrow.Core } {
+priv fn client_pump_job(mut st: BeeingsState, now_tick: u64, now_ns: u64) needs { marrow.Core, marrow.Gpu } {
     let job_opt: Option<ActiveGen> = std.mem.replace<Option<ActiveGen>>(mut st.client_job, .None)
     let .Some(job_in) = job_opt else { return }
     let job: ActiveGen = move job_in
@@ -1065,7 +1068,7 @@ priv fn client_local_holds_flower() -> bool needs { marrow.WorldRead, marrow.Dat
     player_holds_flower(0u32)
 }
 
-priv fn client_try_start(mut st: BeeingsState, now_tick: u64, now_ns: u64) needs { marrow.Core, marrow.WorldRead, marrow.Data, marrow.Assets } {
+priv fn client_try_start(mut st: BeeingsState, now_tick: u64, now_ns: u64) needs { marrow.Core, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Gpu } {
     if st.client_job is .Some(_) {
         return
     }
@@ -1145,6 +1148,10 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Assets } {
     let live: BeeingsState = move value
     defer state_release_live(handle, move live)
     live.cfg = config_load_marrow()
+    if marrow.Save.cfg_get("beeings.enabled", "").is_empty() {
+        // First launch: write every setting, so players find `config/beeings.bcfg` to edit.
+        config_save_marrow(live.cfg)
+    }
     live.client_files_checked = false
     live.announced_players.clear()
     live.engine_model_loaded = ""
@@ -1171,13 +1178,24 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets } {
     marrow.Core.log(marrow.LogLevel.Info, "beeings config reloaded")
 }
 
-/// `.Shutdown` hook: drops resident Beeings state cleanly.
-pub fn on_shutdown() needs { marrow.Core } {
+/// `.Shutdown` hook: frees bubble GPU resources and drops resident Beeings state cleanly.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu } {
+    match marrow.state_try_claim<BeeingsState>() {
+        .Ready { lease } => {
+            let marrow.StateLease { handle, value } = move lease
+            let live: BeeingsState = move value
+            defer state_release_live(handle, move live)
+            bubbles_clear(mut live.bubbles)
+        },
+        .Busy => {},
+        .Missing => {},
+    }
     marrow.state_drop<BeeingsState>()
     marrow.Core.log(marrow.LogLevel.Info, "beeings shutdown")
 }
 
 /// `.WorldLoad` hook: resets world-scoped server and client state cleanly.
+/// The host treats it as a server hook without `marrow.Gpu`, so the next client tick frees the retired bubbles.
 pub fn on_world_load() needs { marrow.Core, marrow.WorldRead } {
     let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
     let .Some(lease) = opt else { return }
@@ -1205,7 +1223,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead } {
     live.tracked_blocks.clear()
     live.announced_players.clear()
     live.weather_by_dim.clear()
-    live.bubbles.clear()
+    bubbles_retire(mut live.bubbles)
     live.client_job = .None
     live.client_authoritative = false
     live.client_hello_sent = false
@@ -1331,6 +1349,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Assets, marrow.WorldRead, ma
     let marrow.StateLease { handle, value } = move lease
     let live: BeeingsState = move value
     defer state_release_live(handle, move live)
+    live.server_quiet_ticks = 0u32
     let players: [u32; 32] = [0u32; 32]
     let pcount_raw: u32 = marrow.WorldRead.player_list(mut players)
     let pcount: u64 = if pcount_raw.to_u64() > 32u64 { 32u64 } else { pcount_raw.to_u64() }
@@ -1494,7 +1513,7 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.Net } {
 }
 
 /// `.ClientTick` hook: sends hello once, expires bubbles, and runs local fallback inference.
-pub fn on_client_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Files, marrow.Save } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Files, marrow.Save, marrow.Gpu } {
     let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
     let .Some(lease) = opt else { return }
     let marrow.StateLease { handle, value } = move lease
@@ -1516,6 +1535,13 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marro
         live.client_hello_sent = true
     }
     bubbles_expire(mut live.bubbles, now_ns)
+    let share: f64 = if live.server_quiet_ticks < SERVER_QUIET_TICKS {
+        live.server_quiet_ticks += 1u32
+        BUBBLE_FOLLOW_SERVER
+    } else {
+        BUBBLE_FOLLOW_CLIENT
+    }
+    bubbles_follow(mut live.bubbles, share)
     if live.client_authoritative {
         if live.client_job is .Some(_) {
             live.client_job = .None
@@ -1532,7 +1558,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marro
 }
 
 /// `.NetS2c` hook: handles announce and bubble packets from the server.
-pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Gpu } {
     let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
     let .Some(lease) = opt else { return }
     let marrow.StateLease { handle, value } = move lease
@@ -1568,61 +1594,42 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
         live.client_authoritative = true
         let bee_id: ai.EntityId = ai.EntityId { bits: packet.bee_entity_bits }
         let info_opt: Option<marrow.EntityInfo> = marrow.WorldRead.entity_get(bee_id)
-        let wx: f64 = match info_opt {
-            .Some(e) => e.pos.x,
-            .None => 0.0f64,
+        let pos: Option<marrow.Vec3d> = match info_opt {
+            .Some(e) => .Some(e.pos),
+            .None => .None,
         }
-        let wy: f64 = match info_opt {
-            .Some(e) => e.pos.y,
-            .None => 0.0f64,
-        }
-        let wz: f64 = match info_opt {
-            .Some(e) => e.pos.z,
-            .None => 0.0f64,
-        }
-        let bdim: i32 = match info_opt {
-            .Some(e) => e.dim,
-            .None => marrow.WorldRead.player_dim(0u32),
-        }
-        let b: BeeBubble = BeeBubble {
-            bee_id: bee_id
-            text: packet.text
-            mood: mood_from_wire(packet.mood_code)
-            intensity: intensity_from_wire(packet.intensity_code)
-            created_ns: now_ns
-            duration_ns: packet.duration_ms.to_u64() * 1_000_000u64
-            urgent: packet.urgent
-            last_world_x: wx
-            last_world_y: wy
-            last_world_z: wz
-            dim: bdim
-        }
+        let b: BeeBubble = bubble_new(
+            bee_id,
+            packet.text,
+            mood_from_wire(packet.mood_code),
+            intensity_from_wire(packet.intensity_code),
+            now_ns,
+            packet.duration_ms.to_u64() * 1_000_000u64,
+            packet.urgent,
+            pos,
+        )
         let _added: bool = bubbles_add(mut live.bubbles, move b, live.cfg.max_bubbles_per_player)
         bub_count += 1u32
     }
 }
 
-/// `.Hud2d` hook: renders active speech bubbles with a zero-allocation idle fast path.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead } {
+/// `.WorldRenderInstanced` hook: draws active speech bubbles in the world with a zero-allocation idle fast path.
+/// Unlike the HUD hooks it also runs while F1 hides the HUD, so only `hide_bubbles_with_hud` hides bubbles then.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     match marrow.state_try_claim<BeeingsState>() {
         .Ready { lease } => {
             let marrow.StateLease { handle, value } = move lease
             let live: BeeingsState = move value
             defer state_release_live(handle, move live)
-            if !live.cfg.enabled {
+            if !live.cfg.enabled || live.bubbles.len() == 0u64 {
                 return
             }
-            if live.bubbles.len() == 0u64 {
+            if live.cfg.hide_bubbles_with_hud && parse_bool_cfg(marrow.Core.cfg_get_str("hud.hidden", "")) {
                 return
-            }
-            if live.cfg.hide_bubbles_with_hud {
-                let hidden: bool = parse_bool_cfg(marrow.Core.cfg_get_str("hud.hidden", ""))
-                if hidden {
-                    return
-                }
             }
             let now_ns: u64 = marrow.Core.wall_time_ns()
-            bubbles_render(mut live.bubbles, live.cfg.clone(), now_ns)
+            let style: str = live.cfg.bubble_style.clone()
+            bubbles_render(mut live.bubbles, style, live.cfg.radius, now_ns)
         },
         .Busy => {},
         .Missing => {},

@@ -105,34 +105,36 @@ pub fn mood_name(m: Mood) -> str {
     }
 }
 
-/// Returns the primary RGB color for a mood (0xRRGGBB), matching the Java high-intensity bubble palette.
-pub fn mood_rgb(m: Mood) -> u32 {
+/// Returns the bubble text color of a mood as `0xRRGGBB`, matching `BeeBubble.java`.
+/// Only high intensity uses the saturated color; low and medium share the pale one.
+pub fn mood_rgb(m: Mood, i: Intensity) -> u32 {
+    let high: bool = i == Intensity.High
     match m {
-        .Happy => 0xFFDB73u32,
-        .Loving => 0xFF8FC7u32,
-        .Sleepy => 0xABB5FFu32,
-        .Curious => 0x8AE3C9u32,
-        .Confused => 0x8AE3C9u32,
-        .Scared => 0xD4A6FFu32,
-        .Sad => 0x8FCBFFu32,
-        .Angry => 0xFF8E80u32,
+        .Happy => if high { 0xFFDB73u32 } else { 0xFFEBB0u32 },
+        .Angry => if high { 0xFF8E80u32 } else { 0xFFAA85u32 },
+        .Sad => if high { 0x8FCBFFu32 } else { 0xBFDEFAu32 },
+        .Loving => if high { 0xFF8FC7u32 } else { 0xFFC4E1u32 },
+        .Curious => if high { 0x8AE3C9u32 } else { 0xC3EDDFu32 },
+        .Confused => if high { 0x8AE3C9u32 } else { 0xC3EDDFu32 },
+        .Scared => if high { 0xD4A6FFu32 } else { 0xE5D3FBu32 },
+        .Sleepy => if high { 0xABB5FFu32 } else { 0xCFD4F6u32 },
         .Neutral => 0xFFFFFFu32,
         .Playful => 0xFFFFFFu32,
     }
 }
 
-/// Returns the mood RGB color with the supplied alpha byte (`0xRRGGBBAA` encoding as `(alpha << 24) | rgb`).
-pub fn mood_rgba(m: Mood, alpha: u8) -> u32 {
-    (alpha.to_u32() << 24u32) | mood_rgb(m)
+/// Returns the bubble text color of a mood packed as Marrow's `0xRRGGBBAA`.
+pub fn mood_rgba(m: Mood, i: Intensity, alpha: u8) -> u32 {
+    (mood_rgb(m, i) << 8u32) | alpha.to_u32()
 }
 
-/// Returns the darkened outline color (`30%` channel brightness) with the supplied alpha byte.
-pub fn mood_outline_rgba(m: Mood, alpha: u8) -> u32 {
-    let rgb: u32 = mood_rgb(m)
+/// Returns the outline color of a mood, 30% of its text color per channel, packed as `0xRRGGBBAA`.
+pub fn mood_outline_rgba(m: Mood, i: Intensity, alpha: u8) -> u32 {
+    let rgb: u32 = mood_rgb(m, i)
     let r: u32 = ((rgb >> 16u32) & 0xFFu32) * 3u32 / 10u32
     let g: u32 = ((rgb >> 8u32) & 0xFFu32) * 3u32 / 10u32
     let b: u32 = (rgb & 0xFFu32) * 3u32 / 10u32
-    (alpha.to_u32() << 24u32) | (r << 16u32) | (g << 8u32) | b
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | alpha.to_u32()
 }
 
 /// Maps a wire intensity code to an intensity enum value.

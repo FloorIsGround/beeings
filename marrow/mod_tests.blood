@@ -84,48 +84,83 @@ priv fn mt_last_sent_payload(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>
 
 priv fn mt_clear_draws(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.glyphs.clear()
-        st.surfaces.clear()
-        st.tree.clear()
+        st.mesh_draws.clear()
     })
 }
 
-priv fn mt_glyph_count(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+priv fn mt_draw_count(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
     std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
-        st.glyphs.len()
+        st.mesh_draws.len()
     })
 }
 
-priv fn mt_surface_count(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
-    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
-        st.surfaces.len()
+// Returns the live bubble resources as (textures, meshes, mesh texture bindings).
+priv fn mt_gpu_counts(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (u64, u64, u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64)>(s, |mut st: marrow.SimState| -> (u64, u64, u64) {
+        (st.textures.len(), st.mesh_uploads.len(), st.mesh_textures.len())
     })
 }
 
-priv fn mt_has_region(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, prefix: str) -> bool {
-    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        let i: u64 = 0u64
-        while i < st.tree.len() {
-            if st.tree[i].role == marrow.UiRole.Region && st.tree[i].id.starts_with(prefix) {
-                return true
-            }
-            i += 1u64
-        }
-        false
+priv fn mt_set_time(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ns: u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.time_ns = ns
     })
 }
 
-priv fn mt_has_glyph_containing(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, needle: str) -> bool {
-    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        let i: u64 = 0u64
-        while i < st.glyphs.len() {
-            if st.glyphs[i].content.contains(needle) {
-                return true
-            }
-            i += 1u64
-        }
-        false
+// Clears the recorded draws and runs one render hook.
+priv fn mt_render(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    mt_clear_draws(s)
+    provide { marrow.SimHost(s) } { on_world_render_instanced() }
+}
+
+priv fn mt_push_bubble(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, bee: ai.EntityId, mood: Mood, text: str, urgent: bool) {
+    let payload: Vec<u8> = encode_bubble(BubblePacket {
+        bee_entity_bits: bee.bits
+        mood_code: mood_to_wire(mood)
+        intensity_code: intensity_to_wire(Intensity.High)
+        duration_ms: 4000u32
+        urgent: urgent
+        text: text.clone()
     })
+    marrow.sim_push_packet(s, channel_bubble(), 0u32, payload.view_of())
+    provide { marrow.SimHost(s) } { on_net_s2c() }
+}
+
+priv fn mt_camera(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, y: f64, partial: f32) {
+    marrow.sim_set_camera_pose(s, marrow.CameraPose {
+        x: 0.0f64
+        y: y
+        z: 0.0f64
+        yaw: 0.0f32
+        pitch: 0.0f32
+        partial_tick: partial
+        dim: 0i32
+        pad: 0u64
+    })
+}
+
+priv fn mt_noon(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    marrow.sim_set_world_info(s, 0i32, marrow.WorldInfo {
+        game_time: 0i64
+        day_time: 6000i64
+        rain: 0.0f32
+        thunder: 0.0f32
+        difficulty: 2u8
+        hardcore: false
+        min_y: -64i32
+        height: 384i32
+    })
+}
+
+// Returns the red and alpha bytes of the top-left texel as 0xRRAA.
+priv fn mt_corner_texel(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| -> u32 {
+        (st.textures[0u64].pixels[0u64].to_u32() << 8u32) | st.textures[0u64].pixels[3u64].to_u32()
+    })
+}
+
+priv fn mt_near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.0001f32
 }
 
 priv fn mt_bubble_payload(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Option<BubblePacket> {
@@ -552,102 +587,194 @@ test "beeings_held_flower_offer_and_weather_ambient_reactions" {
     provide { marrow.SimHost(s) } { on_shutdown() }
 }
 
-test "beeings_client_bubble_rendering_outline_plate_f1_and_occlusion" {
+test "beeings_bubble_draws_world_quad_and_frees_gpu_resources" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     mt_cfg_set(s, "beeings.model", "stub")
-    mt_cfg_set(s, "beeings.bubble_duration_seconds", "4")
     mt_register_bee_def(s)
-    let bee_id: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.25f64, z: 5.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 0u64
-    })
+    mt_noon(s)
+    let bee: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.25f64, z: 5.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    mt_set_time(s, 0u64)
     provide { marrow.SimHost(s) } { on_init() }
-    marrow.sim_set_camera_pose(s, marrow.CameraPose {
-        x: 0.0f64
-        y: 70.0f64
-        z: 0.0f64
-        yaw: 0.0f32
-        pitch: 0.0f32
-        partial_tick: 0.0f32
-        dim: 0i32
-        pad: 0u64
+    mt_camera(s, 70.0f64, 0.0f32)
+    mt_push_bubble(s, bee, Mood.Loving, "mmm~ bzz~", false)
+    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
+    mt_set_time(s, 500_000_000u64)
+    mt_render(s)
+    assert mt_gpu_counts(s) == (1u64, 1u64, 1u64)
+    let quad_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        if st.mesh_draws.len() != 1u64 || st.mesh_draws[0u64].instances.len() != 1u64 {
+            return false
+        }
+        let inst: marrow.MeshInstance = st.mesh_draws[0u64].instances[0u64]
+        let w: f32 = st.textures[0u64].width.to_f32() * 0.025f32
+        let h: f32 = st.textures[0u64].height.to_f32() * 0.025f32
+        // Pink heart text: 68 px of glyphs and gaps, plus the outline, minus the last gap.
+        st.textures[0u64].width == font_text_width("\u{2665} mmm~ bzz~") + 1u32
+            && st.textures[0u64].height == 11u32 && st.textures[0u64].flags == 0u32
+            && mt_near(inst.rel_pos_sx[3u64], w) && mt_near(inst.scale_yz[0u64], h) && inst.scale_yz[1u64] == 1.0f32
+            // Feet 69.25 + box 0.6 + gap 0.15 puts the bottom edge at camera height.
+            && mt_near(inst.rel_pos_sx[0u64], 0.0125f32) && mt_near(inst.rel_pos_sx[1u64], h * 0.5f32)
+            && mt_near(inst.rel_pos_sx[2u64], 5.0f32)
+            && inst.rgba_le == 0xFFFFFFFFu32 && inst.meta[2u64] == 48u16
+            && st.mesh_uploads[0u64].verts_32b.len() == 128u64 && st.mesh_uploads[0u64].indices.len() == 12u64
+            && st.mesh_textures[0u64].mesh_id == st.mesh_draws[0u64].mesh_id
+            && st.mesh_textures[0u64].tex_id == st.textures[0u64].id
     })
-    let packet: BubblePacket = BubblePacket {
-        bee_entity_bits: bee_id.bits
-        mood_code: mood_to_wire(Mood.Happy)
-        intensity_code: intensity_to_wire(Intensity.High)
-        duration_ms: 4000u32
-        urgent: false
-        text: "bzz! flower!"
-    }
-    let payload: Vec<u8> = encode_bubble(packet)
-    marrow.sim_push_packet(s, channel_bubble(), 0u32, payload.view_of())
-    provide { marrow.SimHost(s) } { on_net_s2c() }
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.time_ns = 500_000_000u64
+    assert quad_ok
+    // Pixel (2, 3) is the left lobe of the heart: opaque pink bytes in r, g, b, a order.
+    let pink: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let o: u64 = (3u64 * st.textures[0u64].width.to_u64() + 2u64) * 4u64
+        let px: Vec<u8> = st.textures[0u64].pixels.clone()
+        px[o] == 0xFFu8 && px[o + 1u64] == 0x8Fu8 && px[o + 2u64] == 0xC7u8 && px[o + 3u64] == 0xFFu8
     })
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) == 5u64
-    assert mt_surface_count(s) == 0u64
-    assert mt_has_glyph_containing(s, "\u{266A} bzz! flower!")
-    // Switch to plate style via config reload.
+    assert pink
+    // More frames reuse the same texture. Fading only changes the tint.
+    let tex_before: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| -> u32 { st.next_tex_id })
+    mt_set_time(s, 3_575_000_000u64)
+    mt_render(s)
+    let fade_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.next_tex_id == tex_before && st.mesh_draws.len() == 1u64
+            && st.mesh_draws[0u64].instances[0u64].rgba_le == 0x80FFFFFFu32
+    })
+    assert fade_ok
+    // The very end of the fade is invisible, and expiry frees everything.
+    mt_set_time(s, 3_995_000_000u64)
+    mt_render(s)
+    assert mt_draw_count(s) == 0u64
+    mt_set_time(s, 4_000_000_000u64)
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
+    mt_push_bubble(s, bee, Mood.Happy, "bzz", false)
+    mt_render(s)
+    assert mt_gpu_counts(s) == (1u64, 1u64, 1u64)
+    // World load has no GPU access in the fused package: it hides the bubble, and the next client tick frees it.
+    provide { marrow.SimHost(s) } { on_world_load() }
+    mt_render(s)
+    assert mt_draw_count(s) == 0u64
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
+    mt_push_bubble(s, bee, Mood.Happy, "bzz", false)
+    mt_render(s)
+    assert mt_gpu_counts(s) == (1u64, 1u64, 1u64)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
+}
+
+test "beeings_bubble_style_switch_and_f1_visibility" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    mt_cfg_set(s, "beeings.model", "stub")
+    mt_register_bee_def(s)
+    mt_noon(s)
+    let bee: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.25f64, z: 5.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    mt_set_time(s, 0u64)
+    provide { marrow.SimHost(s) } { on_init() }
+    mt_camera(s, 70.0f64, 0.0f32)
+    mt_push_bubble(s, bee, Mood.Happy, "bzz! flower!", false)
+    mt_render(s)
+    assert mt_corner_texel(s) == 0u32
+    // Switching the style replaces the texture of a showing bubble and keeps its mesh.
     provide { marrow.SimHost(s) } {
         marrow.Save.cfg_set("beeings.bubble_style", "plate")
         on_config_reload()
     }
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_surface_count(s) >= 1u64
-    assert mt_glyph_count(s) >= 1u64
-    assert mt_has_region(s, "beeings.bubble")
-    let surface_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        if st.surfaces.len() == 0u64 {
-            return false
-        }
-        let style: marrow.SurfaceStyle = st.surfaces[0u64].2
-        style.radius_px == 0u8 && style.rgba0 == 0x9B18130Eu32
-    })
-    assert surface_ok
-    // HUD hidden with hide_bubbles_with_hud false still renders.
-    mt_cfg_set(s, "hud.hidden", "true")
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) >= 1u64
-    // Enable hide_bubbles_with_hud; now hidden HUD suppresses bubbles.
+    mt_render(s)
+    assert mt_draw_count(s) == 1u64 && mt_gpu_counts(s) == (1u64, 1u64, 1u64)
+    assert mt_corner_texel(s) == 0x189Bu32
+    // F1 keeps bubbles by default.
+    mt_cfg_set(s, "hud.hidden", "1")
+    mt_render(s)
+    assert mt_draw_count(s) == 1u64
     provide { marrow.SimHost(s) } {
         marrow.Save.cfg_set("beeings.hide_bubbles_with_hud", "true")
         on_config_reload()
     }
-    mt_cfg_set(s, "hud.hidden", "true")
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) == 0u64 && mt_surface_count(s) == 0u64
-    // Unhide HUD renders again.
-    mt_cfg_set(s, "hud.hidden", "false")
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) >= 1u64
-    // Occlude with a wall block between camera and bee.
-    mt_register_block(s, 11u32, "minecraft:stone")
-    provide { marrow.SimHost(s) } {
-        marrow.WorldWrite.set_block(0i32, 0i32, 70i32, 2i32, 11u32)
-    }
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) == 0u64
-    provide { marrow.SimHost(s) } {
-        marrow.WorldWrite.set_block(0i32, 0i32, 70i32, 2i32, 0u32)
-    }
-    // Fade to near-zero alpha suppresses drawing.
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.time_ns = 3_995_000_000u64
-    })
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) == 0u64
+    mt_render(s)
+    assert mt_draw_count(s) == 0u64
+    mt_cfg_set(s, "hud.hidden", "0")
+    mt_render(s)
+    assert mt_draw_count(s) == 1u64
     provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "beeings_bubbles_sort_far_first_evict_and_follow_smoothly" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    mt_cfg_set(s, "beeings.model", "stub")
+    mt_cfg_set(s, "beeings.max_bubbles_per_player", "2")
+    mt_register_bee_def(s)
+    mt_noon(s)
+    let near: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.0f64, z: 3.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    let far: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.0f64, z: 9.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    let away: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.0f64, z: 30.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    mt_set_time(s, 0u64)
+    provide { marrow.SimHost(s) } { on_init() }
+    mt_camera(s, 70.0f64, 0.0f32)
+    mt_push_bubble(s, near, Mood.Happy, "bzz", false)
+    mt_set_time(s, 1u64)
+    mt_push_bubble(s, far, Mood.Happy, "bzz", false)
+    mt_render(s)
+    let sorted: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.mesh_draws.len() == 2u64 && mt_near(st.mesh_draws[0u64].instances[0u64].rel_pos_sx[2u64], 9.0f32)
+            && mt_near(st.mesh_draws[1u64].instances[0u64].rel_pos_sx[2u64], 3.0f32)
+    })
+    assert sorted
+    assert mt_gpu_counts(s) == (2u64, 2u64, 2u64)
+    // A third bubble evicts the oldest with its GPU resources. Beyond `radius` it uploads and draws nothing.
+    mt_push_bubble(s, away, Mood.Happy, "bzz", false)
+    assert mt_gpu_counts(s) == (1u64, 1u64, 1u64)
+    mt_render(s)
+    assert mt_draw_count(s) == 1u64 && mt_gpu_counts(s) == (1u64, 1u64, 1u64)
+    // The integrated server moves a bee in steps, and its bubble covers a third of the way per tick.
+    provide { marrow.SimHost(s) } { on_server_tick() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let _moved: bool = ai.EntityWorld.set_pos(mut st.entities, far, 0.9f64, 69.0f64, 9.0f64)
+    })
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    mt_camera(s, 70.0f64, 0.5f32)
+    mt_render(s)
+    let halfway: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.mesh_draws.len() == 1u64 && mt_near(st.mesh_draws[0u64].instances[0u64].rel_pos_sx[0u64], 0.1625f32)
+    })
+    assert halfway
+    // Without server ticks, as on a remote server, the mirror holds client positions and the bubble follows directly.
+    let quiet: u32 = 0u32
+    while quiet < 21u32 {
+        provide { marrow.SimHost(s) } { on_client_tick() }
+        quiet += 1u32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let _moved: bool = ai.EntityWorld.set_pos(mut st.entities, far, 2.0f64, 69.0f64, 9.0f64)
+    })
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    mt_camera(s, 70.0f64, 1.0f32)
+    mt_render(s)
+    let direct: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.mesh_draws.len() == 1u64 && mt_near(st.mesh_draws[0u64].instances[0u64].rel_pos_sx[0u64], 2.0125f32)
+    })
+    assert direct
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
+}
+
+test "beeings_first_launch_writes_config_and_keeps_player_values" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    mt_cfg_set(s, "beeings.model", "stub")
+    provide { marrow.SimHost(s) } {
+        on_init()
+        assert marrow.Save.cfg_get("beeings.enabled", "") == "true"
+        assert marrow.Save.cfg_get("beeings.bubble_style", "") == "outline"
+        assert marrow.Save.cfg_get("beeings.model", "") == "stub"
+        on_shutdown()
+        marrow.Save.cfg_set("beeings.enabled", "false")
+        marrow.Save.cfg_set("beeings.radius", "12")
+        on_init()
+        assert marrow.Save.cfg_get("beeings.enabled", "") == "false"
+        assert marrow.Save.cfg_get("beeings.radius", "") == "12"
+        on_shutdown()
+    }
 }
 
 test "beeings_client_fallback_generates_cosmetic_bubble_without_announce" {
@@ -704,8 +831,8 @@ test "beeings_client_fallback_generates_cosmetic_bubble_without_announce" {
         pad: 0u64
     })
     mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) >= 1u64
+    provide { marrow.SimHost(s) } { on_world_render_instanced() }
+    assert mt_draw_count(s) >= 1u64
     // An announce packet makes the server authoritative and stops fallback.
     let ann: AnnouncePacket = AnnouncePacket { protocol_version: PROTOCOL_VERSION, enabled: true }
     let ann_wire: Vec<u8> = encode_announce(ann)
@@ -715,11 +842,11 @@ test "beeings_client_fallback_generates_cosmetic_bubble_without_announce" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn mt_idle_hud_budget() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead } {
-    on_hud_2d()
+priv fn mt_idle_render_budget() needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
+    on_world_render_instanced()
 }
 
-test "beeings_idle_hud_fast_path_is_zero_alloc_and_shutdown_cleans_state" {
+test "beeings_idle_render_fast_path_is_zero_alloc_and_shutdown_cleans_state" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     mt_cfg_set(s, "beeings.model", "stub")
@@ -731,13 +858,13 @@ test "beeings_idle_hud_fast_path_is_zero_alloc_and_shutdown_cleans_state" {
     provide { marrow.SimHost(s) } { on_init() }
     let handle_before: u64 = provide { marrow.SimHost(s) } { marrow.Core.state_handle_get() }
     assert handle_before != 0u64
-    provide { marrow.SimHost(s) } { mt_idle_hud_budget() }
+    provide { marrow.SimHost(s) } { mt_idle_render_budget() }
     provide { marrow.SimHost(s) } { on_shutdown() }
     let handle_after: u64 = provide { marrow.SimHost(s) } { marrow.Core.state_handle_get() }
     assert handle_after == 0u64
-    // Shutdown is idempotent and idle HUD stays safe after teardown.
+    // Shutdown is idempotent and idle rendering stays safe after teardown.
     provide { marrow.SimHost(s) } { on_shutdown() }
-    provide { marrow.SimHost(s) } { on_hud_2d() }
+    provide { marrow.SimHost(s) } { on_world_render_instanced() }
 }
 
 test "beeings_net_hello_announce_and_files_config_override" {
@@ -981,7 +1108,6 @@ test "beeings_directive_actions_steer_pose_and_targets" {
             max_bubbles_per_player: 3u32
             mood_spread_chance: 0.2f64
             model: "stub"
-            camera_fov_deg: 70.0f32
         })
         directives_tick(mut list, disabled)
         assert directives_count(list) == 0u64
@@ -1116,8 +1242,8 @@ test "marrow_world_load_resets_client_and_announce_toggle" {
     marrow.sim_push_packet(s, channel_bubble(), 0u32, bub_pkt.view_of())
     provide { marrow.SimHost(s) } { on_net_s2c() }
     mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) > 0u64
+    provide { marrow.SimHost(s) } { on_world_render_instanced() }
+    assert mt_draw_count(s) > 0u64
     let ann_off: Vec<u8> = encode_announce(AnnouncePacket {
         protocol_version: PROTOCOL_VERSION
         enabled: false
@@ -1126,7 +1252,7 @@ test "marrow_world_load_resets_client_and_announce_toggle" {
     provide { marrow.SimHost(s) } { on_net_s2c() }
     provide { marrow.SimHost(s) } { on_world_load() }
     mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_hud_2d() }
-    assert mt_glyph_count(s) == 0u64
+    provide { marrow.SimHost(s) } { on_world_render_instanced() }
+    assert mt_draw_count(s) == 0u64
     provide { marrow.SimHost(s) } { on_shutdown() }
 }

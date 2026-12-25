@@ -5,7 +5,7 @@ Mod {
     sdk: "^0.3.1"
     side: .Both
     mc: ["26.4.1"]
-    caps: [.Assets, .Hud, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]
-    hooks: [.Init, .Shutdown, .ConfigReload, .ServerTick, .ClientTick, .Hud2d, .BlockInteract, .CombatDamage, .WorldLoad, .NetC2s, .NetS2c]
+    caps: [.Assets, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]
+    hooks: [.Init, .Shutdown, .ConfigReload, .ServerTick, .ClientTick, .WorldRenderInstanced, .BlockInteract, .CombatDamage, .WorldLoad, .NetC2s, .NetS2c]
     deps: []
 }

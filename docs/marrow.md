@@ -31,7 +31,8 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 | [`marrow/lib.blood`](../marrow/lib.blood) | Mod entrypoint and hook integration for resident state, assets, server/client ticks, and config |
 | [`marrow/net.blood`](../marrow/net.blood) | Wire codecs and `marrow.Net` channel helpers for `beeings:announce`, `beeings:bubble`, and `beeings:hello` |
 | [`marrow/directives.blood`](../marrow/directives.blood) | Active per-bee directive tracking and server-tick velocity, pose, and sting steering |
-| [`marrow/bubbles.blood`](../marrow/bubbles.blood) | Client speech bubble lifecycle, pinhole projection, raycast occlusion, and `outline`/`plate` HUD drawing |
+| [`marrow/bubbles.blood`](../marrow/bubbles.blood) | Client speech bubble lifecycle, GPU resources, billboard math, light tint, and world rendering |
+| [`marrow/font.blood`](../marrow/font.blood) | Pixel font (ASCII, `♪`, `♥`, `…`), line wrapping, and the `outline`/`plate` text rasterizer |
 | [`marrow/gguf.blood`](../marrow/gguf.blood) | Streaming GGUF v2/v3 reader with F32, F16, and block-32 Q8_0 tensors |
 | [`marrow/tokenizer.blood`](../marrow/tokenizer.blood) | SentencePiece/SPM vocabulary, merge encoding, and decoding |
 | [`marrow/llama.blood`](../marrow/llama.blood) | Llama model loading, RoPE, KV cache, sequential and batched prefill forward passes |
@@ -43,7 +44,8 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 | [`marrow/scheduler.blood`](../marrow/scheduler.blood) | Spatial grid, per-bee cooldowns, bounded reaction queue, rate budget, mood spreading, and bubble budget |
 | [`marrow/engine_tests.blood`](../marrow/engine_tests.blood) | Engine unit tests and 20-prompt golden-parity tests for both bundled models |
 | [`marrow/mind_tests.blood`](../marrow/mind_tests.blood) | Config, reply, mind, prompt, spatial grid, and scheduler tests |
-| [`marrow/mod_tests.blood`](../marrow/mod_tests.blood) | End-to-end `marrow.SimHost` integration, steering, networking, HUD projection, and `@budget` tests |
+| [`marrow/mod_tests.blood`](../marrow/mod_tests.blood) | End-to-end `marrow.SimHost` integration, steering, networking, bubble rendering, and `@budget` tests |
+| [`marrow/bubble_tests.blood`](../marrow/bubble_tests.blood) | Palette, font, wrapping, rasterizer, billboard math, and light tint tests |
 | [`marrow/assets/beeings/icon.png`](../marrow/assets/beeings/icon.png) | Mod icon packed into the `.clot` asset VFS |
 
 The bundled model files under `src/main/resources/beeings/models/` are staged into the `.clot` asset VFS under `assets/beeings/` during packaging, together with `icon.png`.
@@ -72,20 +74,19 @@ Package {
 - `test_caps: [.Fs, .Env]` is used only by the `blood test` harness so the golden-parity tests can read repository models and golden TSV files.
 - `unloaded: ["marrow.blood"]` excludes the declarative manifest from Blood compilation.
 
-Runtime privileges are separate, explicit engine capabilities declared in `marrow/marrow.blood`: a standalone `.Both` mod for `mc: ["26.4.1"]` with `sdk: "^0.3.1"`, `deps: []`, and `caps: [.Assets, .Hud, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]`.
+Runtime privileges are separate, explicit engine capabilities declared in `marrow/marrow.blood`: a standalone `.Both` mod for `mc: ["26.4.1"]` with `sdk: "^0.3.1"`, `deps: []`, and `caps: [.Assets, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]`.
 
 | Capability | Service | Use in Beeings |
 | --- | --- | --- |
 | `.Assets` | `marrow.Assets` | Read the packed BeeLLM models and icon from the `.clot` asset VFS |
-| `.Hud` | `marrow.Ui` | Draw 2D mood-tinted speech bubbles, text, and exclusion regions |
 | `.Net` | `marrow.Net` | Sync server-authoritative reactions and bubble events to clients (`.NetS2c`/`.NetC2s`) |
-| `.Render` | `marrow.Gpu` | Read `Gpu.camera_pose()` for world-to-screen speech bubble projection |
+| `.Render` | `marrow.Gpu` | Read `Gpu.camera_pose()`, upload bubble textures and quads, and draw them in the world |
 | `.Save` | `marrow.Save` | Persist and load native configuration in `config/beeings.bcfg` |
 | `.WorldRead` | `marrow.WorldRead` | Query nearby bees/entities, block states, block change rings, weather/time, and raycasts |
 | `.WorldWrite` | `marrow.WorldWrite` | Server-side bee steering (`entity_set_velocity`, `entity_set_pose`) and damage outcomes |
 | `.Files` | `marrow.Files` | Read client-side legacy `config/beeings/beeings.json` compatibility file |
 
-Marrow scopes these capabilities by side. `.Files`, `.Hud`, and `.Render` are client-only services, `.WorldWrite` is server-only, and `.Assets`, `.Net`, `.Save`, and `.WorldRead` are common. The `.Both` manifest therefore lets server hooks own reactions, inference, and steering while client hooks own bubbles and local fallback generation.
+Marrow scopes these capabilities by side. `.Files` and `.Render` are client-only services, `.WorldWrite` is server-only, and `.Assets`, `.Net`, `.Save`, and `.WorldRead` are common. The `.Both` manifest therefore lets server hooks own reactions, inference, and steering while client hooks own bubbles and local fallback generation.
 
 ### Pure-Blood Inference Engine
 
@@ -159,46 +160,35 @@ The Marrow build is a `.Both` mod:
 - **S2C sync:** Server hooks announce Beeings (`beeings:announce`) via `Net.send_player` and broadcast speech bubbles (`beeings:bubble`) via `Net.send_tracking`, with bounds-checked binary codecs in [`net.blood`](../marrow/net.blood).
 - **C2S sync:** Clients send a single `beeings:hello` handshake packet via `Net.send_server(...)` on join so the server can respond with its current enabled state.
 - **Vanilla clients:** Clients without Beeings can still join a Beeings server and simply see no bubbles; the `.Both` mod runs server-side regardless of client mods.
-- **Client-only fallback on vanilla servers:** When a Beeings client joins a vanilla server (or a server with Beeings disabled), no enabled `beeings:announce` arrives. After a short grace period the client automatically switches to local cosmetic bubble generation around nearby bees using the bundled model, `prompt_client_fallback(...)`, and `marrow.Ui`, without steering or world writes.
+- **Client-only fallback on vanilla servers:** When a Beeings client joins a vanilla server (or a server with Beeings disabled), no enabled `beeings:announce` arrives. After a short grace period the client automatically switches to local cosmetic bubble generation around nearby bees using the bundled model, `prompt_client_fallback(...)`, and the normal bubble rendering, without steering or world writes.
 
-### HUD Speech Bubbles and World-to-Screen Projection
+### World-Space Speech Bubbles
 
-Speech bubbles are rendered as 2D HUD overlays in `on_hud_2d()` through `marrow.Ui`:
+Speech bubbles are textured quads in the world, drawn from `on_world_render_instanced()` (the `.WorldRenderInstanced` hook) through `marrow.Gpu`. They use the same size, palette, outline, wrapping, and position as `BeeBubble.java`.
 
-- Bubble text is measured with `Ui.measure_text(...)` and `Ui.line_height(...)` and drawn with `Ui.glyph_run(...)` using mood-tinted colors.
-- `bubble_style: "outline"` draws 4-direction 1px darker mood-tinted outline passes beneath the main text with no background plate; `bubble_style: "plate"` draws a dark translucent plate behind the text via `Ui.surface(...)` (`SURF_SOLID_RECT`, `radius_px: 0`) and publishes a `Ui.r#region(...)` exclusion box.
-- Bubbles fade over `bubble_duration_seconds` and respect `max_bubbles_per_player`; urgent events bypass non-urgent eviction up to a bounded hard cap. When there are no active bubbles, `on_hud_2d()` takes a zero-allocation fast path (verified with `@budget(max_heap_allocs: 0)`).
-- `hideBubblesWithHud` controls F1 behavior. The host publishes the F1 state in the unscoped `hud.hidden` key (`"1"`/`"0"`) and normally skips `on_hud_2d()` when the HUD is hidden; the mod also reads `Core.cfg_get_str("hud.hidden", "0")` (accepting `1`, `true`, `on`, `yes`) as a defensive check. Bubbles stay visible with F1 by default (`hideBubblesWithHud: false`) so screenshots keep them.
+- **Text:** Marrow v0.3.6 has no world text, so [`font.blood`](../marrow/font.blood) draws each bubble into an RGBA8 texture with its own 8 px pixel font. It covers ASCII `0x20` to `0x7E`, `♪`, `♥`, and `…`. Lines break at 125 px, a bubble has at most 3 lines, and cut text ends in `…`.
+- **Styles:** `bubble_style: "outline"` paints the 8 neighbors of every glyph pixel in the text color at 30% brightness. `bubble_style: "plate"` fills a `#18130E` rectangle at alpha 155 behind the text.
+- **Colors:** `mood_rgba` and `mood_outline_rgba` return `0xRRGGBBAA`. Only `Intensity.High` uses the saturated palette.
+- **Quad:** One font pixel is 0.025 blocks, so the quad measures `0.025 * tex_w` by `0.025 * tex_h`. Its rotation `Ry(180 - yaw) * Rx(-pitch)` maps `+X` to screen right, `+Y` to screen up, and `+Z` to the camera. The quad has both windings because the pipeline culls back faces.
+- **Position:** The bottom edge sits 0.15 blocks above the bee's bounding box (0.6 blocks high if the host reports none), and the text grows along the camera's up axis. Bubbles follow their bee once per client tick and interpolate between ticks. In singleplayer the host reports server positions, so bubbles trail them by about 3 ticks, like the vanilla client entity.
+- **Occlusion and order:** Quads are depth tested, so terrain hides them. They blend and write no depth, so they are drawn far to near.
+- **Light:** v0.3.6 ignores per-instance light, so the mod computes the vanilla lightmap color from block light, sky light, time, and weather, and multiplies it into the tint. The outline style uses at least block light 9, as in Java. The brightness video setting, night vision, darkness, and torch flicker have no effect on bubbles.
+- **Fade:** The last 850 ms fade through the tint's alpha. The texture is not uploaded again.
+- **GPU resources:** Each bubble uploads its mesh and texture once, and a new texture only when `bubble_style` changes. Expiry, eviction, and shutdown free both. World load hides all bubbles at once and leaves the freeing to the next client tick, because v0.3.6 gives `.WorldLoad` no `marrow.Gpu` access. With no active bubbles the hook allocates nothing (verified with `@budget(max_heap_allocs: 0)`).
+- **F1:** The world hook also runs while the HUD is hidden, so bubbles stay visible for screenshots by default. With `hideBubblesWithHud: true` the mod reads the host's `hud.hidden` key and draws nothing while it is set.
 
-Marrow v0.3.6 provides no world-to-screen projection helper and no live `camera_state` FOV query, so projection is computed in mod code from `marrow.Gpu.camera_pose()` and the configurable `camera_fov_deg` fallback (default `70.0`, bounds `30.0` to `110.0`):
+Known differences from the Java editions:
 
-```text
-forward = (-sin(yaw) * cos(pitch), -sin(pitch),  cos(yaw) * cos(pitch))
-right   = (-cos(yaw),                0,           -sin(yaw))
-up      = cross(right, forward)          // (0, 1, 0) at yaw = 0, pitch = 0
-
-rel = world_pos - camera_pos             // f64
-depth = dot(rel, forward)                // reject depth <= near (for example 0.05)
-xc = dot(rel, right)
-yc = dot(rel, up)
-
-half_v = tan(camera_fov_deg * 0.5 * DEG_TO_RAD)
-aspect = viewport_w / viewport_h
-ndc_x = xc / (depth * half_v * aspect)
-ndc_y = yc / (depth * half_v)
-screen_x = (ndc_x * 0.5 + 0.5) * viewport_w
-screen_y = (0.5 - 0.5 * ndc_y) * viewport_h
-```
-
-- Entities are filtered by `CameraPose.dim`, depth in front of the near plane, and configured `radius`.
-- The speech bubble anchor is `last_world_y + 0.75` blocks above the bee's feet position.
-- Occlusion uses `WorldRead.raycast(...)` along the normalized camera-to-anchor vector to suppress bubbles blocked by terrain. This is a gameplay approximation because 2D HUD draws are not depth-tested against the world.
+- The plate is one rectangle around all lines with a 2 px margin. Java draws one plate per line.
+- Centered lines can sit half a font pixel off, because the texture has whole pixels only.
+- Characters outside the font show the missing glyph box. The bundled models only write ASCII.
+- Java moves a bubble up when the bee shows a name tag. `EntityInfo` does not expose names, so the port does not.
 
 ## Configuration
 
 Marrow uses the native `marrow.Save` configuration store at `<gameDir>/config/beeings.bcfg`. Keys are scoped with the `beeings.` prefix, loaded before `on_init()`, written atomically with debounced flush, and bounded to 64 KiB per value and 1,024 entries. `on_config_reload` re-reads settings.
 
-For compatibility with the Java editions, the client can also read a legacy `<gameDir>/config/beeings/beeings.json` through `marrow.Files`. `marrow.Files` is client-only and read-only, rooted at `<gameDir>/config/beeings/`, limited to 1 MiB per file and 1,024 directory entries, and never follows symlinks. The JSON parser accepts the Java camelCase keys (including the legacy `maxConcurrent` alias for `maxQueuedJobs` and `cameraFovDeg`/`camera_fov_deg`) and applies the same defaults and bounds clamping.
+For compatibility with the Java editions, the client can also read a legacy `<gameDir>/config/beeings/beeings.json` through `marrow.Files`. `marrow.Files` is client-only and read-only, rooted at `<gameDir>/config/beeings/`, limited to 1 MiB per file and 1,024 directory entries, and never follows symlinks. The JSON parser accepts the Java camelCase keys (including the legacy `maxConcurrent` alias for `maxQueuedJobs`) and applies the same defaults and bounds clamping.
 
 | JSON key | `.bcfg` key | Default | Bounds / options | Effect |
 | --- | --- | --- | --- | --- |
@@ -217,9 +207,8 @@ For compatibility with the Java editions, the client can also read a legacy `<ga
 | `maxBubblesPerPlayer` | `beeings.max_bubbles_per_player` | `3` | `1` to `64` | Bubbles allowed around one player; urgent hurt, hive-broken, and honey-taken reactions always show |
 | `moodSpreadChance` | `beeings.mood_spread_chance` | `0.2` | `0.0` to `1.0` | Chance an unprompted remark takes a nearby bee's recent mood (never anger); `0` disables spreading |
 | `model` | `beeings.model` | `"12m"` | `"12m"` / `"1m"` / `"stub"` | `"12m"` for `BeeLLM-2.0-12M-Mood`, `"1m"` for `BeeLLM-2.0-1M-Mood`, or `"stub"` for canned replies |
-| `cameraFovDeg` / `camera_fov_deg` | `beeings.camera_fov_deg` | `70.0` | `30.0` to `110.0` | Vertical FOV fallback in degrees for Marrow v0.3.6 HUD world-to-screen projection; it does not change the game camera FOV |
 
-Non-finite, malformed, or out-of-range values fall back to defaults or clamp to the listed bounds. `camera_fov_deg` exists because Marrow v0.3.6 does not expose a live `camera_state` FOV query to this port; set it to match your field of view if you use a non-default FOV.
+Non-finite, malformed, or out-of-range values fall back to defaults or clamp to the listed bounds.
 
 ## Build, Test & Package
 
@@ -249,7 +238,7 @@ marrow inspect build/release/beeings-marrow-0.1.0+26.4.1.clot
 ```
 
 - `marrow check marrow` validates the package DAG, manifest schema, capability set, and hooks against the `26.4.1` target, and warns about hooks that are not wired on that target.
-- `marrow test marrow` stages the SDK closure in an isolated temporary workspace, uses a private temporary `--db`, and runs the in-memory `marrow.SimHost` tests. `BEEINGS_REPO_ROOT` lets the engine tests read `src/main/resources/beeings/models/*.gguf` and `src/test/resources/golden/*.tsv` from the repository. The suite covers F16/Q8_0 math, synthetic GGUF parsing, 20/20 golden parity on both bundled models, prefix-cache and incremental step equivalence, sampler behavior, reply parsing, config default/clamping/JSON/`Save` roundtrips, mind event classification and directives, action lexicon parsing, prompts and stub replies, spatial grid, scheduler cooldowns/queue/rate/mood spread/bubble budgets, and full `SimHost` end-to-end hook/UI/networking/steering tests.
+- `marrow test marrow` stages the SDK closure in an isolated temporary workspace, uses a private temporary `--db`, and runs the in-memory `marrow.SimHost` tests. `BEEINGS_REPO_ROOT` lets the engine tests read `src/main/resources/beeings/models/*.gguf` and `src/test/resources/golden/*.tsv` from the repository. The suite covers F16/Q8_0 math, synthetic GGUF parsing, 20/20 golden parity on both bundled models, prefix-cache and incremental step equivalence, sampler behavior, reply parsing, config default/clamping/JSON/`Save` roundtrips, mind event classification and directives, action lexicon parsing, prompts and stub replies, spatial grid, scheduler cooldowns/queue/rate/mood spread/bubble budgets, the bubble font, rasterizer, billboard math, and light tint, and full `SimHost` end-to-end hook/UI/networking/steering tests.
 - `./tools/build-marrow.sh` runs the release build and `.clot` fusion pipeline, staging the bundled model assets and icon, and writes `build/release/beeings-marrow-0.1.0+26.4.1.clot`. The `.clot` is a single immutable, BLAKE3-256-verified 16-slot Clot image (`CLOTIMG1` header with `MMET` metadata, compiled native mod payload, manifests, and `SECT_ASSET_VFS` assets).
 - `marrow inspect ...` maps the `.clot`, verifies its digest, and prints metadata (`mc`, `marrow_version`, `bmod_abi`, `sdk_schema_hash`), sections (including `ASSET_VFS`), and mods. Add `--json` for machine-readable output.
 
@@ -288,7 +277,7 @@ Marrow runs on unmodified vanilla Minecraft 26.4.1 with JDK 25 and does not use 
 
    `marrow install --prism` stages Marrow's agent and runtime under `<gameDir>/marrow/` and adds the single `-javaagent:` and `-Dmarrow.clot=` launch properties to the instance's PrismLauncher patch. Add `--dry-run` to preview the changes. `--clot` accepts multiple `.clot` paths separated by `:` on Linux/macOS or `;` on Windows if you combine Beeings with other Marrow mods. To build and pack from a source directory instead, use `--build-pack <mods-dir>`.
 
-3. Launch the instance with JDK 25 from PrismLauncher. On first launch Beeings creates `<gameDir>/config/beeings.bcfg`. If you keep a legacy `config/beeings/beeings.json`, the client reads it through `marrow.Files`.
+3. Launch the instance with JDK 25 from PrismLauncher. On first launch Beeings writes its defaults to `<gameDir>/config/beeings.bcfg`. If you keep a legacy `config/beeings/beeings.json`, the client reads it through `marrow.Files`.
 
 ### Dedicated Server
 
@@ -320,10 +309,10 @@ Marrow v0.3.6 is a capability-split native SDK with an explicit surface. Some ho
 - `.BlockPlace` and `.BlockBreak` fire only for Marrow mod-owned blocks; vanilla block break and place are not dispatched. `.BlockInteract` does fire for vanilla blocks.
 - **Port behavior:** Vanilla right-click events (honey bottle/shears on nests and hives, campfire interactions, flower placement/offering) are detected in `on_block_interact()` using block state names, block state IDs, held item stacks, and sneaking/hand flags. Post-interaction state changes and vanilla flower/hive breaks are observed on the next `ServerTick` with `WorldRead.get_block(...)` comparisons and the `WorldRead.block_changes(after_seq, ...)` 4,096-entry ring. The ring is sequence-aware: a gap in `seq` signals missed changes.
 
-### 3. No SDK World-to-Screen Helper or Live `camera_state` FOV Query in v0.3.6
+### 3. No World Text or Per-Instance Light in v0.3.6
 
-- The v0.3.6 surface used by this port exposes `Gpu.camera_pose()` (`CameraPose { x, y, z, yaw, pitch, partial_tick, dim }`) and `Ui.viewport()`, but no projection/unprojection matrix helper and no `camera_state` FOV query.
-- **Port behavior:** Speech bubbles are rendered in 2D with `marrow.Ui` and projected with the manual pinhole formula shown above, using `camera_fov_deg` (default `70.0`, bounds `30.0` to `110.0`) as the vertical FOV fallback. The setting does not modify the game camera. 3D world-text rendering is not available in v0.3.6, and HUD overlays are not depth-tested; terrain occlusion is approximated with a normalized camera-to-bee raycast via `WorldRead.raycast(...)`.
+- `marrow.Ui` text is 2D only, and `Gpu` draws meshes without a text helper. The v0.3.6 runtime also ignores `MeshInstance.light_mat`.
+- **Port behavior:** Speech bubbles are textured quads with text from the mod's own font, and world light goes into the instance tint. See [World-Space Speech Bubbles](#world-space-speech-bubbles).
 
 ### 4. No Background Job Pool for Stateful Inference in v0.3.6
 

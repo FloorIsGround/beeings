@@ -74,9 +74,8 @@ For Fabric, NeoForge, and Forge, Beeings creates `config/beeings.json` on first 
 | `maxBubblesPerPlayer` | `3` | `1`–`64` | Bubbles that may be around one player at once (hurt, hive-broken, and honey-taken reactions always show) |
 | `moodSpreadChance` | `0.2` | `0.0`–`1.0` | Chance a bee's unprompted remark takes the mood a nearby bee recently showed (never anger); `0` turns it off |
 | `model` | `"12m"` | `"12m"` / `"1m"` / `"stub"` | `"12m"` for BeeLLM-2.0-12M-Mood, `"1m"` for the smaller BeeLLM-2.0-1M-Mood, or `"stub"` for canned replies |
-| `cameraFovDeg` | `70.0` | `30.0`–`110.0` | Marrow only: vertical FOV fallback in degrees for HUD world-to-screen speech bubble projection (does not change the game camera) |
 
-For Marrow, settings are stored in the native `config/beeings.bcfg` (`marrow.Save`) under `beeings.*` keys, loaded before init, with the same defaults and bounds as the table above. On the client, a legacy `config/beeings/beeings.json` is also read through `marrow.Files`; `cameraFovDeg` accepts both `camera_fov_deg` and `cameraFovDeg` in JSON. See [`docs/marrow.md`](docs/marrow.md) for the Marrow configuration details.
+For Marrow, settings are stored in the native `config/beeings.bcfg` (`marrow.Save`) under `beeings.*` keys, loaded before init, with the same defaults and bounds as the table above. On the client, a legacy `config/beeings/beeings.json` is also read through `marrow.Files`. See [`docs/marrow.md`](docs/marrow.md) for the Marrow configuration details.
 
 ## Build, Test & Package
 

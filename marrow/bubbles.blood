@@ -1,7 +1,7 @@
 namespace beeings
 
-/// Maximum horizontal wrap width of a speech bubble in logical GUI pixels.
-pub const BUBBLE_WRAP_WIDTH_PX: f32 = 125.0f32
+/// Maximum width of a bubble text line in font pixels.
+pub const BUBBLE_WRAP_WIDTH_PX: u32 = 125u32
 
 /// Maximum number of rendered bubble text lines.
 pub const BUBBLE_MAX_LINES: u64 = 3u64
@@ -9,14 +9,36 @@ pub const BUBBLE_MAX_LINES: u64 = 3u64
 /// Fade-out tail duration cap in nanoseconds (850 ms).
 pub const BUBBLE_FADE_NS: u64 = 850_000_000u64
 
-/// Height of the bubble anchor above a bee's feet position in blocks.
-pub const BUBBLE_HEAD_OFFSET: f64 = 0.75f64
-
 /// Minimum visible alpha byte; bubbles below this fade threshold are skipped.
 pub const BUBBLE_MIN_ALPHA: u8 = 8u8
 
-/// Fully opaque plate background RGB (`0x18130E`).
-pub const BUBBLE_PLATE_RGB: u32 = 0x0018130Eu32
+/// Plate background color `#18130E` at alpha 155, packed as `0xRRGGBBAA`.
+pub const BUBBLE_PLATE_RGBA: u32 = 0x18130E9Bu32
+
+/// World blocks per font pixel (`0.025F` in `BeeBubble.java`).
+pub const BUBBLE_PIXEL_BLOCKS: f32 = 0.025f32
+
+/// Gap in blocks between the top of a bee's bounding box and its bubble.
+pub const BUBBLE_GAP: f64 = 0.15f64
+
+/// Bounding box height in blocks assumed when the host reports none.
+pub const BUBBLE_FALLBACK_BEE_HEIGHT: f64 = 0.6f64
+
+/// Lowest block light an outlined bubble is lit with, so it stays readable at night.
+pub const BUBBLE_OUTLINE_MIN_LIGHT: u8 = 9u8
+
+/// Share of the remaining distance a bubble moves per client tick when the integrated server supplies positions.
+/// It trails by the same 3 ticks as the vanilla client entity the bubble belongs to.
+pub const BUBBLE_FOLLOW_SERVER: f64 = 0.3333333333333333f64
+
+/// Follow share when the mirrored entities already are the client's own.
+pub const BUBBLE_FOLLOW_CLIENT: f64 = 1.0f64
+
+// Distance in blocks beyond which a tracked bee counts as teleported and its bubble snaps.
+priv const BUBBLE_SNAP_BLOCKS: f64 = 4.0f64
+
+// `MeshInstance.meta[2]` bit 5: alpha blended, depth tested, no depth write. The v0.3.6 SDK does not name it.
+priv const BUBBLE_MESH_TRANSLUCENT: u16 = 32u16
 
 /// Active client speech bubble anchored to a bee entity.
 pub struct BeeBubble {
@@ -34,14 +56,80 @@ pub struct BeeBubble {
     pub duration_ns: u64
     /// True for urgent bubbles that always show.
     pub urgent: bool
-    /// Last known bee world X coordinate.
-    pub last_world_x: f64
-    /// Last known bee world Y coordinate.
-    pub last_world_y: f64
-    /// Last known bee world Z coordinate.
-    pub last_world_z: f64
-    /// Last known bee dimension identifier.
-    pub dim: i32
+    /// Followed bee feet position at the latest client tick.
+    pub pos: marrow.Vec3d
+    /// Followed bee feet position one client tick earlier.
+    pub prev_pos: marrow.Vec3d
+    /// True once `pos` holds a real position of the bee.
+    pub tracked: bool
+    /// GPU quad mesh handle, 0 until the first render.
+    pub mesh_id: u32
+    /// GPU text texture handle, 0 until the first render or when the upload was refused.
+    pub tex_id: u32
+    /// Text texture width in pixels.
+    pub tex_w: u32
+    /// Text texture height in pixels.
+    pub tex_h: u32
+    /// Bubble style the texture was drawn in, empty until the first render.
+    pub rendered_style: str
+}
+
+/// Creates a bubble that owns no GPU resources yet. Without `pos` it stays hidden until the bee is found.
+pub fn bubble_new(
+    bee_id: ai.EntityId,
+    text: str,
+    mood: Mood,
+    intensity: Intensity,
+    created_ns: u64,
+    duration_ns: u64,
+    urgent: bool,
+    pos: Option<marrow.Vec3d>,
+) -> BeeBubble {
+    let at: marrow.Vec3d = pos ?? marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    BeeBubble {
+        bee_id: bee_id
+        text: text.clone()
+        mood: mood
+        intensity: intensity
+        created_ns: created_ns
+        duration_ns: duration_ns
+        urgent: urgent
+        pos: at
+        prev_pos: at
+        tracked: pos.is_some()
+        mesh_id: 0u32
+        tex_id: 0u32
+        tex_w: 0u32
+        tex_h: 0u32
+        rendered_style: ""
+    }
+}
+
+/// Destroys the GPU mesh and texture of a bubble. The next render would upload them again.
+pub fn bubble_free_gpu(mut b: BeeBubble) needs { marrow.Gpu } {
+    if b.tex_id != 0u32 {
+        let _tex: bool = marrow.Gpu.tex_destroy(b.tex_id)
+        b.tex_id = 0u32
+    }
+    if b.mesh_id != 0u32 {
+        let _mesh: bool = marrow.Gpu.mesh_unregister(b.mesh_id)
+        b.mesh_id = 0u32
+    }
+    b.rendered_style = ""
+}
+
+// Removes the bubble at `i` together with its GPU resources.
+priv fn bubbles_remove(mut bubbles: Vec<BeeBubble>, i: u64) -> bool needs { marrow.Gpu } {
+    if i >= bubbles.len() {
+        return false
+    }
+    bubble_free_gpu(mut bubbles[i])
+    try {
+        let _old: BeeBubble = bubbles.remove(i)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
 }
 
 /// Returns the leading mood glyph for a mood, or an empty string when none applies.
@@ -74,6 +162,9 @@ pub fn bubble_display_text(text: str, mood: Mood) -> str {
 
 /// Returns true when the bubble lifetime has elapsed at `now_ns`.
 pub fn bubble_is_expired(b: BeeBubble, now_ns: u64) -> bool {
+    if b.duration_ns == 0u64 {
+        return true
+    }
     if now_ns <= b.created_ns {
         return false
     }
@@ -120,16 +211,11 @@ pub fn bubble_alpha(b: BeeBubble, now_ns: u64) -> u8 {
 }
 
 /// Inserts a bubble, replacing any existing bubble for the same bee and enforcing the player cap.
-pub fn bubbles_add(mut bubbles: Vec<BeeBubble>, move b: BeeBubble, max_bubbles: u32) -> bool {
+pub fn bubbles_add(mut bubbles: Vec<BeeBubble>, move b: BeeBubble, max_bubbles: u32) -> bool needs { marrow.Gpu } {
     let i: u64 = 0u64
     while i < bubbles.len() {
         if bubbles[i].bee_id.bits == b.bee_id.bits {
-            let removed: bool = try {
-                let _old: BeeBubble = bubbles.remove(i)?
-                true
-            } catch {
-                std.NotFound { .. } => false,
-            }
+            let removed: bool = bubbles_remove(mut bubbles, i)
             if !removed {
                 return false
             }
@@ -169,20 +255,10 @@ pub fn bubbles_add(mut bubbles: Vec<BeeBubble>, move b: BeeBubble, max_bubbles: 
                     }
                     m += 1u64
                 }
-                let _evicted: bool = try {
-                    let _old: BeeBubble = bubbles.remove(any_victim)?
-                    true
-                } catch {
-                    std.NotFound { .. } => false,
-                }
+                let _evicted: bool = bubbles_remove(mut bubbles, any_victim)
             }
         } else {
-            let removed: bool = try {
-                let _evicted: BeeBubble = bubbles.remove(victim.to_u64())?
-                true
-            } catch {
-                std.NotFound { .. } => false,
-            }
+            let removed: bool = bubbles_remove(mut bubbles, victim.to_u64())
             if !removed && !b.urgent {
                 return false
             }
@@ -192,18 +268,16 @@ pub fn bubbles_add(mut bubbles: Vec<BeeBubble>, move b: BeeBubble, max_bubbles: 
     true
 }
 
-/// Removes all expired bubbles at `now_ns`.
-pub fn bubbles_expire(mut bubbles: Vec<BeeBubble>, now_ns: u64) {
+/// Removes all bubbles expired at `now_ns` and their GPU resources.
+pub fn bubbles_expire(mut bubbles: Vec<BeeBubble>, now_ns: u64) needs { marrow.Gpu } {
     if bubbles.len() == 0u64 {
         return
     }
     let i: u64 = 0u64
     while i < bubbles.len() {
         if bubble_is_expired(bubbles[i], now_ns) {
-            let _old: BeeBubble = try {
-                bubbles.remove(i)?
-            } catch {
-                std.NotFound { .. } => break,
+            if !bubbles_remove(mut bubbles, i) {
+                break
             }
         } else {
             i += 1u64
@@ -211,8 +285,24 @@ pub fn bubbles_expire(mut bubbles: Vec<BeeBubble>, now_ns: u64) {
     }
 }
 
-/// Removes every active bubble.
-pub fn bubbles_clear(mut bubbles: Vec<BeeBubble>) {
+/// Expires every bubble at once for hooks that cannot reach `marrow.Gpu`. They stop drawing right away, and the next
+/// `bubbles_expire` frees their GPU resources.
+pub fn bubbles_retire(mut bubbles: Vec<BeeBubble>) {
+    let i: u64 = 0u64
+    while i < bubbles.len() {
+        bubbles[i].created_ns = 0u64
+        bubbles[i].duration_ns = 0u64
+        i += 1u64
+    }
+}
+
+/// Removes every active bubble and its GPU resources.
+pub fn bubbles_clear(mut bubbles: Vec<BeeBubble>) needs { marrow.Gpu } {
+    let i: u64 = 0u64
+    while i < bubbles.len() {
+        bubble_free_gpu(mut bubbles[i])
+        i += 1u64
+    }
     bubbles.clear()
 }
 
@@ -221,314 +311,315 @@ pub fn bubbles_count(bubbles: Vec<BeeBubble>) -> u64 {
     bubbles.len()
 }
 
-/// Projects a world-space point to logical GUI coordinates using the Marrow look convention.
-pub fn bubble_project(
-    cam: marrow.CameraPose,
-    vw: f32,
-    vh: f32,
-    fov_deg: f32,
-    world_pos: marrow.Vec3d,
-) -> Option<(f32, f32)> {
-    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw <= 0.0f32 || vh <= 0.0f32 {
-        return .None
+priv fn vec3d_lerp(a: marrow.Vec3d, b: marrow.Vec3d, t: f64) -> marrow.Vec3d {
+    marrow.Vec3d {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+        z: a.z + (b.z - a.z) * t
     }
-    if !std.f32.is_finite(cam.yaw) || !std.f32.is_finite(cam.pitch) {
-        return .None
+}
+
+priv fn vec3d_dist2(a: marrow.Vec3d, b: marrow.Vec3d) -> f64 {
+    let dx: f64 = a.x - b.x
+    let dy: f64 = a.y - b.y
+    let dz: f64 = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Moves every bubble after its bee once per client tick. Rendering interpolates between the last two ticks,
+/// because the host reports entity positions only 20 times per second.
+pub fn bubbles_follow(mut bubbles: Vec<BeeBubble>, share: f64) needs { marrow.WorldRead } {
+    let i: u64 = 0u64
+    while i < bubbles.len() {
+        bubbles[i].prev_pos = bubbles[i].pos
+        if marrow.WorldRead.entity_get(bubbles[i].bee_id) is .Some(info) {
+            if !bubbles[i].tracked || vec3d_dist2(info.pos, bubbles[i].pos) > BUBBLE_SNAP_BLOCKS * BUBBLE_SNAP_BLOCKS {
+                bubbles[i].pos = info.pos
+                bubbles[i].prev_pos = info.pos
+                bubbles[i].tracked = true
+            } else {
+                bubbles[i].pos = vec3d_lerp(bubbles[i].pos, info.pos, share)
+            }
+        }
+        i += 1u64
     }
-    let fov: f32 = if std.f32.is_finite(fov_deg) && fov_deg >= 1.0f32 && fov_deg <= 179.0f32 {
-        fov_deg
-    } else {
-        70.0f32
-    }
+}
+
+/// Returns the `[x, y, z, w]` rotation that turns a quad toward a camera with this yaw and pitch in degrees.
+/// It maps local `+X` to screen right, `+Y` to screen up, and `+Z` back to the camera.
+///
+/// Minecraft looks along `(-sin(yaw) cos(pitch), -sin(pitch), cos(yaw) cos(pitch))`, so screen right is
+/// `(-cos(yaw), 0, -sin(yaw))` and the rotation is `Ry(180 - yaw) * Rx(-pitch)`.
+@budget(max_heap_allocs: 0)
+pub fn bubble_billboard_quat(yaw_deg: f32, pitch_deg: f32) -> [f32; 4] {
+    let half_rad: f64 = 0.008726646259971648f64
+    let hy: f64 = (180.0f64 - yaw_deg.to_f64()) * half_rad
+    let hx: f64 = -pitch_deg.to_f64() * half_rad
+    let sy: f64 = std.f64.sin(hy)
+    let cy: f64 = std.f64.cos(hy)
+    let sx: f64 = std.f64.sin(hx)
+    let cx: f64 = std.f64.cos(hx)
+    [(cy * sx).to_f32(), (sy * cx).to_f32(), (-sy * sx).to_f32(), (cy * cx).to_f32()]
+}
+
+/// Returns the camera-relative center of a bubble quad whose text sits on `anchor`.
+///
+/// Like Java, the text grows from the anchor along the camera's up axis. The quad moves half a pixel to the left
+/// because Java centers lines including the empty 1 px gap after their last glyph.
+@budget(max_heap_allocs: 0)
+pub fn bubble_quad_center(cam: marrow.CameraPose, anchor: marrow.Vec3d, scale_y: f32) -> [f32; 3] {
     let yaw: f64 = cam.yaw.to_f64() * 0.017453292519943295f64
     let pitch: f64 = cam.pitch.to_f64() * 0.017453292519943295f64
     let sy: f64 = std.f64.sin(yaw)
     let cy: f64 = std.f64.cos(yaw)
     let sp: f64 = std.f64.sin(pitch)
     let cp: f64 = std.f64.cos(pitch)
-    let fx: f64 = -sy * cp
-    let fy: f64 = -sp
-    let fz: f64 = cy * cp
-    let rx: f64 = -cy
-    let ry: f64 = 0.0f64
-    let rz: f64 = -sy
-    let ux: f64 = ry * fz - rz * fy
-    let uy: f64 = rz * fx - rx * fz
-    let uz: f64 = rx * fy - ry * fx
-    let dx: f64 = world_pos.x - cam.x
-    let dy: f64 = world_pos.y - cam.y
-    let dz: f64 = world_pos.z - cam.z
-    let cz: f64 = dx * fx + dy * fy + dz * fz
-    if !(cz > 0.05f64) {
-        return .None
-    }
-    let cx: f64 = dx * rx + dy * ry + dz * rz
-    let cu: f64 = dx * ux + dy * uy + dz * uz
-    let half_fov: f64 = fov.to_f64() * 0.5f64 * 0.017453292519943295f64
-    let tan_half: f64 = std.f64.tan(half_fov)
-    if !(tan_half > 0.0001f64) {
-        return .None
-    }
-    let fpx: f64 = vh.to_f64() * 0.5f64 / tan_half
-    let sx: f64 = vw.to_f64() * 0.5f64 + (cx / cz) * fpx
-    let sy_screen: f64 = vh.to_f64() * 0.5f64 - (cu / cz) * fpx
-    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy_screen) {
-        return .None
-    }
-    .Some((sx.to_f32(), sy_screen.to_f32()))
+    let up: f64 = scale_y.to_f64() * 0.5f64
+    let left: f64 = BUBBLE_PIXEL_BLOCKS.to_f64() * 0.5f64
+    [
+        (anchor.x - cam.x - sy * sp * up + cy * left).to_f32(),
+        (anchor.y - cam.y + cp * up).to_f32(),
+        (anchor.z - cam.z + cy * sp * up + sy * left).to_f32(),
+    ]
 }
 
-priv fn bubble_measure(s: str) -> f32 needs { marrow.Ui } {
-    let w: f32 = marrow.Ui.measure_text(s, 0u8, 1.0f32, 0u8)
-    if std.f32.is_finite(w) && w > 0.0f32 {
-        w
+priv fn light_curve(level: u8) -> f64 {
+    let l: f64 = std.num.min(level, 15u8).to_f64() / 15.0f64
+    l / (4.0f64 - 3.0f64 * l)
+}
+
+// Night share of the vanilla sky light at a day time: 0 by day, 1 at night (`timeline/day.json`).
+priv fn sky_night_share(day_time: i64) -> f64 {
+    let wrapped: i64 = day_time % 24000i64
+    let t: f64 = (if wrapped < 0i64 { wrapped + 24000i64 } else { wrapped }).to_f64()
+    let share: f64 = if t < 730.0f64 {
+        (730.0f64 - t) / 1870.0f64
+    } else if t <= 11270.0f64 {
+        0.0f64
+    } else if t < 13140.0f64 {
+        (t - 11270.0f64) / 1870.0f64
+    } else if t <= 22860.0f64 {
+        1.0f64
     } else {
-        0.0f32
+        (24730.0f64 - t) / 1870.0f64
     }
+    std.f64.clamp(share, 0.0f64, 1.0f64)
 }
 
-priv fn bubble_push_wrapped(mut lines: Vec<str>, word: str) needs { marrow.Ui } {
-    if lines.len() == 0u64 {
-        lines.push(word.clone())
+/// Returns the vanilla lightmap color as `0xRRGGBB` for block and sky light levels in `0..=15`.
+///
+/// Marrow v0.3.6 ignores `MeshInstance.light_mat`, so the bubble applies world light through its tint instead.
+/// The formula is `lightmap.fsh` of Minecraft 26.4.1 at the default brightness setting, without light flicker.
+pub fn bubble_light_rgb(dim: i32, block: u8, sky: u8, day_time: i64, rain: f32, thunder: f32) -> u32 {
+    let night: f64 = sky_night_share(day_time)
+    let sky_factor: f64 = 1.0f64 - 0.76f64 * night
+    // Red and green of the sky color fade from 1 to 0x7A by night, blue stays 1.
+    let night_rg: f64 = 122.0f64 / 255.0f64
+    let sky_rg: f64 = 1.0f64 - (1.0f64 - night_rg) * night
+    let storm: f64 = std.f64.clamp(thunder.to_f64(), 0.0f64, 1.0f64)
+    let wet: f64 = std.f64.clamp(rain.to_f64() - storm, 0.0f64, 1.0f64) * 0.3125f64
+    sky_factor += (0.24f64 - sky_factor) * wet
+    sky_rg += (night_rg - sky_rg) * wet
+    sky_factor += (0.24f64 - sky_factor) * storm * 0.52734375f64
+    sky_rg += (night_rg - sky_rg) * storm * 0.52734375f64
+    let ambient: [f64; 3] = [10.0f64, 10.0f64, 10.0f64]
+    if dim == -1i32 {
+        ambient = [48.0f64, 40.0f64, 33.0f64]
+        sky_factor = 0.0f64
+    } else if dim == 1i32 {
+        ambient = [63.0f64, 71.0f64, 63.0f64]
+        sky_factor = 0.0f64
+    }
+    let sky_b: f64 = light_curve(sky) * sky_factor
+    let blk_b: f64 = light_curve(block) * 1.4f64
+    let level: f64 = std.num.min(block, 15u8).to_f64() / 15.0f64
+    let white: f64 = 0.9f64 * (2.0f64 * level - 1.0f64) * (2.0f64 * level - 1.0f64)
+    let block_tint: [f64; 3] = [1.0f64, 216.0f64 / 255.0f64, 140.0f64 / 255.0f64]
+    let sky_tint: [f64; 3] = [sky_rg, sky_rg, 1.0f64]
+    let rgb: [f64; 3] = [0.0f64; 3]
+    let peak: f64 = 0.0f64
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let blk: f64 = (block_tint[c] + (1.0f64 - block_tint[c]) * white) * blk_b
+        rgb[c] = std.f64.clamp(ambient[c] / 255.0f64 + sky_tint[c] * sky_b + blk, 0.0f64, 1.0f64)
+        if rgb[c] > peak {
+            peak = rgb[c]
+        }
+        c += 1u64
+    }
+    // Brightness curve of the video settings at its default of 0.5.
+    let inv: f64 = 1.0f64 - peak
+    let gain: f64 = 0.5f64 + 0.5f64 * (1.0f64 - inv * inv * inv * inv) / peak
+    let out: u32 = 0u32
+    c = 0u64
+    while c < 3u64 {
+        let v: f64 = std.f64.clamp(rgb[c] * gain, 0.0f64, 1.0f64)
+        out = (out << 8u32) | (v * 255.0f64 + 0.5f64).to_u32()
+        c += 1u64
+    }
+    out
+}
+
+priv fn put_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Returns a unit quad in the XY plane as four 32-byte `Vertex32` records, top left first and counterclockwise.
+/// `v = 0` is the top edge, because the first texture row is the top row of the text.
+pub fn bubble_quad_verts() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(128u64)
+    let k: u32 = 0u32
+    while k < 4u32 {
+        let right: bool = k == 2u32 || k == 3u32
+        let bottom: bool = k == 1u32 || k == 2u32
+        put_u32_le(mut out, (if right { 0.5f32 } else { -0.5f32 }).to_bits())
+        put_u32_le(mut out, (if bottom { -0.5f32 } else { 0.5f32 }).to_bits())
+        put_u32_le(mut out, 0u32)
+        // Octahedral normal (0, 0) is +Z. The tangent is unused.
+        put_u32_le(mut out, 0u32)
+        put_u32_le(mut out, 0u32)
+        put_u32_le(mut out, (if right { 0xFFFFu32 } else { 0u32 }) | (if bottom { 0xFFFF0000u32 } else { 0u32 }))
+        // Rigid vertex: bone 0 with full weight.
+        put_u32_le(mut out, 0u32)
+        put_u32_le(mut out, 0xFFu32)
+        k += 1u32
+    }
+    out
+}
+
+// Uploads the quad once, and the text texture once per style. A refused upload is not retried until the style changes.
+priv fn bubble_ensure_gpu(mut b: BeeBubble, style: str) needs { marrow.Gpu } {
+    if b.rendered_style == style {
         return
     }
-    let last_idx: u64 = lines.len() - 1u64
-    let cand: str = lines[last_idx].clone()
-    cand.push(" ")
-    cand.push(word)
-    if bubble_measure(cand) <= BUBBLE_WRAP_WIDTH_PX {
-        lines.items.set(last_idx, move cand)
-    } else {
-        lines.push(word.clone())
+    if b.mesh_id == 0u32 {
+        // Both windings, because the v32 pipeline culls back faces. Exactly one of them is ever drawn.
+        let indices: [u32; 12] = [
+            0u32, 1u32, 2u32, 0u32, 2u32, 3u32,
+            0u32, 2u32, 1u32, 0u32, 3u32, 2u32,
+        ]
+        let hash: u64 = prim.id_hash_full("beeings:bubble/${b.bee_id.bits}")
+        b.mesh_id = marrow.Gpu.mesh_upload_v32(hash, bubble_quad_verts().view_of(), indices, 0u32)
+    }
+    if b.tex_id != 0u32 {
+        let _old: bool = marrow.Gpu.tex_destroy(b.tex_id)
+        b.tex_id = 0u32
+    }
+    let plate: bool = std.text.eq_ignore_ascii_case(style, BUBBLE_STYLE_PLATE)
+    let lines: Vec<str> = font_wrap_lines(
+        bubble_display_text(b.text, b.mood),
+        BUBBLE_WRAP_WIDTH_PX,
+        BUBBLE_MAX_LINES,
+    )
+    let fore: u32 = mood_rgba(b.mood, b.intensity, 255u8)
+    let back: u32 = if plate { BUBBLE_PLATE_RGBA } else { mood_outline_rgba(b.mood, b.intensity, 255u8) }
+    let img: BubbleImage = bubble_rasterize(lines, fore, back, plate)
+    // Flags 0 selects nearest filtering, which keeps the pixels crisp.
+    b.tex_id = marrow.Gpu.texture_upload_rgba8(img.width, img.height, img.rgba.view_of(), 0u32)
+    b.tex_w = img.width
+    b.tex_h = img.height
+    b.rendered_style = style.clone()
+    if b.mesh_id == 0u32 || b.tex_id == 0u32 || !marrow.Gpu.mesh_set_texture(b.mesh_id, b.tex_id) {
+        bubble_free_gpu(mut b)
+        b.rendered_style = style.clone()
     }
 }
 
-/// Splits display text into at most three wrapped lines of at most 125 logical pixels.
-pub fn bubble_wrap_lines(text: str) -> Vec<str> needs { marrow.Ui } {
-    let lines: Vec<str> = Vec.new<str>()
-    if text.is_empty() {
-        lines.push("")
-        return lines
-    }
-    if bubble_measure(text) <= BUBBLE_WRAP_WIDTH_PX {
-        lines.push(text.clone())
-        return lines
-    }
-    let words: Vec<str> = text.split(" ")
-    let w: u64 = 0u64
-    while w < words.len() {
-        let word: str = words[w].clone()
-        if word.is_empty() {
-            w += 1u64
-            continue
-        }
-        if bubble_measure(word) > BUBBLE_WRAP_WIDTH_PX {
-            let chunk: str = ""
-            let i: u64 = 0u64
-            while i < word.len() {
-                let d: std.text.Decoded = std.text.decode_char(word, i)
-                let cand: str = chunk.clone()
-                std.text.push_scalar(mut cand, d.c)
-                if !chunk.is_empty() && bubble_measure(cand) > BUBBLE_WRAP_WIDTH_PX {
-                    bubble_push_wrapped(mut lines, chunk)
-                    chunk = ""
-                    std.text.push_scalar(mut chunk, d.c)
-                } else {
-                    std.text.push_scalar(mut chunk, d.c)
-                }
-                i += d.len
-            }
-            if !chunk.is_empty() {
-                bubble_push_wrapped(mut lines, chunk)
-            }
-        } else {
-            bubble_push_wrapped(mut lines, word)
-        }
-        if lines.len() > BUBBLE_MAX_LINES {
-            break
-        }
-        w += 1u64
-    }
-    if lines.len() > BUBBLE_MAX_LINES {
-        while lines.len() > BUBBLE_MAX_LINES {
-            let _drop: str = try {
-                lines.pop()?
-            } catch {
-                std.NotFound { .. } => break,
-            }
-        }
-        let last_idx: u64 = BUBBLE_MAX_LINES - 1u64
-        let last: str = lines[last_idx].clone()
-        last.push("\u{2026}")
-        lines.items.set(last_idx, move last)
-    }
-    if lines.len() == 0u64 {
-        lines.push("")
-    }
-    lines
+// One bubble ready to draw, with its squared distance to the camera.
+priv struct BubbleDraw {
+    priv dist2: f64
+    priv mesh_id: u32
+    priv inst: marrow.MeshInstance
 }
 
-priv fn bubble_plate_style(bg: u32) -> marrow.SurfaceStyle {
-    marrow.SurfaceStyle {
-        mode: marrow.SURF_SOLID_RECT
-        rgba0: bg
-        rgba1: bg
-        radius_px: 0u8
-        border_half_px: 0u8
-        uv: (0u16, 0u16, 0u16, 0u16)
-        aux: (0u8, 0u8, 0u8, 0u8)
-        flags: 0u8
-    }
-}
-
-/// Renders all active bubbles through `marrow.Ui`, updating bee positions from `WorldRead`.
+/// Draws all visible bubbles as camera-facing textured quads in the world, far to near.
+/// Call it every frame from the `.WorldRenderInstanced` hook.
 pub fn bubbles_render(
     mut bubbles: Vec<BeeBubble>,
-    cfg: BeeingsConfig,
+    style: str,
+    radius: f64,
     now_ns: u64,
-) needs { marrow.Ui, marrow.Gpu, marrow.WorldRead } {
-    if bubbles.len() == 0u64 {
+) needs { marrow.Gpu, marrow.WorldRead } {
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if !std.f32.is_finite(cam.yaw) || !std.f32.is_finite(cam.pitch) {
         return
     }
-    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
-    let vp: (f32, f32) = marrow.Ui.viewport()
-    let vw: f32 = vp.0
-    let vh: f32 = vp.1
-    let layout_index: u64 = 0u64
-    let plate_mode: bool = std.text.eq_ignore_ascii_case(cfg.bubble_style, BUBBLE_STYLE_PLATE)
-    let line_h: f32 = {
-        let lh_raw: f32 = marrow.Ui.line_height(0u8, 1.0f32)
-        if std.f32.is_finite(lh_raw) && lh_raw > 0.0f32 {
-            lh_raw
-        } else {
-            9.0f32
-        }
-    }
+    let eye: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
+    let quat: [f32; 4] = bubble_billboard_quat(cam.yaw, cam.pitch)
+    let partial: f64 = std.f64.clamp(cam.partial_tick.to_f64(), 0.0f64, 1.0f64)
+    let world: marrow.WorldInfo = marrow.WorldRead.world_info(cam.dim) ?? marrow.world_info_empty()
+    let plate: bool = std.text.eq_ignore_ascii_case(style, BUBBLE_STYLE_PLATE)
+    let draws: Vec<BubbleDraw> = Vec.with_capacity<BubbleDraw>(bubbles.len())
     let i: u64 = 0u64
     while i < bubbles.len() {
-        if bubble_is_expired(bubbles[i], now_ns) {
-            i += 1u64
-            continue
-        }
-        let info_opt: Option<marrow.EntityInfo> = marrow.WorldRead.entity_get(bubbles[i].bee_id)
-        let .Some(info) = info_opt else {
-            i += 1u64
-            continue
-        }
-        bubbles[i].last_world_x = info.pos.x
-        bubbles[i].last_world_y = info.pos.y
-        bubbles[i].last_world_z = info.pos.z
-        bubbles[i].dim = info.dim
-        if bubbles[i].dim != cam.dim {
-            i += 1u64
-            continue
-        }
-        let opacity: f32 = bubble_opacity(bubbles[i], now_ns)
-        let alpha: u8 = bubble_alpha(bubbles[i], now_ns)
-        if alpha < BUBBLE_MIN_ALPHA {
-            i += 1u64
-            continue
-        }
-        let world_pos: marrow.Vec3d = marrow.Vec3d {
-            x: bubbles[i].last_world_x
-            y: bubbles[i].last_world_y + BUBBLE_HEAD_OFFSET
-            z: bubbles[i].last_world_z
-        }
-        let dx: f64 = world_pos.x - cam.x
-        let dy: f64 = world_pos.y - cam.y
-        let dz: f64 = world_pos.z - cam.z
-        let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-        if dist > 0.001f64 {
-            let inv_dist: f64 = 1.0f64 / dist
-            let origin: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
-            let dir: marrow.Vec3d = marrow.Vec3d {
-                x: dx * inv_dist
-                y: dy * inv_dist
-                z: dz * inv_dist
-            }
-            let hit_opt: Option<marrow.BlockHit> = marrow.WorldRead.raycast(
-                cam.dim,
-                origin,
-                dir,
-                dist.to_f32(),
-            )
-            if hit_opt is .Some(hit) {
-                if hit.dist.to_f64() < dist - 0.3f64 {
-                    i += 1u64
-                    continue
-                }
-            }
-        }
-        let proj_opt: Option<(f32, f32)> = bubble_project(cam, vw, vh, cfg.camera_fov_deg, world_pos)
-        let .Some(screen) = proj_opt else {
-            i += 1u64
-            continue
-        }
-        let mood: Mood = bubbles[i].mood
-        let text_raw: str = bubbles[i].text.clone()
-        let display: str = bubble_display_text(text_raw, mood)
-        let lines: Vec<str> = bubble_wrap_lines(display)
-        let max_w: f32 = 0.0f32
-        let li: u64 = 0u64
-        while li < lines.len() {
-            let lw: f32 = bubble_measure(lines[li])
-            if lw > max_w {
-                max_w = lw
-            }
-            li += 1u64
-        }
-        let total_h: f32 = lines.len().to_f32() * line_h
-        let top_y: f32 = screen.1 - total_h * 0.5f32
-        let foreground: u32 = mood_rgba(mood, alpha)
-        let outline_rgba: u32 = mood_outline_rgba(mood, alpha)
-        if plate_mode {
-            let plate_alpha_raw: f32 = 155.0f32 * opacity
-            let plate_alpha: u32 = if plate_alpha_raw <= 0.0f32 {
-                0u32
-            } else {
-                (plate_alpha_raw + 0.5f32).to_u32()
-            };
-            let bg: u32 = (plate_alpha << 24u32) | BUBBLE_PLATE_RGB
-            let plate_r: marrow.Rect = marrow.rect(
-                screen.0 - max_w * 0.5f32 - 3.0f32,
-                top_y - 2.0f32,
-                max_w + 6.0f32,
-                total_h + 4.0f32,
-            )
-            marrow.Ui.surface(plate_r, bubble_plate_style(bg))
-            let region_id: str = "beeings.bubble.${layout_index}"
-            marrow.Ui.r#region(region_id, plate_r, false)
-        }
-        let li2: u64 = 0u64
-        while li2 < lines.len() {
-            let line: str = lines[li2].clone()
-            let lw: f32 = bubble_measure(line)
-            let lx: f32 = screen.0 - lw * 0.5f32
-            let ly: f32 = top_y + li2.to_f32() * line_h
-            if !plate_mode {
-                let ol0: str = "beeings.bubble.${layout_index}.ol0"
-                let ol1: str = "beeings.bubble.${layout_index}.ol1"
-                let ol2: str = "beeings.bubble.${layout_index}.ol2"
-                let ol3: str = "beeings.bubble.${layout_index}.ol3"
-                marrow.Ui.glyph_run(ol0, line, lx - 1.0f32, ly, 0u8, 1.0f32, outline_rgba, marrow.GLYPH_FLAG_NO_NODE)
-                marrow.Ui.glyph_run(ol1, line, lx + 1.0f32, ly, 0u8, 1.0f32, outline_rgba, marrow.GLYPH_FLAG_NO_NODE)
-                marrow.Ui.glyph_run(ol2, line, lx, ly - 1.0f32, 0u8, 1.0f32, outline_rgba, marrow.GLYPH_FLAG_NO_NODE)
-                marrow.Ui.glyph_run(ol3, line, lx, ly + 1.0f32, 0u8, 1.0f32, outline_rgba, marrow.GLYPH_FLAG_NO_NODE)
-            }
-            let main_id: str = "beeings.bubble.${layout_index}.line${li2}"
-            marrow.Ui.glyph_run(
-                main_id,
-                line,
-                lx,
-                ly,
-                0u8,
-                1.0f32,
-                foreground,
-                marrow.GLYPH_FLAG_NO_NODE,
-            )
-            li2 += 1u64
-        }
-        layout_index += 1u64
+        let idx: u64 = i
         i += 1u64
+        let alpha: u8 = bubble_alpha(bubbles[idx], now_ns)
+        if alpha < BUBBLE_MIN_ALPHA {
+            continue
+        }
+        let info_opt: Option<marrow.EntityInfo> = marrow.WorldRead.entity_get(bubbles[idx].bee_id)
+        let .Some(info) = info_opt else { continue }
+        if info.dim != cam.dim || (info.flags & marrow.ENTITY_FLAG_INVISIBLE) != 0u32 {
+            continue
+        }
+        if !bubbles[idx].tracked {
+            bubbles[idx].pos = info.pos
+            bubbles[idx].prev_pos = info.pos
+            bubbles[idx].tracked = true
+        }
+        let feet: marrow.Vec3d = vec3d_lerp(bubbles[idx].prev_pos, bubbles[idx].pos, partial)
+        if vec3d_dist2(feet, eye) > radius * radius {
+            continue
+        }
+        bubble_ensure_gpu(mut bubbles[idx], style)
+        if bubbles[idx].tex_id == 0u32 {
+            continue
+        }
+        let box_h: f64 = info.bb_max.y - info.bb_min.y
+        let height: f64 = if std.f64.is_finite(box_h) && box_h > 0.0f64 { box_h } else { BUBBLE_FALLBACK_BEE_HEIGHT }
+        let anchor: marrow.Vec3d = marrow.Vec3d { x: feet.x, y: feet.y + height + BUBBLE_GAP, z: feet.z }
+        let scale_x: f32 = bubbles[idx].tex_w.to_f32() * BUBBLE_PIXEL_BLOCKS
+        let scale_y: f32 = bubbles[idx].tex_h.to_f32() * BUBBLE_PIXEL_BLOCKS
+        let center: [f32; 3] = bubble_quad_center(cam, anchor, scale_y)
+        let light: (u8, u8) = marrow.WorldRead.light_at(
+            cam.dim,
+            std.f64.floor(feet.x).to_i32(),
+            std.f64.floor(feet.y + height * 0.5f64).to_i32(),
+            std.f64.floor(feet.z).to_i32(),
+        )
+        let block: u8 = if plate { light.0 } else { std.num.max(light.0, BUBBLE_OUTLINE_MIN_LIGHT) }
+        let tint: u32 = bubble_light_rgb(cam.dim, block, light.1, world.day_time, world.rain, world.thunder)
+        let inst: marrow.MeshInstance = marrow.MeshInstance.identity()
+        inst.rel_pos_sx = [center[0u64], center[1u64], center[2u64], scale_x]
+        inst.quat = quat
+        inst.scale_yz = [scale_y, 1.0f32]
+        inst.rgba_le = marrow.pack_rgba_le((tint << 8u32) | alpha.to_u32())
+        inst.meta = [0u16, 0u16, BUBBLE_MESH_TRANSLUCENT | marrow.MESH_FLAG_UNSHADED, 0u16]
+        let draw: BubbleDraw = BubbleDraw {
+            dist2: vec3d_dist2(anchor, eye)
+            mesh_id: bubbles[idx].mesh_id
+            inst: inst
+        }
+        draws.push(move draw)
+    }
+    // Translucent quads write no depth, so the far ones have to go first.
+    let drawn: u64 = 0u64
+    while drawn < draws.len() {
+        let far: u64 = 0u64
+        let k: u64 = 1u64
+        while k < draws.len() {
+            if draws[k].dist2 > draws[far].dist2 {
+                far = k
+            }
+            k += 1u64
+        }
+        let one: [marrow.MeshInstance; 1] = [draws[far].inst]
+        marrow.Gpu.mesh_draw_instanced(draws[far].mesh_id, one)
+        draws[far].dist2 = -1.0f64
+        drawn += 1u64
     }
 }

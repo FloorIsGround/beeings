@@ -30,7 +30,6 @@ priv const CFG_KEY_MAX_REPLIES_PER_SECOND: str = "beeings.max_replies_per_second
 priv const CFG_KEY_MAX_BUBBLES_PER_PLAYER: str = "beeings.max_bubbles_per_player"
 priv const CFG_KEY_MOOD_SPREAD_CHANCE: str = "beeings.mood_spread_chance"
 priv const CFG_KEY_MODEL: str = "beeings.model"
-priv const CFG_KEY_CAMERA_FOV_DEG: str = "beeings.camera_fov_deg"
 
 /// Beeings configuration matching the Java config schema, including the Marrow camera FOV fallback.
 pub struct BeeingsConfig {
@@ -64,8 +63,6 @@ pub struct BeeingsConfig {
     pub mood_spread_chance: f64
     /// Model selector: `12m`, `1m`, or `stub`.
     pub model: str
-    /// Camera vertical FOV fallback in degrees (30..110).
-    pub camera_fov_deg: f32
 }
 
 /// Returns the exact Java default configuration.
@@ -86,7 +83,6 @@ pub fn config_default() -> BeeingsConfig {
         max_bubbles_per_player: 3u32
         mood_spread_chance: 0.2f64
         model: MODEL_12M
-        camera_fov_deg: 70.0f32
     }
 }
 
@@ -111,13 +107,6 @@ priv fn clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
     } else {
         value
     }
-}
-
-priv fn clamp_finite_f32(value: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if !std.f32.is_finite(value) {
-        return fallback
-    }
-    clamp_f32(value, lo, hi)
 }
 
 priv fn clamp_u32(value: u32, lo: u32, hi: u32) -> u32 {
@@ -163,7 +152,6 @@ pub fn config_clamp(cfg: BeeingsConfig) -> BeeingsConfig {
         max_bubbles_per_player: clamp_u32(cfg.max_bubbles_per_player, 1u32, 64u32)
         mood_spread_chance: clamp_finite_f64(cfg.mood_spread_chance, 0.0f64, 1.0f64, 0.2f64)
         model: cfg.model.clone()
-        camera_fov_deg: clamp_finite_f32(cfg.camera_fov_deg, 30.0f32, 110.0f32, 70.0f32)
     }
 }
 
@@ -542,11 +530,6 @@ pub fn config_from_json(json_text: str) -> BeeingsConfig {
                 if v_opt is .Some(v) {
                     cfg.model = v
                 }
-            } else if key == "cameraFovDeg" || key == "camera_fov_deg" {
-                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
-                if v_opt is .Some(v) {
-                    cfg.camera_fov_deg = v.to_f32()
-                }
             } else {
                 let _: bool = json_skip_value(json_text, mut i)
             }
@@ -694,15 +677,6 @@ pub fn config_load_marrow() -> BeeingsConfig needs { marrow.Save } {
             def.mood_spread_chance,
         )
         model: parse_str_text(marrow.Save.cfg_get(CFG_KEY_MODEL, ""), def.model)
-        camera_fov_deg: clamp_finite_f32(
-            parse_f64_text(
-                marrow.Save.cfg_get(CFG_KEY_CAMERA_FOV_DEG, ""),
-                def.camera_fov_deg.to_f64(),
-            ).to_f32(),
-            30.0f32,
-            110.0f32,
-            70.0f32,
-        )
     }
     config_clamp(cfg)
 }
@@ -733,5 +707,4 @@ pub fn config_save_marrow(cfg: BeeingsConfig) needs { marrow.Save } {
     marrow.Save.cfg_set(CFG_KEY_MAX_BUBBLES_PER_PLAYER, "${c.max_bubbles_per_player}")
     marrow.Save.cfg_set(CFG_KEY_MOOD_SPREAD_CHANCE, "${c.mood_spread_chance}")
     marrow.Save.cfg_set(CFG_KEY_MODEL, c.model)
-    marrow.Save.cfg_set(CFG_KEY_CAMERA_FOV_DEG, "${c.camera_fov_deg}")
 }

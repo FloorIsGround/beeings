@@ -1,0 +1,287 @@
+namespace beeings
+
+// Tests for the bubble palette, font, rasterizer, billboard math, and light tint.
+
+priv fn bt_near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn bt_px(img: BubbleImage, x: u32, y: u32) -> u32 {
+    let o: u64 = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    (img.rgba[o].to_u32() << 24u32) | (img.rgba[o + 1u64].to_u32() << 16u32)
+        | (img.rgba[o + 2u64].to_u32() << 8u32) | img.rgba[o + 3u64].to_u32()
+}
+
+priv fn bt_ink(cp: u32, col: i64, row: i64) -> bool {
+    if col < 0i64 || row < 0i64 || col > 7i64 || row > 7i64 {
+        return false
+    }
+    ((font_glyph_row(cp, row.to_u64()).to_u32() >> col.to_u32()) & 1u32) != 0u32
+}
+
+priv fn bt_near_ink(cp: u32, col: i64, row: i64) -> bool {
+    let dy: i64 = -1i64
+    while dy <= 1i64 {
+        let dx: i64 = -1i64
+        while dx <= 1i64 {
+            if bt_ink(cp, col + dx, row + dy) {
+                return true
+            }
+            dx += 1i64
+        }
+        dy += 1i64
+    }
+    false
+}
+
+test "bubble_palette_matches_java_and_packs_rrggbbaa" {
+    let moods: [Mood; 10] = [
+        Mood.Happy, Mood.Angry, Mood.Sad, Mood.Loving, Mood.Curious,
+        Mood.Confused, Mood.Scared, Mood.Sleepy, Mood.Neutral, Mood.Playful,
+    ]
+    let high: [u32; 10] = [
+        0xFFDB73u32, 0xFF8E80u32, 0x8FCBFFu32, 0xFF8FC7u32, 0x8AE3C9u32,
+        0x8AE3C9u32, 0xD4A6FFu32, 0xABB5FFu32, 0xFFFFFFu32, 0xFFFFFFu32,
+    ]
+    let low: [u32; 10] = [
+        0xFFEBB0u32, 0xFFAA85u32, 0xBFDEFAu32, 0xFFC4E1u32, 0xC3EDDFu32,
+        0xC3EDDFu32, 0xE5D3FBu32, 0xCFD4F6u32, 0xFFFFFFu32, 0xFFFFFFu32,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert mood_rgb(moods[i], Intensity.High) == high[i]
+        assert mood_rgb(moods[i], Intensity.Low) == low[i]
+        assert mood_rgb(moods[i], Intensity.Medium) == low[i]
+        i += 1u64
+    }
+    // Loving pink has to stay pink: the old 0xAARRGGBB packing showed it as translucent orange.
+    assert mood_rgba(Mood.Loving, Intensity.High, 255u8) == 0xFF8FC7FFu32
+    assert mood_rgba(Mood.Loving, Intensity.Low, 128u8) == 0xFFC4E180u32
+    assert mood_outline_rgba(Mood.Loving, Intensity.High, 255u8) == 0x4C2A3BFFu32
+    assert mood_outline_rgba(Mood.Happy, Intensity.Low, 255u8) == 0x4C4634FFu32
+    assert mood_outline_rgba(Mood.Neutral, Intensity.High, 0u8) == 0x4C4C4C00u32
+    assert marrow.pack_rgba_le(mood_rgba(Mood.Loving, Intensity.High, 255u8)) == 0xFFC78FFFu32
+}
+
+test "bubble_font_metrics_and_mood_glyphs" {
+    assert font_advance(0x20u32) == 4u32
+    assert font_advance('i') == 2u32 && font_advance('!') == 2u32 && font_advance('.') == 2u32
+    assert font_advance('l') == 3u32
+    assert font_advance('b') == 6u32 && font_advance('u') == 6u32
+    assert font_advance('z') == 6u32 && font_advance('m') == 6u32
+    assert font_advance('~') == 7u32
+    assert font_advance(0x266Au32) == 6u32 && font_advance(0x2665u32) == 6u32 && font_advance(0x2026u32) == 8u32
+    let cp: u32 = 0x21u32
+    while cp <= 0x7Eu32 {
+        assert font_has_glyph(cp)
+        assert font_advance(cp) >= 2u32 && font_advance(cp) <= 7u32
+        cp += 1u32
+    }
+    // Mood glyphs are drawn with their own shapes, never as a question mark or a missing glyph box.
+    let special: [u32; 3] = [0x266Au32, 0x2665u32, 0x2026u32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert font_has_glyph(special[i])
+        assert font_glyph_index(special[i]) != font_glyph_index('?')
+        i += 1u64
+    }
+    let heart: [u8; 8] = [0x00u8, 0x0Au8, 0x1Fu8, 0x1Fu8, 0x1Fu8, 0x0Eu8, 0x04u8, 0x00u8]
+    let row: u64 = 0u64
+    while row < 8u64 {
+        assert font_glyph_row(0x2665u32, row) == heart[row]
+        row += 1u64
+    }
+    assert !font_has_glyph(0x1F41Du32) && font_advance(0x1F41Du32) == 6u32
+    assert font_text_width("\u{266A} buzz") == 34u32
+}
+
+test "bubble_wrap_matches_vanilla_splitter" {
+    let one: Vec<str> = font_wrap_lines("\u{2665} mmm~ bzz~", 125u32, 3u64)
+    assert one.len() == 1u64 && one[0u64] == "\u{2665} mmm~ bzz~"
+    // Exactly 125 px still fits, one glyph more does not: 20 * 6 + 5 and a break inside the word.
+    let fit: str = "bbbbbbbbbbbbbbbbbbbbk"
+    assert font_text_width(fit) == 125u32
+    assert font_wrap_lines(fit, 125u32, 3u64).len() == 1u64
+    let over: Vec<str> = font_wrap_lines("bbbbbbbbbbbbbbbbbbbbbb", 125u32, 3u64)
+    assert over.len() == 2u64 && over[0u64] == "bbbbbbbbbbbbbbbbbbbb" && over[1u64] == "bb"
+    // Breaks at the last space and drops only that space.
+    let words: Vec<str> = font_wrap_lines("buzz buzz buzz buzz buzz buzz", 125u32, 3u64)
+    assert words.len() == 2u64 && words[0u64] == "buzz buzz buzz buzz" && words[1u64] == "buzz buzz"
+    let long: str = ""
+    let i: u64 = 0u64
+    while i < 20u64 {
+        long.push("buzz ")
+        i += 1u64
+    }
+    let cut: Vec<str> = font_wrap_lines(long, 125u32, 3u64)
+    assert cut.len() == 3u64 && cut[2u64] == "buzz buzz buzz buzz\u{2026}"
+    assert font_wrap_lines("", 125u32, 3u64).len() == 1u64
+}
+
+test "bubble_raster_outline_paints_exactly_the_eight_neighbors" {
+    let fore: u32 = mood_rgba(Mood.Loving, Intensity.High, 255u8)
+    let back: u32 = mood_outline_rgba(Mood.Loving, Intensity.High, 255u8)
+    let glyphs: [u32; 5] = [0x266Au32, 0x2665u32, 0x2026u32, 0x67u32, 0x40u32]
+    let g: u64 = 0u64
+    while g < 5u64 {
+        let text: str = ""
+        std.text.push_scalar(mut text, glyphs[g])
+        let lines: Vec<str> = Vec.new<str>()
+        lines.push(text)
+        let img: BubbleImage = bubble_rasterize(lines, fore, back, false)
+        assert img.width == font_advance(glyphs[g]) + 1u32 && img.height == 11u32
+        assert img.rgba.len() == img.width.to_u64() * img.height.to_u64() * 4u64
+        let inked: u32 = 0u32
+        let y: u32 = 0u32
+        while y < img.height {
+            let x: u32 = 0u32
+            while x < img.width {
+                let col: i64 = x.to_i64() - 1i64
+                let row: i64 = y.to_i64() - 1i64
+                let want: u32 = if bt_ink(glyphs[g], col, row) {
+                    inked += 1u32
+                    fore
+                } else if bt_near_ink(glyphs[g], col, row) {
+                    back
+                } else {
+                    0u32
+                }
+                assert bt_px(img, x, y) == want
+                x += 1u32
+            }
+            y += 1u32
+        }
+        assert inked > 0u32
+        g += 1u64
+    }
+}
+
+test "bubble_raster_plate_and_line_layout" {
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("bbb")
+    lines.push("b")
+    let img: BubbleImage = bubble_rasterize(lines, 0xFFFFFFFFu32, BUBBLE_PLATE_RGBA, true)
+    assert img.width == 21u32 && img.height == 22u32
+    // Rows run from top to bottom and columns from left to right: 'b' has its stem on the left, at the top.
+    assert bt_px(img, 2u32, 2u32) == 0xFFFFFFFFu32
+    assert bt_px(img, 3u32, 2u32) == 0x18130E9Bu32
+    // The second line is centered under the first, 10 px lower.
+    assert bt_px(img, 8u32, 12u32) == 0xFFFFFFFFu32
+    assert bt_px(img, 2u32, 12u32) == 0x18130E9Bu32
+    let i: u64 = 0u64
+    while i < img.rgba.len() {
+        assert img.rgba[i + 3u64] == 155u8 || img.rgba[i + 3u64] == 255u8
+        i += 4u64
+    }
+}
+
+// Expands a quaternion exactly like `mrhi_pack_instance_push` in the Marrow runtime. Element `c * 3 + r` is
+// row `r` of the image of local axis `c`.
+priv fn bt_axes(q: [f32; 4]) -> [f64; 9] {
+    let x: f64 = q[0u64].to_f64()
+    let y: f64 = q[1u64].to_f64()
+    let z: f64 = q[2u64].to_f64()
+    let w: f64 = q[3u64].to_f64()
+    [
+        1.0f64 - 2.0f64 * (y * y + z * z), 2.0f64 * (x * y + w * z), 2.0f64 * (x * z - w * y),
+        2.0f64 * (x * y - w * z), 1.0f64 - 2.0f64 * (x * x + z * z), 2.0f64 * (y * z + w * x),
+        2.0f64 * (x * z + w * y), 2.0f64 * (y * z - w * x), 1.0f64 - 2.0f64 * (x * x + y * y),
+    ]
+}
+
+test "bubble_billboard_faces_the_camera_at_every_angle" {
+    let yaws: [f32; 9] = [0.0f32, 45.0f32, 90.0f32, 179.9f32, 180.0f32, -90.0f32, -135.0f32, 317.25f32, 1234.5f32]
+    let pitches: [f32; 7] = [0.0f32, 30.0f32, -30.0f32, 89.0f32, -89.0f32, 90.0f32, -90.0f32]
+    let i: u64 = 0u64
+    while i < 63u64 {
+        let yaw_deg: f32 = yaws[i % 9u64]
+        let pitch_deg: f32 = pitches[i / 9u64]
+        let yaw: f64 = yaw_deg.to_f64() * 0.017453292519943295f64
+        let pitch: f64 = pitch_deg.to_f64() * 0.017453292519943295f64
+        let sy: f64 = std.f64.sin(yaw)
+        let cy: f64 = std.f64.cos(yaw)
+        let sp: f64 = std.f64.sin(pitch)
+        let cp: f64 = std.f64.cos(pitch)
+        let f: [f64; 3] = [-sy * cp, -sp, cy * cp]
+        let r: [f64; 3] = [-cy, 0.0f64, -sy]
+        let u: [f64; 3] = [
+            r[1u64] * f[2u64] - r[2u64] * f[1u64],
+            r[2u64] * f[0u64] - r[0u64] * f[2u64],
+            r[0u64] * f[1u64] - r[1u64] * f[0u64],
+        ]
+        assert u[1u64] >= -0.000001f64
+        let m: [f64; 9] = bt_axes(bubble_billboard_quat(yaw_deg, pitch_deg))
+        let k: u64 = 0u64
+        while k < 3u64 {
+            assert bt_near(m[k], r[k], 0.00001f64)
+            assert bt_near(m[3u64 + k], u[k], 0.00001f64)
+            assert bt_near(m[6u64 + k], -f[k], 0.00001f64)
+            k += 1u64
+        }
+        let det: f64 = m[0u64] * (m[4u64] * m[8u64] - m[5u64] * m[7u64])
+            - m[1u64] * (m[3u64] * m[8u64] - m[5u64] * m[6u64])
+            + m[2u64] * (m[3u64] * m[7u64] - m[4u64] * m[6u64])
+        assert bt_near(det, 1.0f64, 0.00001f64)
+        // The quad center sits up from the anchor by half its height and left by half a pixel.
+        let cam: marrow.CameraPose = marrow.CameraPose {
+            x: 100.0f64
+            y: 70.0f64
+            z: -50.0f64
+            yaw: yaw_deg
+            pitch: pitch_deg
+            partial_tick: 0.0f32
+            dim: 0i32
+            pad: 0u64
+        }
+        let c: [f32; 3] = bubble_quad_center(cam, marrow.Vec3d { x: 101.0f64, y: 72.0f64, z: -47.0f64 }, 0.5f32)
+        let base: [f64; 3] = [1.0f64, 2.0f64, 3.0f64]
+        k = 0u64
+        while k < 3u64 {
+            assert bt_near(c[k].to_f64(), base[k] + u[k] * 0.25f64 - r[k] * 0.0125f64, 0.00001f64)
+            k += 1u64
+        }
+        i += 1u64
+    }
+    // Looking toward +Z, +X is on the left of the screen.
+    assert bt_near(bt_axes(bubble_billboard_quat(0.0f32, 0.0f32))[0u64], -1.0f64, 0.00001f64)
+}
+
+test "bubble_quad_has_upright_uvs_and_both_windings" {
+    let v: Vec<u8> = bubble_quad_verts()
+    assert v.len() == 128u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let o: u64 = k * 32u64
+        // The sign bits of x and y pick the corner. Left is u = 0 and top is v = 0.
+        let left: bool = v[o + 3u64] >= 0x80u8
+        let bottom: bool = v[o + 7u64] >= 0x80u8
+        assert v[o + 20u64] == (if left { 0u8 } else { 255u8 }) && v[o + 21u64] == v[o + 20u64]
+        assert v[o + 22u64] == (if bottom { 255u8 } else { 0u8 }) && v[o + 23u64] == v[o + 22u64]
+        assert v[o + 28u64] == 255u8 && v[o + 29u64] == 0u8
+        k += 1u64
+    }
+}
+
+test "bubble_light_follows_the_vanilla_lightmap" {
+    // Open sky at noon is full bright, so daytime colors are exactly the Java palette.
+    assert bubble_light_rgb(0i32, 0u8, 15u8, 6000i64, 0.0f32, 0.0f32) == 0xFFFFFFu32
+    assert bubble_light_rgb(0i32, 9u8, 15u8, 6000i64, 0.0f32, 0.0f32) == 0xFFFFFFu32
+    assert bubble_light_rgb(0i32, 15u8, 0u8, 18000i64, 0.0f32, 0.0f32) == 0xFFFFFFu32
+    // An outlined bubble in a dark cave keeps block light 9: readable, warm, and not glowing.
+    let cave: u32 = bubble_light_rgb(0i32, 9u8, 0u8, 18000i64, 0.0f32, 0.0f32)
+    let red: u32 = cave >> 16u32
+    assert red > 130u32 && red < 200u32
+    assert red > ((cave >> 8u32) & 0xFFu32) && ((cave >> 8u32) & 0xFFu32) > (cave & 0xFFu32)
+    let dark: u32 = bubble_light_rgb(0i32, 0u8, 0u8, 18000i64, 0.0f32, 0.0f32)
+    assert (dark >> 16u32) < 40u32
+    // Night and storms darken the sky light, and the wrapped clock agrees with the first day.
+    let night: u32 = bubble_light_rgb(0i32, 0u8, 15u8, 18000i64, 0.0f32, 0.0f32)
+    assert (night & 0xFFu32) > (night >> 16u32) && (night >> 16u32) < 100u32
+    assert bubble_light_rgb(0i32, 0u8, 15u8, 18000i64 + 240000i64, 0.0f32, 0.0f32) == night
+    let rain: u32 = bubble_light_rgb(0i32, 0u8, 15u8, 6000i64, 1.0f32, 0.0f32)
+    let storm: u32 = bubble_light_rgb(0i32, 0u8, 15u8, 6000i64, 1.0f32, 1.0f32)
+    assert (storm >> 16u32) < (rain >> 16u32) && (rain >> 16u32) < 255u32
+    // The Nether and the End have ambient light but no sky light.
+    assert bubble_light_rgb(-1i32, 0u8, 15u8, 6000i64, 0.0f32, 0.0f32) == bubble_light_rgb(-1i32, 0u8, 0u8, 0i64, 0.0f32, 0.0f32)
+    assert (bubble_light_rgb(1i32, 0u8, 0u8, 0i64, 0.0f32, 0.0f32) >> 16u32) > (dark >> 16u32)
+}

@@ -131,7 +131,7 @@ test "reply_parse_truncates_at_word_boundaries_and_code_points" {
     assert reply_parse(sixty_one).text == expected3
 }
 
-test "reply_wire_names_colors_and_prefill" {
+test "reply_wire_names_and_prefill" {
     let moods: [Mood; 10] = [
         Mood.Neutral,
         Mood.Happy,
@@ -175,18 +175,6 @@ test "reply_wire_names_colors_and_prefill" {
     assert intensity_name(Intensity.Medium) == "medium"
     assert intensity_name(Intensity.High) == "high"
 
-    assert mood_rgb(Mood.Happy) == 0xFFDB73u32
-    assert mood_rgb(Mood.Angry) == 0xFF8E80u32
-    assert mood_rgb(Mood.Sad) == 0x8FCBFFu32
-    assert mood_rgb(Mood.Loving) == 0xFF8FC7u32
-    assert mood_rgb(Mood.Curious) == 0x8AE3C9u32
-    assert mood_rgb(Mood.Confused) == 0x8AE3C9u32
-    assert mood_rgb(Mood.Scared) == 0xD4A6FFu32
-    assert mood_rgb(Mood.Sleepy) == 0xABB5FFu32
-    assert mood_rgb(Mood.Neutral) == 0xFFFFFFu32
-    assert mood_rgba(Mood.Angry, 0x80u8) == ((0x80u32 << 24u32) | 0xFF8E80u32)
-    assert mood_outline_rgba(Mood.Angry, 0xFFu8) == ((0xFFu32 << 24u32) | 0x4C2A26u32)
-
     assert reply_prefill(Mood.Angry, Intensity.High) == "[angry:high] "
     assert reply_prefill(Mood.Happy, Intensity.Low) == "[happy:low] "
     assert reply_prefill(Mood.Sad, Intensity.Medium) == "[sad:medium] "
@@ -209,7 +197,6 @@ test "config_defaults_clamping_and_effective_rate" {
     assert d.max_bubbles_per_player == 3u32
     assert mind_test_close(d.mood_spread_chance, 0.2f64)
     assert d.model == MODEL_12M
-    assert d.camera_fov_deg == 70.0f32
 
     let c0: BeeingsConfig = config_default()
     c0.temperament = 5.0f64
@@ -222,7 +209,6 @@ test "config_defaults_clamping_and_effective_rate" {
     c0.max_replies_per_second = 900.0f64
     c0.max_bubbles_per_player = 999u32
     c0.mood_spread_chance = -1.0f64
-    c0.camera_fov_deg = 5.0f32
     let c: BeeingsConfig = config_clamp(c0)
     assert mind_test_close(c.temperament, 1.0f64)
     assert mind_test_close(c.radius, 64.0f64)
@@ -234,7 +220,6 @@ test "config_defaults_clamping_and_effective_rate" {
     assert mind_test_close(c.max_replies_per_second, 200.0f64)
     assert c.max_bubbles_per_player == 64u32
     assert mind_test_close(c.mood_spread_chance, 0.0f64)
-    assert c.camera_fov_deg == 30.0f32
 
     let c1: BeeingsConfig = config_default()
     c1.temperament = std.f64.NAN
@@ -247,7 +232,6 @@ test "config_defaults_clamping_and_effective_rate" {
     c1.max_replies_per_second = std.f64.NAN
     c1.max_bubbles_per_player = 0u32
     c1.mood_spread_chance = std.f64.NAN
-    c1.camera_fov_deg = std.f32.NAN
     let c2: BeeingsConfig = config_clamp(c1)
     assert mind_test_close(c2.temperament, 0.3f64)
     assert mind_test_close(c2.radius, 16.0f64)
@@ -259,11 +243,7 @@ test "config_defaults_clamping_and_effective_rate" {
     assert mind_test_close(c2.max_replies_per_second, 0.0f64)
     assert c2.max_bubbles_per_player == 1u32
     assert mind_test_close(c2.mood_spread_chance, 0.2f64)
-    assert c2.camera_fov_deg == 70.0f32
 
-    let fov_hi: BeeingsConfig = config_default()
-    fov_hi.camera_fov_deg = 1000.0f32
-    assert config_clamp(fov_hi).camera_fov_deg == 110.0f32
 
     assert mind_test_close(config_effective_rate(config_default()), 6.0f64)
     let m1: BeeingsConfig = config_default()
@@ -284,7 +264,7 @@ test "config_defaults_clamping_and_effective_rate" {
 }
 
 test "config_from_json_full_legacy_clamping_and_invalid_values" {
-    let json: str = "{\"enabled\":false,\"behaviours\":false,\"temperament\":0.75,\"radius\":12.5,\"cooldownSeconds\":2.0,\"maxConcurrent\":7,\"maxQueuedJobs\":5,\"bubbleDurationSeconds\":9.0,\"bubbleStyle\":\"plate\",\"hideBubblesWithHud\":true,\"playerRange\":40.0,\"ambientCooldownSeconds\":15.0,\"maxRepliesPerSecond\":3.5,\"maxBubblesPerPlayer\":8,\"moodSpreadChance\":0.4,\"model\":\"1m\",\"cameraFovDeg\":95.0}"
+    let json: str = "{\"enabled\":false,\"behaviours\":false,\"temperament\":0.75,\"radius\":12.5,\"cooldownSeconds\":2.0,\"maxConcurrent\":7,\"maxQueuedJobs\":5,\"bubbleDurationSeconds\":9.0,\"bubbleStyle\":\"plate\",\"hideBubblesWithHud\":true,\"playerRange\":40.0,\"ambientCooldownSeconds\":15.0,\"maxRepliesPerSecond\":3.5,\"maxBubblesPerPlayer\":8,\"moodSpreadChance\":0.4,\"model\":\"1m\"}"
     let cfg: BeeingsConfig = config_from_json(json)
     assert !cfg.enabled
     assert !cfg.behaviours
@@ -301,14 +281,12 @@ test "config_from_json_full_legacy_clamping_and_invalid_values" {
     assert cfg.max_bubbles_per_player == 8u32
     assert mind_test_close(cfg.mood_spread_chance, 0.4f64)
     assert cfg.model == MODEL_1M
-    assert cfg.camera_fov_deg == 95.0f32
 
-    let legacy_json: str = "{\"maxConcurrent\":9,\"radius\":999.0,\"maxBubblesPerPlayer\":0,\"cameraFovDeg\":500.0,\"unknown\":{\"nested\":[\"a\",\"b\"]},\"model\":\"stub\"}"
+    let legacy_json: str = "{\"maxConcurrent\":9,\"radius\":999.0,\"maxBubblesPerPlayer\":0,\"unknown\":{\"nested\":[\"a\",\"b\"]},\"model\":\"stub\"}"
     let legacy: BeeingsConfig = config_from_json(legacy_json)
     assert legacy.max_queued_jobs == 9u32
     assert mind_test_close(legacy.radius, 64.0f64)
     assert legacy.max_bubbles_per_player == 1u32
-    assert legacy.camera_fov_deg == 110.0f32
     assert legacy.model == MODEL_STUB
 
     let legacy_null_json: str = "{\"maxConcurrent\":4,\"maxQueuedJobs\":null}"
@@ -321,14 +299,13 @@ test "config_from_json_full_legacy_clamping_and_invalid_values" {
     assert high_limit.max_queued_jobs == 16u32
 
     let invalid: BeeingsConfig = config_from_json(
-        "{\"enabled\":\"nope\",\"radius\":\"wide\",\"model\":123,\"bubbleStyle\":false,\"cameraFovDeg\":1e999}",
+        "{\"enabled\":\"nope\",\"radius\":\"wide\",\"model\":123,\"bubbleStyle\":false}",
     )
     let defaults: BeeingsConfig = config_default()
     assert invalid.enabled == defaults.enabled
     assert mind_test_close(invalid.radius, defaults.radius)
     assert invalid.model == defaults.model
     assert invalid.bubble_style == defaults.bubble_style
-    assert invalid.camera_fov_deg == defaults.camera_fov_deg
 
     let malformed: BeeingsConfig = config_from_json("{not json")
     assert malformed.enabled == defaults.enabled
@@ -345,7 +322,6 @@ test "config_marrow_roundtrip_and_invalid_entries_simhost" {
         assert fresh.enabled
         assert fresh.max_queued_jobs == 2u32
         assert fresh.model == MODEL_12M
-        assert fresh.camera_fov_deg == 70.0f32
 
         let cfg: BeeingsConfig = config_default()
         cfg.enabled = false
@@ -363,7 +339,6 @@ test "config_marrow_roundtrip_and_invalid_entries_simhost" {
         cfg.max_bubbles_per_player = 7u32
         cfg.mood_spread_chance = 0.6f64
         cfg.model = MODEL_1M
-        cfg.camera_fov_deg = 90.0f32
         config_save_marrow(cfg)
         let loaded: BeeingsConfig = config_load_marrow()
         assert !loaded.enabled
@@ -381,16 +356,13 @@ test "config_marrow_roundtrip_and_invalid_entries_simhost" {
         assert loaded.max_bubbles_per_player == 7u32
         assert mind_test_close(loaded.mood_spread_chance, 0.6f64)
         assert loaded.model == MODEL_1M
-        assert loaded.camera_fov_deg == 90.0f32
 
         marrow.Save.cfg_set("beeings.radius", "not-a-number")
         marrow.Save.cfg_set("beeings.max_queued_jobs", "999")
-        marrow.Save.cfg_set("beeings.camera_fov_deg", "5")
         marrow.Save.cfg_set("beeings.model", "")
         let repaired: BeeingsConfig = config_load_marrow()
         assert mind_test_close(repaired.radius, 16.0f64)
         assert repaired.max_queued_jobs == 16u32
-        assert repaired.camera_fov_deg == 30.0f32
         assert repaired.model == MODEL_12M
     }
 }
