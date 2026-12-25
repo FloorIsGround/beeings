@@ -78,14 +78,15 @@ jobs:
           rm -rf "$B_DIR"
           mkdir -p "$B_DIR"
           tar -xzf "$DL/$B_ARC" -C "$B_DIR"
-          if [[ ! -x "$B_DIR/bin/blood" ]]; then
+          if [[ "$(find "$B_DIR" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]]; then
             SUB="$(find "$B_DIR" -mindepth 1 -maxdepth 1 -type d | head -n1)"
-            if [[ -n "$SUB" && -x "$SUB/bin/blood" ]]; then
+            if [[ -n "$SUB" && "$SUB" != "$B_DIR/bin" ]]; then
               mv "$SUB"/* "$B_DIR/"
               rmdir "$SUB"
             fi
           fi
-          chmod +x "$B_DIR/bin/blood"
+          BLOOD_BIN_FOUND="$(find "$B_DIR" -maxdepth 3 -type f -name blood | head -n1)"
+          chmod +x "$BLOOD_BIN_FOUND"
 
           # 2. Marrow CLI & SDK (SHA-256 verified)
           M_TAG="v${MARROW_VERSION}"
@@ -116,13 +117,16 @@ jobs:
           set -euo pipefail
           B_DIR="$HOME/.cache/beeings-marrow/blood-${BLOOD_VERSION}"
           M_DIR="$HOME/.cache/beeings-marrow/marrow-${MARROW_VERSION}"
+          BLOOD_BIN="$(find "$B_DIR" -maxdepth 3 -type f -name blood | head -n1)"
           MARROW_BIN="$(find "$M_DIR/cli" -type f -name marrow | head -n1)"
-          export BLOOD_BIN="$B_DIR/bin/blood"
+          export BLOOD_BIN
           export BLOOD_CC="$(command -v clang)"
           export MARROW_BIN
           export MARROW_SDK="$M_DIR/sdk"
           if [[ -d "$B_DIR/share/blood/std-store" ]]; then
             export BLOOD_STD_STORE="$B_DIR/share/blood/std-store"
+          elif [[ -d "$B_DIR/std-store" ]]; then
+            export BLOOD_STD_STORE="$B_DIR/std-store"
           fi
 
           "$BLOOD_BIN" --version
