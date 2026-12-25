@@ -1,0 +1,1194 @@
+namespace beeings
+
+/// Ticks between two looks around by the same player.
+pub const REACT_SWEEP_TICKS: i64 = 10i64
+
+/// Ticks after which an observation, or the reply to it, is old news.
+pub const REACT_EVENT_LIFETIME: i64 = 180i64
+
+/// Ticks a bee stays angry after it was hurt or its hive was robbed or broken.
+pub const REACT_ANGER_TICKS: i64 = 500i64
+
+/// Bees that notice one hurt bee, block, or harvest.
+pub const REACT_BEES_PER_EVENT: u64 = 4u64
+
+/// Distance in blocks within which a creature counts as near a bee.
+pub const REACT_CREATURE_RANGE: f64 = 6.0f64
+
+/// Distance in blocks within which a bee notices a flower in a player's hand.
+pub const REACT_FLOWER_RANGE: f64 = 5.0f64
+
+priv const REACT_ACTIVE_TICKS: i64 = 20i64
+priv const REACT_CROWD_RANGE: f64 = 4.0f64
+priv const REACT_CROWD_SIZE: u32 = 4u32
+priv const REACT_MEET_RANGE: f64 = 2.0f64
+priv const REACT_MEET_COOLDOWN: i64 = 1200i64
+priv const REACT_LONELY_RANGE: f64 = 8.0f64
+priv const REACT_LONELY_TICKS: i64 = 400i64
+priv const REACT_ECHO_TICKS: i64 = 600i64
+priv const REACT_ECHO_BEES: u32 = 8u32
+priv const REACT_IDLE_CHANCE: u64 = 40u64
+
+// Distance within which a player is taken to have placed or broken a block. The host does not say who did.
+priv const REACT_BLOCK_REACH: f64 = 8.0f64
+
+priv const REACT_MAX_ENTITIES: u64 = 512u64
+priv const REACT_MAX_PLAYERS: u64 = 64u64
+priv const REACT_PRUNE_TICKS: i64 = 200i64
+
+// Far enough in the past to count as never.
+priv const REACT_NEVER: i64 = -1_000_000i64
+
+/// Something a bee noticed and may still answer.
+pub struct Observation {
+    /// What happened, with the names prompts mention.
+    pub event: BeeEvent
+    /// Actor key (see `player_actor`), or zero.
+    pub actor: u64
+    /// Place the bee must still be near, or `.None`.
+    pub origin: Option<marrow.Vec3d>
+    /// Distance in blocks within which the origin or actor still matters.
+    pub range: f64
+    /// Tick at which it happened.
+    pub time: i64
+}
+
+/// What one bee remembers between sweeps.
+priv struct BeeMemory {
+    priv id: u64
+    priv dim: i32
+    priv next_allowed: i64
+    priv next_ambient: i64
+    priv last_spoke: i64
+    priv seen: i64
+    priv first_seen: Option<i64>
+    priv last_company: i64
+    priv met_with: u64
+    priv met_at: i64
+    priv echo_mood: Option<Mood>
+    priv echo_until: i64
+    priv angry_until: i64
+    priv in_flight: bool
+    priv rain: bool
+    priv night: bool
+    priv nearby: Vec<u64>
+    priv arrivals: Vec<u64>
+    priv pending: Option<Observation>
+}
+
+/// One reply being written.
+pub struct ReplyJob {
+    priv id: u64
+    priv bee: u64
+    priv observation: Observation
+    priv prompt: str
+    priv prefill: str
+    priv rule_mood: Option<Mood>
+    priv seed: u64
+    priv session: Option<GenSession>
+}
+
+/// Server-side reaction scheduler: what every bee near a player noticed, and which of them get to answer.
+pub struct BeeReactions {
+    priv bees: Vec<BeeMemory>
+    priv index: Map<u64, u64>
+    priv budget: BeeScheduler
+    priv jobs: Vec<ReplyJob>
+    priv next_job: u64
+    priv rng: u64
+    priv now: i64
+    priv pruned_at: i64
+    // One bit per event kind that already logged its first reply.
+    priv logged: u32
+}
+
+@derive(Copy)
+priv struct SeenBee {
+    priv id: u64
+    priv pos: marrow.Vec3d
+}
+
+priv struct SeenCreature {
+    priv actor: u64
+    priv pos: marrow.Vec3d
+    // Name of the flower a player holds, or empty.
+    priv flower: str
+}
+
+@derive(Copy)
+priv struct Candidate {
+    priv bee: u64
+    priv player: u32
+    priv priority: u32
+    priv score: f64
+}
+
+/// Creates a scheduler that knows no bees yet.
+pub fn reactions_new() -> BeeReactions {
+    BeeReactions {
+        bees: Vec.new<BeeMemory>()
+        index: Map.new<u64, u64>()
+        budget: scheduler_new()
+        jobs: Vec.new<ReplyJob>()
+        next_job: 1u64
+        rng: 0u64
+        now: 0i64
+        pruned_at: 0i64
+        logged: 0u32
+    }
+}
+
+// Returns the index of a bee's memory, creating it when the bee is new.
+priv fn react_bee(mut rx: BeeReactions, id: u64, dim: i32) -> u64 {
+    if rx.index.lookup(id) is .Some(at) {
+        rx.bees[at].dim = dim
+        return at
+    }
+    let at: u64 = rx.bees.len()
+    rx.index.insert(id, at)
+    rx.bees.push(BeeMemory {
+        id
+        dim
+        next_allowed: 0i64
+        next_ambient: 0i64
+        last_spoke: REACT_NEVER
+        seen: REACT_NEVER
+        first_seen: .None
+        last_company: REACT_NEVER
+        met_with: 0u64
+        met_at: REACT_NEVER
+        echo_mood: .None
+        echo_until: 0i64
+        angry_until: 0i64
+        in_flight: false
+        rain: false
+        night: false
+        nearby: Vec.new<u64>()
+        arrivals: Vec.new<u64>()
+        pending: .None
+    })
+    at
+}
+
+priv fn react_has(xs: Vec<u64>, v: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Keeps the most important of two observations. A fresh one of the same kind replaces the old one,
+// and a direct player/world reaction replaces an ambient remark of equal priority (e.g. FlowerOffered over BeeMeeting).
+priv fn react_remember(mut bee: BeeMemory, move obs: Observation) {
+    let keep: bool = match bee.pending {
+        .Some(old) => obs.time - old.time <= REACT_EVENT_LIFETIME
+            && event_priority(obs.event.kind) <= event_priority(old.event.kind)
+            && obs.event.kind != old.event.kind
+            && !(!event_is_ambient(obs.event.kind) && event_is_ambient(old.event.kind)),
+        .None => false,
+    }
+    if !keep {
+        bee.pending = .Some(move obs)
+    }
+}
+
+/// Returns true while a bee is angry about something that was done to it.
+pub fn reactions_is_angry(rx: BeeReactions, bee: u64) -> bool {
+    match rx.index.lookup(bee) {
+        .Some(at) => rx.now < rx.bees[at].angry_until,
+        .None => false,
+    }
+}
+
+/// Returns true while a bee is angry (from Beeings memory or live vanilla `NeutralMob.isAngry`).
+pub fn reactions_is_angry_live(rx: BeeReactions, bee: u64) -> bool needs { marrow.WorldRead } {
+    if reactions_is_angry(rx, bee) {
+        return true
+    }
+    if marrow.WorldRead.entity_anger(ai.EntityId { bits: bee }) is .Some(ang) {
+        return ang.is_angry
+    }
+    false
+}
+
+/// Returns how many replies are being written.
+pub fn reactions_in_flight(rx: BeeReactions) -> u64 {
+    rx.jobs.len()
+}
+
+priv fn entity_display_name_str(id: ai.EntityId) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.WorldRead.entity_display_name(id, mut buf)
+    if n <= 0i64 {
+        return ""
+    }
+    let take: u64 = std.num.min(n.to_u64(), 128u64)
+    try {
+        std.text.from_utf8_slice(buf[0u64..take])?.trim().clone()
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Describes an event for prompts, looking up the names of the actor.
+pub fn react_describe(kind: BeeEventKind, actor: u64, object: str) -> BeeEvent needs { marrow.WorldRead } {
+    if actor == 0u64 {
+        return bee_event_by(kind, "", false, false, object)
+    }
+    if actor_is_player(actor) {
+        let name: str = marrow.WorldRead.player_name((actor & 0xFFFF_FFFFu64).to_u32()).trim()
+        return bee_event_by(kind, name, false, true, object)
+    }
+    let eid: ai.EntityId = ai.EntityId { bits: actor }
+    let .Some(info) = marrow.WorldRead.entity_get(eid) else {
+        return bee_event_by(kind, "", false, false, object)
+    }
+    if info.type_hash == prim.id_hash_full("minecraft:bee") {
+        return bee_event_by(kind, "bee", false, false, object)
+    }
+    let display: str = entity_display_name_str(eid)
+    let mob_name: str = if !display.is_empty() {
+        std.text.ascii_lower_str(display)
+    } else {
+        mob_name_from_hash(info.type_hash)
+    }
+    bee_event_by(kind, mob_name, mob_is_hostile(info.type_hash, info.flags), false, object)
+}
+
+/// Converts the entity handle a combat event reports into an actor key.
+pub fn react_actor_of(entity_bits: u64) -> u64 needs { marrow.WorldRead } {
+    if entity_bits == 0u64 {
+        return 0u64
+    }
+    let info_opt: Option<marrow.EntityInfo> = marrow.WorldRead.entity_get(ai.EntityId { bits: entity_bits })
+    if info_opt is .Some(info) && info.type_hash != prim.id_hash_full("minecraft:player") {
+        return entity_bits
+    }
+    let players: [u32; 64] = [0u32; 64]
+    let n: u64 = std.num.min(marrow.WorldRead.player_list(mut players).to_u64(), REACT_MAX_PLAYERS)
+    let low: u32 = (entity_bits & 0xFFFF_FFFFu64).to_u32()
+    if vec_u32_contains(players[0u64..n], low) {
+        return player_actor(low)
+    }
+    if info_opt is .Some(info) {
+        let i: u64 = 0u64
+        while i < n {
+            if marrow.WorldRead.player_dim(players[i]) == info.dim
+                && vec3d_dist2(marrow.WorldRead.player_pos(players[i]), info.pos) < 1.0f64
+            {
+                return player_actor(players[i])
+            }
+            i += 1u64
+        }
+        return entity_bits
+    }
+    0u64
+}
+
+/// Returns the actor key of the player who most likely changed a block, or zero when nobody is close enough.
+pub fn react_block_actor(dim: i32, pos: marrow.Vec3d) -> u64 needs { marrow.WorldRead } {
+    let players: [u32; 64] = [0u32; 64]
+    let n: u64 = std.num.min(marrow.WorldRead.player_list(mut players).to_u64(), REACT_MAX_PLAYERS)
+    let best: u64 = 0u64
+    let best2: f64 = REACT_BLOCK_REACH * REACT_BLOCK_REACH
+    let i: u64 = 0u64
+    while i < n {
+        if marrow.WorldRead.player_dim(players[i]) == dim {
+            let d2: f64 = vec3d_dist2(marrow.WorldRead.player_pos(players[i]), pos)
+            if d2 <= best2 {
+                best2 = d2
+                best = player_actor(players[i])
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Returns the living bees within `radius` blocks of a point, nearest first.
+pub fn react_bees_near(dim: i32, center: marrow.Vec3d, radius: f64) -> Vec<ai.EntityId> needs { marrow.WorldRead } {
+    let out: Vec<ai.EntityId> = Vec.new<ai.EntityId>()
+    let dists: Vec<f64> = Vec.new<f64>()
+    if !std.f64.is_finite(radius) || radius <= 0.0f64 {
+        return out
+    }
+    let ids: [ai.EntityId; 512] = [ai.EntityId { bits: 0u64 }; 512]
+    let n: u64 = react_query(dim, center, radius, mut ids)
+    let bee_hash: u64 = prim.id_hash_full("minecraft:bee")
+    let i: u64 = 0u64
+    while i < n {
+        if marrow.WorldRead.entity_get(ids[i]) is .Some(info) {
+            let d2: f64 = vec3d_dist2(info.pos, center)
+            if info.type_hash == bee_hash && info.health > 0.0f32 && d2 <= radius * radius {
+                let at: u64 = out.len()
+                out.push(ids[i])
+                dists.push(d2)
+                while at > 0u64 && dists[at - 1u64] > d2 {
+                    out[at] = out[at - 1u64]
+                    dists[at] = dists[at - 1u64]
+                    at -= 1u64
+                }
+                out[at] = ids[i]
+                dists[at] = d2
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn react_query(dim: i32, center: marrow.Vec3d, reach: f64, mut out: [ai.EntityId]) -> u64 needs { marrow.WorldRead } {
+    let min_p: marrow.Vec3d = marrow.Vec3d { x: center.x - reach, y: center.y - reach, z: center.z - reach }
+    let max_p: marrow.Vec3d = marrow.Vec3d { x: center.x + reach, y: center.y + reach, z: center.z + reach }
+    std.num.min(marrow.WorldRead.entity_query_box(dim, min_p, max_p, mut out).to_u64(), REACT_MAX_ENTITIES)
+}
+
+/// Tells the bees nearest to a point about an event. Returns how many noticed.
+pub fn reactions_nearby(
+    mut rx: BeeReactions,
+    mut directives: Vec<BeeDirectiveState>,
+    cfg: BeeingsConfig,
+    dim: i32,
+    origin: marrow.Vec3d,
+    kind: BeeEventKind,
+    actor: u64,
+    object: str,
+    now: i64,
+) -> u32 needs { marrow.WorldRead } {
+    let bees: Vec<ai.EntityId> = react_bees_near(dim, origin, cfg.radius)
+    let count: u64 = std.num.min(bees.len(), REACT_BEES_PER_EVENT)
+    let i: u64 = 0u64
+    while i < count {
+        let at: u64 = react_bee(mut rx, bees[i].bits, dim)
+        react_remember(mut rx.bees[at], Observation {
+            event: react_describe(kind, actor, object)
+            actor
+            origin: .Some(origin)
+            range: cfg.radius
+            time: now
+        })
+        if event_is_urgent(kind) && actor != 0u64 {
+            // Vanilla angers these bees too, for about as long.
+            rx.bees[at].angry_until = now + REACT_ANGER_TICKS
+            directives_drop(mut directives, bees[i].bits)
+        }
+        i += 1u64
+    }
+    count.to_u32()
+}
+
+/// Runs one server tick: looks around players, then lets the most deserving bees answer.
+pub fn reactions_tick(
+    mut rx: BeeReactions,
+    players: [u32],
+    cfg: BeeingsConfig,
+    now_tick: u64,
+) needs { marrow.Core, marrow.WorldRead, marrow.Data } {
+    let now: i64 = now_tick.to_i64()
+    rx.now = now
+    if rx.rng == 0u64 {
+        rx.rng = sched_mix_u64(marrow.Core.rng_seed() ^ marrow.Core.wall_time_ns())
+    }
+    scheduler_accrue(mut rx.budget, now_tick, cfg)
+    react_drop_stale_jobs(mut rx)
+    let i: u64 = 0u64
+    while i < players.len() {
+        if (now_tick + players[i].to_u64()) % REACT_SWEEP_TICKS.to_u64() == 0u64
+            && actor_view(player_actor(players[i])) is .Some(view)
+        {
+            react_sweep(mut rx, view, players, cfg)
+        }
+        i += 1u64
+    }
+    react_dispatch(mut rx, players, cfg)
+    if now - rx.pruned_at >= REACT_PRUNE_TICKS {
+        rx.pruned_at = now
+        react_prune(mut rx)
+    }
+}
+
+/// Returns true when a player looks around on this tick.
+pub fn reactions_sweeps_now(player: u32, now_tick: u64) -> bool {
+    (now_tick + player.to_u64()) % REACT_SWEEP_TICKS.to_u64() == 0u64
+}
+
+priv fn react_drop_stale_jobs(mut rx: BeeReactions) {
+    let i: u64 = 0u64
+    while i < rx.jobs.len() {
+        if rx.now - rx.jobs[i].observation.time > REACT_EVENT_LIFETIME {
+            let _dropped: Option<ReplyJob> = react_take_job(mut rx, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+// Removes a job from the list and lets its bee speak again.
+priv fn react_take_job(mut rx: BeeReactions, at: u64) -> Option<ReplyJob> {
+    let job: ReplyJob = try {
+        rx.jobs.remove(at)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if rx.index.lookup(job.bee) is .Some(bee) {
+        rx.bees[bee].in_flight = false
+    }
+    .Some(move job)
+}
+
+// Forgets bees that no longer exist. Unloaded bees come back as strangers, as in the Java version.
+priv fn react_prune(mut rx: BeeReactions) needs { marrow.WorldRead } {
+    let kept: Vec<BeeMemory> = Vec.new<BeeMemory>()
+    let index: Map<u64, u64> = Map.new<u64, u64>()
+    let old: Vec<BeeMemory> = std.mem.replace<Vec<BeeMemory>>(mut rx.bees, Vec.new<BeeMemory>())
+    while !old.is_empty() {
+        let bee: BeeMemory = try {
+            old.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        if bee.in_flight || marrow.WorldRead.entity_get(ai.EntityId { bits: bee.id }) is .Some(_) {
+            index.insert(bee.id, kept.len())
+            kept.push(move bee)
+        }
+    }
+    rx.bees = move kept
+    rx.index = move index
+}
+
+priv fn react_sweep(
+    mut rx: BeeReactions,
+    player: ActorView,
+    players: [u32],
+    cfg: BeeingsConfig,
+) needs { marrow.WorldRead, marrow.Data } {
+    let ids: [ai.EntityId; 512] = [ai.EntityId { bits: 0u64 }; 512]
+    // Bees a little past the player's range still count as company for bees at the edge.
+    let n: u64 = react_query(player.dim, player.pos, cfg.player_range + REACT_LONELY_RANGE, mut ids)
+    let bee_hash: u64 = prim.id_hash_full("minecraft:bee")
+    let player_hash: u64 = prim.id_hash_full("minecraft:player")
+    let bees: Vec<SeenBee> = Vec.new<SeenBee>()
+    let creatures: Vec<SeenCreature> = Vec.new<SeenCreature>()
+    let i: u64 = 0u64
+    while i < n {
+        if marrow.WorldRead.entity_get(ids[i]) is .Some(info) {
+            if info.health > 0.0f32 && (info.flags & marrow.ENTITY_FLAG_DEAD) == 0u32 {
+                if info.type_hash == bee_hash {
+                    bees.push(SeenBee { id: ids[i].bits, pos: info.pos })
+                } else if info.type_hash != player_hash {
+                    creatures.push(SeenCreature { actor: ids[i].bits, pos: info.pos, flower: "" })
+                }
+            }
+        }
+        i += 1u64
+    }
+    if bees.is_empty() {
+        return
+    }
+    let p: u64 = 0u64
+    while p < players.len() {
+        if actor_view(player_actor(players[p])) is .Some(other) && other.dim == player.dim {
+            creatures.push(SeenCreature {
+                actor: player_actor(players[p])
+                pos: other.pos
+                flower: player_flower(players[p])
+            })
+        }
+        p += 1u64
+    }
+    let (raining, night) = react_weather(player.dim)
+    let range2: f64 = cfg.player_range * cfg.player_range
+    let b: u64 = 0u64
+    while b < bees.len() {
+        if vec3d_dist2(bees[b].pos, player.pos) <= range2 {
+            let at: u64 = react_bee(mut rx, bees[b].id, player.dim)
+            // Another player may have swept this bee a moment ago.
+            if rx.now - rx.bees[at].seen >= REACT_SWEEP_TICKS {
+                rx.bees[at].seen = rx.now
+                let wet: bool = raining && marrow.WorldRead.sees_sky(
+                    player.dim,
+                    std.f64.floor(bees[b].pos.x).to_i32(),
+                    std.f64.floor(bees[b].pos.y).to_i32(),
+                    std.f64.floor(bees[b].pos.z).to_i32(),
+                )
+                react_observe(mut rx, at, bees[b], creatures, wet, night, cfg)
+                react_socialise(mut rx, at, b, bees, player.dim, cfg)
+            }
+        }
+        b += 1u64
+    }
+}
+
+priv fn react_weather(dim: i32) -> (bool, bool) needs { marrow.WorldRead } {
+    let .Some(info) = marrow.WorldRead.world_info(dim) else { return (false, false) }
+    let time: i64 = info.day_time % 24000i64
+    if time < 0i64 {
+        time += 24000i64
+    }
+    // The Nether and the End have no night.
+    let night: bool = dim != -1i32 && dim != 1i32 && time >= 13000i64 && time < 23000i64
+    (info.rain > 0.2f32, night)
+}
+
+priv fn react_observe(
+    mut rx: BeeReactions,
+    at: u64,
+    bee: SeenBee,
+    creatures: Vec<SeenCreature>,
+    rain: bool,
+    night: bool,
+    cfg: BeeingsConfig,
+) needs { marrow.WorldRead } {
+    let now: i64 = rx.now
+    let nearby: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < creatures.len() {
+        let d2: f64 = vec3d_dist2(creatures[i].pos, bee.pos)
+        if d2 <= REACT_CREATURE_RANGE * REACT_CREATURE_RANGE {
+            let actor: u64 = creatures[i].actor
+            nearby.push(actor)
+            if !react_has(rx.bees[at].nearby, actor) && !react_has(rx.bees[at].arrivals, actor) {
+                rx.bees[at].arrivals.push(actor)
+            }
+            if d2 <= REACT_FLOWER_RANGE * REACT_FLOWER_RANGE && !creatures[i].flower.is_empty() {
+                react_remember(mut rx.bees[at], Observation {
+                    event: react_describe(.FlowerOffered, actor, creatures[i].flower)
+                    actor
+                    origin: .None
+                    range: REACT_FLOWER_RANGE
+                    time: now
+                })
+            }
+        }
+        i += 1u64
+    }
+    let arrivals: Vec<u64> = Vec.new<u64>()
+    let k: u64 = 0u64
+    while k < rx.bees[at].arrivals.len() {
+        if react_has(nearby, rx.bees[at].arrivals[k]) {
+            arrivals.push(rx.bees[at].arrivals[k])
+        }
+        k += 1u64
+    }
+    rx.bees[at].arrivals = move arrivals
+    rx.bees[at].nearby = move nearby
+    if rain && !rx.bees[at].rain {
+        react_remember(mut rx.bees[at], react_plain(.Rain, cfg.radius, now))
+    }
+    if night && !rx.bees[at].night {
+        react_remember(mut rx.bees[at], react_plain(.Night, cfg.radius, now))
+    }
+    rx.bees[at].rain = rain
+    rx.bees[at].night = night
+}
+
+priv fn react_plain(kind: BeeEventKind, range: f64, now: i64) -> Observation {
+    Observation { event: bee_event(kind), actor: 0u64, origin: .None, range, time: now }
+}
+
+priv fn react_met_recently(bee: BeeMemory, other: u64, now: i64) -> bool {
+    bee.met_with == other && now - bee.met_at < REACT_MEET_COOLDOWN
+}
+
+// Idle remarks become crowd or lonely remarks, and two bees that meet outside a crowd notice each other.
+priv fn react_socialise(
+    mut rx: BeeReactions,
+    at: u64,
+    self_index: u64,
+    bees: Vec<SeenBee>,
+    dim: i32,
+    cfg: BeeingsConfig,
+) {
+    let now: i64 = rx.now
+    let me: SeenBee = bees[self_index]
+    let company: u32 = 0u32
+    let close: Option<u64> = .None
+    let any_near: bool = false
+    let i: u64 = 0u64
+    while i < bees.len() && company < REACT_CROWD_SIZE {
+        if i != self_index {
+            let d2: f64 = vec3d_dist2(bees[i].pos, me.pos)
+            if d2 <= REACT_LONELY_RANGE * REACT_LONELY_RANGE {
+                any_near = true
+            }
+            if d2 <= REACT_CROWD_RANGE * REACT_CROWD_RANGE {
+                company += 1u32
+                if close is .None && d2 <= REACT_MEET_RANGE * REACT_MEET_RANGE {
+                    close = .Some(bees[i].id)
+                }
+            }
+        }
+        i += 1u64
+    }
+    let crowded: bool = company >= REACT_CROWD_SIZE
+    let first_seen: i64 = rx.bees[at].first_seen ?? now
+    rx.bees[at].first_seen = .Some(first_seen)
+    if any_near {
+        rx.bees[at].last_company = now
+    }
+    let lonely: bool = now - std.num.max(rx.bees[at].last_company, first_seen) >= REACT_LONELY_TICKS
+    if !crowded && now - first_seen >= REACT_SWEEP_TICKS && close is .Some(other) {
+        let other_at: u64 = react_bee(mut rx, other, dim)
+        if !react_met_recently(rx.bees[at], other, now) && !react_met_recently(rx.bees[other_at], me.id, now) {
+            react_meet(mut rx.bees[at], other, now)
+            react_meet(mut rx.bees[other_at], me.id, now)
+        }
+    }
+    if rx.bees[at].arrivals.is_empty() && rx.bees[at].pending is .None
+        && sched_next(mut rx.rng) % REACT_IDLE_CHANCE == 0u64
+    {
+        let kind: BeeEventKind = if crowded { .BeeCrowd } else if lonely { .Lonely } else { .Idle }
+        react_remember(mut rx.bees[at], react_plain(kind, cfg.radius, now))
+    }
+}
+
+priv fn react_meet(mut bee: BeeMemory, other: u64, now: i64) {
+    bee.met_with = other
+    bee.met_at = now
+    react_remember(mut bee, Observation {
+        event: bee_event_by(.BeeMeeting, "bee", false, false, "")
+        actor: other
+        origin: .None
+        range: REACT_CREATURE_RANGE
+        time: now
+    })
+}
+
+// Returns true while a bee and whatever it noticed are still there and close enough.
+priv fn react_valid(bee: u64, dim: i32, obs: Observation) -> bool needs { marrow.WorldRead } {
+    let .Some(info) = marrow.WorldRead.entity_get(ai.EntityId { bits: bee }) else { return false }
+    if info.health <= 0.0f32 || info.dim != dim {
+        return false
+    }
+    let range2: f64 = obs.range * obs.range
+    if obs.origin is .Some(origin) && vec3d_dist2(info.pos, origin) > range2 {
+        return false
+    }
+    if obs.actor == 0u64 {
+        return true
+    }
+    let .Some(actor) = actor_view(obs.actor) else { return false }
+    actor.dim == dim && vec3d_dist2(info.pos, actor.pos) <= range2
+}
+
+priv fn react_urgent_jobs(rx: BeeReactions) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < rx.jobs.len() {
+        if event_is_urgent(rx.jobs[i].observation.event.kind) {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+// Spends the reply budget on the most deserving bees near players.
+priv fn react_dispatch(mut rx: BeeReactions, players: [u32], cfg: BeeingsConfig) needs { marrow.WorldRead } {
+    if scheduler_ready(rx.budget) == 0u32 {
+        return
+    }
+    let now: i64 = rx.now
+    let limit: u32 = scheduler_job_limit(cfg)
+    let views: Vec<Option<ActorView>> = Vec.new<Option<ActorView>>()
+    let p: u64 = 0u64
+    while p < players.len() {
+        views.push(actor_view(player_actor(players[p])))
+        p += 1u64
+    }
+    let candidates: Vec<Candidate> = Vec.new<Candidate>()
+    let i: u64 = 0u64
+    while i < rx.bees.len() {
+        if react_candidate(mut rx.bees[i], now) is .Some(priority)
+            && marrow.WorldRead.entity_get(ai.EntityId { bits: rx.bees[i].id }) is .Some(info)
+        {
+            let nearest: Option<u32> = .None
+            let nearest2: f64 = std.f64.MAX
+            let v: u64 = 0u64
+            while v < views.len() {
+                if views[v] is .Some(view) && view.dim == info.dim {
+                    let d2: f64 = vec3d_dist2(view.pos, info.pos)
+                    if d2 < nearest2 {
+                        nearest2 = d2
+                        nearest = .Some(players[v])
+                    }
+                }
+                v += 1u64
+            }
+            if nearest is .Some(player)
+                && scheduler_can_show_bubble(rx.budget, player.to_u64(), now.to_u64(), priority >= 3u32, cfg)
+            {
+                let quiet: f64 = std.f64.min(60.0f64, (now - rx.bees[i].last_spoke).to_f64() / 20.0f64)
+                candidates.push(Candidate {
+                    bee: rx.bees[i].id
+                    player
+                    priority
+                    score: priority.to_f64() * 1000.0f64 - std.f64.sqrt(nearest2) + quiet * 0.25f64
+                })
+            }
+        }
+        i += 1u64
+    }
+    while !candidates.is_empty() && scheduler_ready(rx.budget) > 0u32 {
+        let best: u64 = 0u64
+        let k: u64 = 1u64
+        while k < candidates.len() {
+            if candidates[k].score > candidates[best].score {
+                best = k
+            }
+            k += 1u64
+        }
+        let c: Candidate = candidates[best]
+        candidates[best] = candidates[candidates.len() - 1u64]
+        candidates.truncate(candidates.len() - 1u64)
+        // A bee that got hurt does not wait for small talk to finish.
+        let busy: u32 = if c.priority >= 3u32 { react_urgent_jobs(rx) } else { rx.jobs.len().to_u32() }
+        // Bubbles started earlier in this loop count too.
+        if busy >= limit
+            || !scheduler_can_show_bubble(rx.budget, c.player.to_u64(), now.to_u64(), c.priority >= 3u32, cfg)
+        {
+            continue
+        }
+        let at: u64 = react_bee_at(rx, c.bee)
+        let dim: i32 = rx.bees[at].dim
+        if react_next_observation(mut rx.bees[at], now) is .Some(obs) {
+            let met: u64 = if obs.event.kind == BeeEventKind.BeeMeeting { obs.actor } else { 0u64 }
+            react_submit(mut rx, at, move obs, cfg)
+            scheduler_record_bubble(mut rx.budget, c.player.to_u64(), now.to_u64(), cfg)
+            if met != 0u64 && react_submit_partner(mut rx, met, c.bee, dim, cfg) {
+                scheduler_record_bubble(mut rx.budget, c.player.to_u64(), now.to_u64(), cfg)
+            }
+        }
+    }
+}
+
+priv fn react_bee_at(rx: BeeReactions, bee: u64) -> u64 {
+    rx.index.lookup(bee) ?? 0u64
+}
+
+// Returns the priority with which a bee wants to speak now, or `.None`.
+priv fn react_candidate(mut bee: BeeMemory, now: i64) -> Option<u32> {
+    if now - bee.seen > REACT_ACTIVE_TICKS || bee.in_flight || now < bee.next_allowed {
+        return .None
+    }
+    let ambient_ready: bool = now >= bee.next_ambient
+    let expired: bool = false
+    let pending: Option<(u32, bool)> = match bee.pending {
+        .Some(obs) => {
+            expired = now - obs.time > REACT_EVENT_LIFETIME
+            .Some((event_priority(obs.event.kind), event_is_ambient(obs.event.kind)))
+        },
+        .None => .None,
+    }
+    if expired {
+        bee.pending = .None
+        pending = .None
+    }
+    // An angry bee does not chatter: only things that happen to it get a grumpy answer until it calms down.
+    let angry: bool = now < bee.angry_until
+    if pending is .Some((priority, ambient)) {
+        if !ambient || (ambient_ready && !angry) {
+            return .Some(priority)
+        }
+        if angry {
+            return .None
+        }
+    }
+    if !angry && ambient_ready && !bee.arrivals.is_empty() {
+        return .Some(0u32)
+    }
+    .None
+}
+
+// Takes what the bee should answer: its pending observation, or else the next creature that came close.
+priv fn react_next_observation(mut bee: BeeMemory, now: i64) -> Option<Observation> needs { marrow.WorldRead } {
+    let ambient_ready: bool = now >= bee.next_ambient
+    let take: bool = match bee.pending {
+        .Some(obs) => ambient_ready || !event_is_ambient(obs.event.kind),
+        .None => false,
+    }
+    if take {
+        let pending: Option<Observation> = std.mem.replace<Option<Observation>>(mut bee.pending, .None)
+        if pending is .Some(obs) && react_valid(bee.id, bee.dim, obs) {
+            return .Some(move obs)
+        }
+    }
+    if !ambient_ready || now < bee.angry_until {
+        return .None
+    }
+    while !bee.arrivals.is_empty() {
+        let actor: u64 = try {
+            bee.arrivals.remove(0u64)?
+        } catch {
+            std.NotFound { .. } => return .None,
+        }
+        let obs: Observation = Observation {
+            event: react_describe(.CreatureArrived, actor, "")
+            actor
+            origin: .None
+            range: REACT_CREATURE_RANGE
+            time: now
+        }
+        if react_valid(bee.id, bee.dim, obs) {
+            return .Some(move obs)
+        }
+    }
+    .None
+}
+
+// Two bees that met answer together: the other one goes out with the first, even if it costs one extra slot.
+priv fn react_submit_partner(
+    mut rx: BeeReactions,
+    partner: u64,
+    bee: u64,
+    dim: i32,
+    cfg: BeeingsConfig,
+) -> bool needs { marrow.WorldRead } {
+    let .Some(at) = rx.index.lookup(partner) else { return false }
+    let waiting: bool = match rx.bees[at].pending {
+        .Some(obs) => obs.event.kind == BeeEventKind.BeeMeeting && obs.actor == bee,
+        .None => false,
+    }
+    if rx.bees[at].in_flight || !waiting {
+        return false
+    }
+    let pending: Option<Observation> = std.mem.replace<Option<Observation>>(mut rx.bees[at].pending, .None)
+    let .Some(obs) = pending else { return false }
+    if !react_valid(partner, dim, obs) {
+        return false
+    }
+    react_submit(mut rx, at, move obs, cfg)
+    true
+}
+
+// Decides what the bee should say, starts its cooldowns, and queues the reply.
+priv fn react_submit(mut rx: BeeReactions, at: u64, move obs: Observation, cfg: BeeingsConfig) {
+    let now: u64 = rx.now.to_u64()
+    let bee: u64 = rx.bees[at].id
+    let angry: bool = rx.now < rx.bees[at].angry_until
+    let allowed: u64 = scheduler_next_allowed(now, cfg, sched_next(mut rx.rng))
+    let ambient: u64 = scheduler_next_ambient(now, cfg, sched_next(mut rx.rng))
+    // A mood caught from a neighbour colours some unprompted remarks, never anger.
+    let nudge: Option<Mood> = if event_is_ambient(obs.event.kind) && rx.now < rx.bees[at].echo_until
+        && sched_next_f64(mut rx.rng) < cfg.mood_spread_chance
+    {
+        rx.bees[at].echo_mood
+    } else {
+        .None
+    }
+    let decision: MindDecision = mind_decide(
+        obs.event,
+        bee,
+        angry,
+        nudge,
+        cfg.temperament,
+        sched_next_f64(mut rx.rng),
+        sched_next(mut rx.rng),
+    )
+    rx.bees[at].in_flight = true
+    rx.bees[at].last_spoke = rx.now
+    rx.bees[at].next_allowed = allowed.to_i64()
+    rx.bees[at].next_ambient = std.num.max(rx.bees[at].next_ambient, ambient.to_i64())
+    scheduler_spend(mut rx.budget)
+    rx.jobs.push(ReplyJob {
+        id: rx.next_job
+        bee
+        observation: move obs
+        prompt: decision.prompt
+        prefill: decision.prefill
+        rule_mood: decision.rule_mood
+        seed: sched_next(mut rx.rng)
+        session: .None
+    })
+    rx.next_job += 1u64
+}
+
+// Picks the reply to work on: hard events first, then the oldest.
+priv fn react_front_job(rx: BeeReactions) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rx.jobs.len() {
+        if event_is_urgent(rx.jobs[i].observation.event.kind) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if rx.jobs.is_empty() { .None } else { .Some(0u64) }
+}
+
+/// Takes the session of the reply to work on, starting it if needed. Returns it with the id of its job.
+pub fn reactions_take_session(mut rx: BeeReactions, eng: BeeEngine) -> Option<(u64, GenSession)> {
+    let .Some(at) = react_front_job(rx) else { return .None }
+    let id: u64 = rx.jobs[at].id
+    let kept: Option<GenSession> = std.mem.replace<Option<GenSession>>(mut rx.jobs[at].session, .None)
+    match kept {
+        .Some(sess) => .Some((id, move sess)),
+        .None => {
+            let job_prompt: str = rx.jobs[at].prompt.clone()
+            let job_prefill: str = rx.jobs[at].prefill.clone()
+            let opts: GenOptions = gen_options_for(rx.jobs[at].seed)
+            .Some((id, bee_engine_start_reply(eng, job_prompt, job_prefill, opts)))
+        },
+    }
+}
+
+/// Puts an unfinished session back into its job. Drops it when the job is gone.
+pub fn reactions_put_session(mut rx: BeeReactions, id: u64, move sess: GenSession) {
+    let i: u64 = 0u64
+    while i < rx.jobs.len() {
+        if rx.jobs[i].id == id {
+            rx.jobs[i].session = .Some(move sess)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Claims the next unsubmitted reply job for background `Core.job_submit` inference.
+/// Marks the job's `session` absent and returns `(job_id, prompt, prefill, seed, urgent)`.
+pub fn reactions_peek_job(rx: BeeReactions, submitted: Map<u64, u64>) -> Option<(u64, str, str, u64, bool)> {
+    // Prefer urgent unsubmitted jobs first, then oldest unsubmitted.
+    let best: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < rx.jobs.len() {
+        let jid: u64 = rx.jobs[i].id
+        if submitted.lookup(jid) is .None {
+            if event_is_urgent(rx.jobs[i].observation.event.kind) {
+                best = .Some(i)
+                break
+            }
+            if best is .None {
+                best = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    let .Some(at) = best else { return .None }
+    .Some((
+        rx.jobs[at].id,
+        rx.jobs[at].prompt.clone(),
+        rx.jobs[at].prefill.clone(),
+        rx.jobs[at].seed,
+        event_is_urgent(rx.jobs[at].observation.event.kind),
+    ))
+}
+
+/// Drops a pending reply job (for example when its background job was cancelled or failed).
+pub fn reactions_drop_job(mut rx: BeeReactions, id: u64) {
+    let i: u64 = 0u64
+    while i < rx.jobs.len() {
+        if rx.jobs[i].id == id {
+            let _gone: Option<ReplyJob> = react_take_job(mut rx, i)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Answers the next reply with the stub brain, for the `stub` model or when no model could be loaded.
+pub fn reactions_finish_with_stub(
+    mut rx: BeeReactions,
+    mut directives: Vec<BeeDirectiveState>,
+    cfg: BeeingsConfig,
+) needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let .Some(at) = react_front_job(rx) else { return }
+    let raw: str = stub_brain_respond(rx.jobs[at].prompt, rx.jobs[at].prefill, rx.jobs[at].seed)
+    reactions_finish(mut rx, mut directives, cfg, rx.jobs[at].id, raw)
+}
+
+/// Shows a finished reply and starts the behaviour that goes with it.
+pub fn reactions_finish(
+    mut rx: BeeReactions,
+    mut directives: Vec<BeeDirectiveState>,
+    cfg: BeeingsConfig,
+    id: u64,
+    raw: str,
+) needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < rx.jobs.len() {
+        if rx.jobs[i].id == id {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(job_at) = found else { return }
+    let .Some(job) = react_take_job(mut rx, job_at) else { return }
+    let .Some(at) = rx.index.lookup(job.bee) else { return }
+    let dim: i32 = rx.bees[at].dim
+    if rx.now - job.observation.time > REACT_EVENT_LIFETIME || !react_valid(job.bee, dim, job.observation) {
+        return
+    }
+    let bee_id: ai.EntityId = ai.EntityId { bits: job.bee }
+    let .Some(info) = marrow.WorldRead.entity_get(bee_id) else { return }
+    let kind: BeeEventKind = job.observation.event.kind
+    let outcome: MindOutcome = mind_resolve(job.observation.event, job.observation.actor != 0u64, job.rule_mood, raw)
+    let mood: Mood = outcome.reply.mood
+    // The bee got angry while this reply was being written: a calm or happy line would contradict it.
+    let angry_now: bool = rx.now < rx.bees[at].angry_until
+        || (if marrow.WorldRead.entity_anger(bee_id) is .Some(ang) { ang.is_angry } else { false })
+    if angry_now && mood != Mood.Angry {
+        return
+    }
+    let text: str = outcome.reply.text.clone()
+    let intensity: Intensity = outcome.reply.intensity
+    // Vanilla already angers bees for hard events. An own sting on top would only cut that short.
+    let vanilla_owns_anger: bool = event_is_urgent(kind) && outcome.spec.action == ActionKind.Sting
+    let spinning: bool = false
+    if cfg.behaviours && !vanilla_owns_anger {
+        let directive: Option<BeeDirectiveState> = directive_state_new(
+            bee_id,
+            info.dim,
+            outcome.spec,
+            ai.EntityId { bits: job.observation.actor },
+            info.pos,
+            job.observation.range,
+            sched_next(mut rx.rng),
+        )
+        if directive is .Some(d) {
+            spinning = d.spec.action == ActionKind.Spin
+            directives_replace(mut directives, move d)
+        }
+    }
+    if text.is_empty() && !spinning {
+        return
+    }
+    let cx: i32 = std.f64.floor(info.pos.x / 16.0f64).to_i32()
+    let cz: i32 = std.f64.floor(info.pos.z / 16.0f64).to_i32()
+    if spinning {
+        let _spin_sent: bool = send_spin_tracking(
+            info.dim,
+            cx,
+            cz,
+            SpinPacket {
+                bee_entity_bits: job.bee
+                duration_ms: DIRECTIVE_SPIN_TICKS * 50u32
+            },
+        )
+    }
+    if !text.is_empty() {
+        let _sent: bool = send_bubble_tracking(
+            info.dim,
+            cx,
+            cz,
+            BubblePacket {
+                bee_entity_bits: job.bee
+                mood_code: mood_to_wire(mood)
+                intensity_code: intensity_to_wire(intensity)
+                duration_ms: react_duration_ms(cfg)
+                urgent: event_is_urgent(kind)
+                text: text.clone()
+            },
+        )
+    }
+    let bit: u32 = 1u32 << event_code(kind)
+    if (rx.logged & bit) == 0u32 {
+        rx.logged = rx.logged | bit
+        marrow.Core.log(
+            marrow.LogLevel.Info,
+            "beeings first ${event_name(kind)} reply (${mood_name(mood)}): ${text}",
+        )
+    }
+    react_spread_mood(mut rx, bee_id, info, mood, cfg)
+}
+
+priv fn react_duration_ms(cfg: BeeingsConfig) -> u32 {
+    let ms: f64 = cfg.bubble_duration_seconds * 1000.0f64
+    if !std.f64.is_finite(ms) || ms <= 0.0f64 {
+        return 4000u32
+    }
+    std.f64.min(ms, 60_000.0f64).to_u32()
+}
+
+// Nearby bees remember this bubble's mood for a while.
+priv fn react_spread_mood(
+    mut rx: BeeReactions,
+    bee: ai.EntityId,
+    info: marrow.EntityInfo,
+    mood: Mood,
+    cfg: BeeingsConfig,
+) needs { marrow.WorldRead } {
+    if cfg.mood_spread_chance <= 0.0f64 || mood == Mood.Angry || mood == Mood.Neutral {
+        return
+    }
+    let bees: Vec<ai.EntityId> = react_bees_near(info.dim, info.pos, REACT_CROWD_RANGE)
+    let told: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bees.len() && told < REACT_ECHO_BEES {
+        if bees[i].bits != bee.bits {
+            let at: u64 = react_bee(mut rx, bees[i].bits, info.dim)
+            rx.bees[at].echo_mood = .Some(mood)
+            rx.bees[at].echo_until = rx.now + REACT_ECHO_TICKS
+            told += 1u32
+        }
+        i += 1u64
+    }
+}
+
+priv fn stack_flower_name(handle: marrow.StackHandle) -> str needs { marrow.Data } {
+    if handle.amount <= 0i64 || handle.key.bits == 0u64 {
+        return ""
+    }
+    // Live stack keys are the full hash of the item id.
+    let name: str = flower_name_from_hash(handle.key.bits)
+    if !name.is_empty() {
+        return name
+    }
+    if marrow.Data.canonical_hash(1u8, resource.key_id(handle.key)) is .Some(hash) {
+        let resolved: str = flower_name_from_hash(hash)
+        if !resolved.is_empty() {
+            return resolved
+        }
+    }
+    let tags: [str; 3] = ["minecraft:flowers", "minecraft:small_flowers", "beeings:flowers"]
+    for tag in tags {
+        if marrow.stack_has_tag(handle, tag) {
+            return "flower"
+        }
+    }
+    ""
+}
+
+/// Returns the name of the flower a player holds in either hand, or empty.
+pub fn player_flower(player_id: u32) -> str needs { marrow.WorldRead, marrow.Data } {
+    let slot: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    let main: str = stack_flower_name(marrow.WorldRead.player_slot_get(player_id, slot.to_u16()))
+    if !main.is_empty() {
+        return main
+    }
+    stack_flower_name(marrow.WorldRead.player_slot_get(player_id, 40u16))
+}
+
+/// Returns true when a player holds an item id (e.g. `"minecraft:shears"`) in either hand.
+pub fn player_holds_id(player_id: u32, item_id: str) -> bool needs { marrow.WorldRead } {
+    let slot: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    let slots: [u16; 2] = [slot.to_u16(), 40u16]
+    for s in slots {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+        if marrow.stack_is(sh, item_id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when a player holds an item, given the full hash of its id, in either hand.
+pub fn player_holds_hash(player_id: u32, wanted_hash: u64) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let slot: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    let slots: [u16; 2] = [slot.to_u16(), 40u16]
+    for s in slots {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+        if sh.amount > 0i64 && sh.key.bits != 0u64 {
+            if sh.key.bits == wanted_hash {
+                return true
+            }
+            if marrow.Data.canonical_hash(1u8, resource.key_id(sh.key)) is .Some(hash) && hash == wanted_hash {
+                return true
+            }
+        }
+    }
+    false
+}

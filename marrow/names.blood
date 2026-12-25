@@ -1,0 +1,219 @@
+namespace beeings
+
+// Vanilla `#minecraft:flowers` on 26.4.1, checked against the client jar's block and item tags.
+priv const NAMES_FLOWERS: [str; 31] = [
+    "dandelion",
+    "open_eyeblossom",
+    "poppy",
+    "blue_orchid",
+    "allium",
+    "azure_bluet",
+    "red_tulip",
+    "orange_tulip",
+    "white_tulip",
+    "pink_tulip",
+    "oxeye_daisy",
+    "cornflower",
+    "lily_of_the_valley",
+    "wither_rose",
+    "torchflower",
+    "closed_eyeblossom",
+    "golden_dandelion",
+    "sunflower",
+    "lilac",
+    "peony",
+    "rose_bush",
+    "pitcher_plant",
+    "flowering_azalea_leaves",
+    "flowering_azalea",
+    "mangrove_propagule",
+    "cherry_leaves",
+    "pink_petals",
+    "wildflowers",
+    "chorus_flower",
+    "spore_blossom",
+    "cactus_flower",
+]
+
+// Vanilla mobs that implement `Enemy`, for hosts that do not set `ENTITY_FLAG_HOSTILE`.
+priv const NAMES_HOSTILE: [str; 42] = [
+    "zombie",
+    "skeleton",
+    "creeper",
+    "spider",
+    "cave_spider",
+    "enderman",
+    "witch",
+    "pillager",
+    "vindicator",
+    "evoker",
+    "illusioner",
+    "ravager",
+    "vex",
+    "drowned",
+    "husk",
+    "stray",
+    "bogged",
+    "parched",
+    "phantom",
+    "slime",
+    "magma_cube",
+    "blaze",
+    "ghast",
+    "breeze",
+    "creaking",
+    "guardian",
+    "elder_guardian",
+    "shulker",
+    "silverfish",
+    "endermite",
+    "hoglin",
+    "zoglin",
+    "piglin",
+    "piglin_brute",
+    "zombified_piglin",
+    "zombie_villager",
+    "wither_skeleton",
+    "wither",
+    "warden",
+    "giant",
+    "ender_dragon",
+    "camel_husk",
+]
+
+priv const NAMES_PASSIVE: [str; 49] = [
+    "cow",
+    "sheep",
+    "pig",
+    "chicken",
+    "wolf",
+    "cat",
+    "ocelot",
+    "fox",
+    "horse",
+    "donkey",
+    "mule",
+    "skeleton_horse",
+    "zombie_horse",
+    "villager",
+    "wandering_trader",
+    "rabbit",
+    "frog",
+    "tadpole",
+    "turtle",
+    "iron_golem",
+    "snow_golem",
+    "copper_golem",
+    "mooshroom",
+    "goat",
+    "llama",
+    "trader_llama",
+    "camel",
+    "sniffer",
+    "armadillo",
+    "panda",
+    "polar_bear",
+    "parrot",
+    "bat",
+    "allay",
+    "axolotl",
+    "dolphin",
+    "squid",
+    "glow_squid",
+    "cod",
+    "salmon",
+    "pufferfish",
+    "tropical_fish",
+    "strider",
+    "happy_ghast",
+    "nautilus",
+    "zombie_nautilus",
+    "armor_stand",
+    "mannequin",
+    "sulfur_cube",
+]
+
+/// Returns the display name of a vanilla path as prompts spell it (`blue_orchid` becomes `blue orchid`).
+pub fn name_from_path(path: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        out.push_byte(if b == '_' { 32u8 } else { b })
+        i += 1u64
+    }
+    out
+}
+
+priv fn names_find(paths: [str], hash: u64) -> str {
+    if hash == 0u64 {
+        return ""
+    }
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let id: str = "minecraft:"
+        id.push(paths[i])
+        if prim.id_hash_full(id) == hash {
+            return name_from_path(paths[i])
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Returns the display name of a vanilla flower item hash (`xxh64("minecraft:poppy", 0)`), or empty.
+pub fn flower_name_from_hash(hash: u64) -> str {
+    names_find(NAMES_FLOWERS, hash)
+}
+
+/// Returns the display name of a vanilla mob type hash, or empty for an unknown type.
+pub fn mob_name_from_hash(hash: u64) -> str {
+    let hostile: str = names_find(NAMES_HOSTILE, hash)
+    if !hostile.is_empty() {
+        return hostile
+    }
+    names_find(NAMES_PASSIVE, hash)
+}
+
+/// Returns true when a mob is hostile, from the host flag or the vanilla type.
+pub fn mob_is_hostile(hash: u64, flags: u32) -> bool {
+    (flags & marrow.ENTITY_FLAG_HOSTILE) != 0u32 || !names_find(NAMES_HOSTILE, hash).is_empty()
+}
+
+/// Returns the path of a block state name: `minecraft:beehive[facing=north]` becomes `beehive`.
+pub fn block_path(state_name: str) -> str {
+    let end: u64 = state_name.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < state_name.len() {
+        let b: u8 = state_name.byte(i)
+        if b == '[' {
+            end = i
+            break
+        }
+        if b == ':' {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    state_name[start..end].clone()
+}
+
+/// Returns the display name of a block state name, as prompts and `ActionLexicon` targets spell it.
+pub fn block_display_name(state_name: str) -> str {
+    name_from_path(std.text.ascii_lower_str(block_path(state_name)))
+}
+
+/// Returns true when a block state name is in the vanilla flower tag. Potted flowers are not.
+pub fn block_name_is_flower(state_name: str) -> bool {
+    let path: str = std.text.ascii_lower_str(block_path(state_name))
+    if path.is_empty() {
+        return false
+    }
+    for flower in NAMES_FLOWERS {
+        if flower == path {
+            return true
+        }
+    }
+    false
+}

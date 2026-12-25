@@ -1,0 +1,668 @@
+namespace beeings
+
+// Native 3D world-space speech bubbles via `marrow.Gpu.world_text_draw_outlined`
+// (Minecraft's live `Font`, full Unicode + resource packs, zero bundled font assets)
+// and smooth client-side cosmetic bee spins via `Gpu.entity_pose_offset(POSE_PART_ROOT)`.
+
+/// Maximum width of a bubble text line in font pixels.
+pub const BUBBLE_WRAP_WIDTH_PX: u32 = 125u32
+
+/// Maximum number of rendered bubble text lines.
+pub const BUBBLE_MAX_LINES: u64 = 3u64
+
+/// Vertical spacing between wrapped lines in font pixels (`font.lineHeight + 1`).
+pub const BUBBLE_LINE_HEIGHT_PX: f64 = 10.0f64
+
+/// Fade-out tail duration cap in nanoseconds (850 ms).
+pub const BUBBLE_FADE_NS: u64 = 850_000_000u64
+
+/// Minimum visible alpha byte; bubbles below this fade threshold are skipped.
+pub const BUBBLE_MIN_ALPHA: u8 = 8u8
+
+/// Plate background color `#18130E` at alpha 155, packed as `0xRRGGBBAA`.
+pub const BUBBLE_PLATE_RGBA: u32 = 0x18130E9Bu32
+
+/// World blocks per font pixel (`0.025F` in `BeeBubble.java`).
+pub const BUBBLE_PIXEL_BLOCKS: f32 = 0.025f32
+
+/// Gap in blocks between the top of a bee's bounding box and its bubble.
+pub const BUBBLE_GAP: f64 = 0.15f64
+
+/// Additional vertical lift when the bee displays a custom name tag.
+pub const BUBBLE_NAMETAG_LIFT: f64 = 0.25f64
+
+/// Bounding box height in blocks assumed when the host reports none.
+pub const BUBBLE_FALLBACK_BEE_HEIGHT: f64 = 0.6f64
+
+/// Lowest block light an outlined bubble is lit with, so it stays readable at night.
+pub const BUBBLE_OUTLINE_MIN_LIGHT: u8 = 9u8
+
+/// Share of the remaining distance a bubble moves per client tick when the integrated server supplies positions.
+/// It trails by the same 3 ticks as the vanilla client entity the bubble belongs to.
+pub const BUBBLE_FOLLOW_SERVER: f64 = 0.3333333333333333f64
+
+/// Follow share when the mirrored entities already are the client's own.
+pub const BUBBLE_FOLLOW_CLIENT: f64 = 1.0f64
+
+/// Maximum active client-side cosmetic bee spins tracked at once.
+pub const BUBBLE_MAX_SPINS: u64 = 64u64
+
+// Distance in blocks beyond which a tracked bee counts as teleported and its bubble snaps.
+priv const BUBBLE_SNAP_BLOCKS: f64 = 4.0f64
+
+// 24 deg/tick at 20 ticks/s = 480 deg/s = 8.3775804 rad/s.
+priv const SPIN_RAD_PER_SEC: f64 = 8.377580409572781f64
+priv const TWO_PI: f64 = 6.283185307179586f64
+
+/// Active client speech bubble anchored to a bee entity.
+pub struct BeeBubble {
+    /// Target bee entity handle.
+    pub bee_id: ai.EntityId
+    /// Display text without the leading mood tag.
+    pub text: str
+    /// Parsed mood controlling glyph and palette.
+    pub mood: Mood
+    /// Parsed intensity controlling palette choice.
+    pub intensity: Intensity
+    /// Creation timestamp in nanoseconds from `Core.wall_time_ns`.
+    pub created_ns: u64
+    /// Total lifetime in nanoseconds.
+    pub duration_ns: u64
+    /// True for urgent bubbles that always show.
+    pub urgent: bool
+    /// Followed bee feet position at the latest client tick.
+    pub pos: marrow.Vec3d
+    /// Followed bee feet position one client tick earlier.
+    pub prev_pos: marrow.Vec3d
+    /// True once `pos` holds a real position of the bee.
+    pub tracked: bool
+}
+
+/// Active client-only cosmetic root-pose spin for a happy bee (`POSE_PART_ROOT`).
+@derive(Copy, Eq)
+pub struct BeeSpin {
+    /// Target bee entity handle.
+    pub bee_id: ai.EntityId
+    /// Start timestamp in nanoseconds from `Core.wall_time_ns`.
+    pub started_ns: u64
+    /// Total spin duration in nanoseconds.
+    pub duration_ns: u64
+}
+
+/// Creates a bubble anchored to `bee_id`. Without `pos` it stays hidden until the bee is found.
+pub fn bubble_new(
+    bee_id: ai.EntityId,
+    text: str,
+    mood: Mood,
+    intensity: Intensity,
+    created_ns: u64,
+    duration_ns: u64,
+    urgent: bool,
+    pos: Option<marrow.Vec3d>,
+) -> BeeBubble {
+    let at: marrow.Vec3d = pos ?? marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    BeeBubble {
+        bee_id: bee_id
+        text: text.clone()
+        mood: mood
+        intensity: intensity
+        created_ns: created_ns
+        duration_ns: duration_ns
+        urgent: urgent
+        pos: at
+        prev_pos: at
+        tracked: pos.is_some()
+    }
+}
+
+/// Returns the leading mood glyph for a mood, or an empty string when none applies.
+pub fn bubble_mood_glyph(mood: Mood) -> str {
+    match mood {
+        .Loving => "\u{2665}",
+        .Angry => "!",
+        .Curious => "?",
+        .Confused => "?",
+        .Sad => "\u{2026}",
+        .Happy => "\u{266A}",
+        _ => "",
+    }
+}
+
+/// Builds the final bubble display text with the optional mood glyph prefix.
+pub fn bubble_display_text(text: str, mood: Mood) -> str {
+    let glyph: str = bubble_mood_glyph(mood)
+    if glyph.is_empty() {
+        return text.clone()
+    }
+    if text.is_empty() {
+        return glyph.clone()
+    }
+    let out: str = glyph.clone()
+    out.push(" ")
+    out.push(text)
+    out
+}
+
+/// Approximate proportional pixel width of one Unicode scalar for line wrapping (matches vanilla metrics).
+pub fn bubble_char_width_px(cp: u32) -> u32 {
+    if cp == 0x20u32 {
+        return 4u32
+    }
+    if cp == 0x2026u32 {
+        return 8u32
+    }
+    if cp == 0x266Au32 || cp == 0x2665u32 {
+        return 6u32
+    }
+    if cp == '!' || cp == ',' || cp == '.' || cp == ':' || cp == ';' || cp == 'i' || cp == '|' || cp == '\'' {
+        return 2u32
+    }
+    if cp == 'l' || cp == '`' {
+        return 3u32
+    }
+    if cp == 'I' || cp == 't' || cp == '[' || cp == ']' || cp == '(' || cp == ')' || cp == '*' || cp == '"' {
+        return 4u32
+    }
+    if cp == 'f' || cp == 'k' || cp == '{' || cp == '}' || cp == '<' || cp == '>' {
+        return 5u32
+    }
+    if cp == '~' || cp == '@' {
+        return 7u32
+    }
+    6u32
+}
+
+/// Returns the estimated width of a UTF-8 string in font pixels.
+pub fn bubble_text_width_px(s: str) -> u32 {
+    let raw: [u8] = s
+    let pos: u64 = 0u64
+    let width: u32 = 0u32
+    while pos < raw.len() {
+        let (cp, step) = bubble_decode_utf8(raw, pos)
+        width += bubble_char_width_px(cp)
+        pos += step
+    }
+    width
+}
+
+priv fn bubble_decode_utf8(raw: [u8], pos: u64) -> (u32, u64) {
+    let b0: u32 = raw[pos].to_u32()
+    if b0 < 0x80u32 {
+        return (b0, 1u64)
+    }
+    if (b0 & 0xE0u32) == 0xC0u32 && pos + 1u64 < raw.len() {
+        let b1: u32 = raw[pos + 1u64].to_u32()
+        return (((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32), 2u64)
+    }
+    if (b0 & 0xF0u32) == 0xE0u32 && pos + 2u64 < raw.len() {
+        let b1: u32 = raw[pos + 1u64].to_u32()
+        let b2: u32 = raw[pos + 2u64].to_u32()
+        return (((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32), 3u64)
+    }
+    if (b0 & 0xF8u32) == 0xF0u32 && pos + 3u64 < raw.len() {
+        let b1: u32 = raw[pos + 1u64].to_u32()
+        let b2: u32 = raw[pos + 2u64].to_u32()
+        let b3: u32 = raw[pos + 3u64].to_u32()
+        return (
+            ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32),
+            4u64,
+        )
+    }
+    (0x3Fu32, 1u64)
+}
+
+/// Wraps `text` into at most `max_lines` lines within `max_width_px`, appending `…` when truncated.
+pub fn bubble_wrap_lines(text: str, max_width_px: u32, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let limit_lines: u64 = if max_lines == 0u64 { 1u64 } else { max_lines }
+    let limit_w: u32 = if max_width_px < 16u32 { 16u32 } else { max_width_px }
+    if text.is_empty() {
+        out.push("")
+        return out
+    }
+    let raw: [u8] = text
+    let start: u64 = 0u64
+    let truncated: bool = false
+    while start < raw.len() && out.len() < limit_lines {
+        let pos: u64 = start
+        let w: u32 = 0u32
+        let last_space: i64 = -1i64
+        let fit_end: u64 = start
+        while pos < raw.len() {
+            let (cp, step) = bubble_decode_utf8(raw, pos)
+            let cw: u32 = bubble_char_width_px(cp)
+            if w + cw > limit_w && pos > start {
+                break
+            }
+            if cp == 0x20u32 {
+                last_space = pos.to_i64()
+            }
+            w += cw
+            pos += step
+            fit_end = pos
+        }
+        if fit_end >= raw.len() {
+            out.push(text[start..raw.len()].clone())
+            start = raw.len()
+            break
+        }
+        let line_end: u64 = fit_end
+        let next_start: u64 = fit_end
+        if last_space >= start.to_i64() {
+            line_end = last_space.to_u64()
+            next_start = line_end + 1u64
+        }
+        if out.len() + 1u64 == limit_lines {
+            truncated = true
+            let ell_line: str = bubble_trim_for_ellipsis(text[start..line_end].clone(), limit_w)
+            out.push(ell_line)
+            start = raw.len()
+            break
+        }
+        out.push(text[start..line_end].clone())
+        start = next_start
+    }
+    if out.is_empty() {
+        out.push("")
+    }
+    let _used: bool = truncated
+    out
+}
+
+priv fn bubble_trim_for_ellipsis(line: str, max_w: u32) -> str {
+    let trimmed: str = line.trim()
+    let ell_w: u32 = bubble_char_width_px(0x2026u32)
+    let raw: [u8] = trimmed
+    let pos: u64 = 0u64
+    let w: u32 = 0u32
+    let cut: u64 = 0u64
+    while pos < raw.len() {
+        let (cp, step) = bubble_decode_utf8(raw, pos)
+        let cw: u32 = bubble_char_width_px(cp)
+        if w + cw + ell_w > max_w && pos > 0u64 {
+            break
+        }
+        w += cw
+        pos += step
+        cut = pos
+    }
+    let res: str = trimmed[0u64..cut].trim().clone()
+    res.push("\u{2026}")
+    res
+}
+
+/// Returns true when the bubble lifetime has elapsed at `now_ns`.
+pub fn bubble_is_expired(b: BeeBubble, now_ns: u64) -> bool {
+    if b.duration_ns == 0u64 {
+        return true
+    }
+    if now_ns <= b.created_ns {
+        return false
+    }
+    now_ns - b.created_ns >= b.duration_ns
+}
+
+/// Returns the fade opacity in `[0, 1]` for `b` at `now_ns`.
+pub fn bubble_opacity(b: BeeBubble, now_ns: u64) -> f32 {
+    let elapsed: u64 = if now_ns > b.created_ns { now_ns - b.created_ns } else { 0u64 }
+    if elapsed >= b.duration_ns || b.duration_ns == 0u64 {
+        return 0.0f32
+    }
+    let remaining: u64 = b.duration_ns - elapsed
+    let fade_ns: u64 = if b.duration_ns < BUBBLE_FADE_NS {
+        b.duration_ns
+    } else {
+        BUBBLE_FADE_NS
+    }
+    if fade_ns == 0u64 {
+        return 0.0f32
+    }
+    let ratio: f32 = remaining.to_f32() / fade_ns.to_f32()
+    if ratio > 1.0f32 {
+        1.0f32
+    } else if ratio < 0.0f32 {
+        0.0f32
+    } else {
+        ratio
+    }
+}
+
+/// Returns the fade alpha byte (`0..255`) for `b` at `now_ns`.
+pub fn bubble_alpha(b: BeeBubble, now_ns: u64) -> u8 {
+    let op: f32 = bubble_opacity(b, now_ns)
+    let scaled: f32 = 255.0f32 * op
+    let rounded: f32 = scaled + 0.5f32
+    if rounded <= 0.0f32 {
+        return 0u8
+    }
+    if rounded >= 255.0f32 {
+        return 255u8
+    }
+    rounded.to_u32().to_u8()
+}
+
+/// Scales the alpha channel of a `0xRRGGBBAA` color by `fade_alpha / 255`.
+@budget(max_heap_allocs: 0)
+pub fn bubble_scale_rgba_alpha(rgba: u32, fade_alpha: u8) -> u32 {
+    let base_a: u32 = rgba & 0xFFu32
+    let scaled_a: u32 = (base_a * fade_alpha.to_u32() + 127u32) / 255u32
+    (rgba & 0xFFFF_FF00u32) | (scaled_a & 0xFFu32)
+}
+
+priv fn bubbles_remove(mut bubbles: Vec<BeeBubble>, i: u64) -> bool {
+    if i >= bubbles.len() {
+        return false
+    }
+    try {
+        let _old: BeeBubble = bubbles.remove(i)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+/// Inserts a bubble, replacing any existing bubble for the same bee and enforcing the player cap.
+pub fn bubbles_add(mut bubbles: Vec<BeeBubble>, move b: BeeBubble, max_bubbles: u32) -> bool {
+    let i: u64 = 0u64
+    while i < bubbles.len() {
+        if bubbles[i].bee_id.bits == b.bee_id.bits {
+            if !bubbles_remove(mut bubbles, i) {
+                return false
+            }
+            bubbles.push(move b)
+            return true
+        }
+        i += 1u64
+    }
+    let cap: u64 = if max_bubbles < 1u32 { 1u64 } else { max_bubbles.to_u64() }
+    let hard_cap: u64 = cap + 16u64
+    if bubbles.len() >= cap {
+        let victim: i64 = -1i64
+        let oldest: u64 = std.u64.MAX
+        let k: u64 = 0u64
+        while k < bubbles.len() {
+            if !bubbles[k].urgent {
+                let t: u64 = bubbles[k].created_ns
+                if t < oldest {
+                    oldest = t
+                    victim = k.to_i64()
+                }
+            }
+            k += 1u64
+        }
+        if victim < 0i64 {
+            if !b.urgent {
+                return false
+            }
+            if bubbles.len() >= hard_cap {
+                let any_victim: u64 = 0u64
+                let any_oldest: u64 = bubbles[0u64].created_ns
+                let m: u64 = 1u64
+                while m < bubbles.len() {
+                    if bubbles[m].created_ns < any_oldest {
+                        any_oldest = bubbles[m].created_ns
+                        any_victim = m
+                    }
+                    m += 1u64
+                }
+                let _evicted: bool = bubbles_remove(mut bubbles, any_victim)
+            }
+        } else {
+            if !bubbles_remove(mut bubbles, victim.to_u64()) && !b.urgent {
+                return false
+            }
+        }
+    }
+    bubbles.push(move b)
+    true
+}
+
+/// Removes all bubbles expired at `now_ns`.
+pub fn bubbles_expire(mut bubbles: Vec<BeeBubble>, now_ns: u64) {
+    let i: u64 = 0u64
+    while i < bubbles.len() {
+        if bubble_is_expired(bubbles[i], now_ns) {
+            if !bubbles_remove(mut bubbles, i) {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Removes every active bubble.
+pub fn bubbles_clear(mut bubbles: Vec<BeeBubble>) {
+    bubbles.clear()
+}
+
+/// Returns the number of active bubbles.
+pub fn bubbles_count(bubbles: Vec<BeeBubble>) -> u64 {
+    bubbles.len()
+}
+
+/// Inserts or replaces an active client-side cosmetic spin for `bee_id`.
+pub fn spins_add(mut spins: Vec<BeeSpin>, bee_id: ai.EntityId, started_ns: u64, duration_ns: u64) {
+    let i: u64 = 0u64
+    while i < spins.len() {
+        if spins[i].bee_id.bits == bee_id.bits {
+            spins[i] = BeeSpin { bee_id, started_ns, duration_ns }
+            return
+        }
+        i += 1u64
+    }
+    if spins.len() >= BUBBLE_MAX_SPINS {
+        let _drop: bool = try {
+            let _old: BeeSpin = spins.remove(0u64)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+    }
+    spins.push(BeeSpin { bee_id, started_ns, duration_ns })
+}
+
+/// Removes expired cosmetic spins at `now_ns`.
+pub fn spins_expire(mut spins: Vec<BeeSpin>, now_ns: u64) {
+    let i: u64 = 0u64
+    while i < spins.len() {
+        let expired: bool = spins[i].duration_ns == 0u64
+            || (now_ns > spins[i].started_ns && now_ns - spins[i].started_ns >= spins[i].duration_ns)
+        if expired {
+            let ok: bool = try {
+                let _old: BeeSpin = spins.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            if !ok {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Applies per-frame client-only cosmetic root-pose yaw spin (`POSE_PART_ROOT`) for active happy spins.
+pub fn spins_apply_poses(spins: Vec<BeeSpin>, now_ns: u64) needs { marrow.Gpu } {
+    let i: u64 = 0u64
+    while i < spins.len() {
+        let s: BeeSpin = spins[i]
+        if s.duration_ns > 0u64 && now_ns >= s.started_ns && now_ns - s.started_ns < s.duration_ns {
+            let elapsed_s: f64 = (now_ns - s.started_ns).to_f64() / 1_000_000_000.0f64
+            let raw_rad: f64 = elapsed_s * SPIN_RAD_PER_SEC
+            let turns: f64 = std.f64.floor(raw_rad / TWO_PI)
+            let y_rot: f32 = (raw_rad - turns * TWO_PI).to_f32()
+            let _applied: bool = marrow.Gpu.entity_pose_offset(
+                s.bee_id,
+                marrow.POSE_PART_ROOT,
+                [0.0f32, y_rot, 0.0f32],
+                [0.0f32, 0.0f32, 0.0f32],
+            )
+        }
+        i += 1u64
+    }
+}
+
+priv fn vec3d_lerp(a: marrow.Vec3d, b: marrow.Vec3d, t: f64) -> marrow.Vec3d {
+    marrow.Vec3d {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+        z: a.z + (b.z - a.z) * t
+    }
+}
+
+priv fn vec3d_dist2(a: marrow.Vec3d, b: marrow.Vec3d) -> f64 {
+    let dx: f64 = a.x - b.x
+    let dy: f64 = a.y - b.y
+    let dz: f64 = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Moves every bubble after its bee once per client tick. Rendering interpolates between the last two ticks,
+/// because the host reports entity positions only 20 times per second.
+pub fn bubbles_follow(mut bubbles: Vec<BeeBubble>, share: f64) needs { marrow.WorldRead } {
+    let i: u64 = 0u64
+    while i < bubbles.len() {
+        bubbles[i].prev_pos = bubbles[i].pos
+        if marrow.WorldRead.entity_get(bubbles[i].bee_id) is .Some(info) {
+            if !bubbles[i].tracked || vec3d_dist2(info.pos, bubbles[i].pos) > BUBBLE_SNAP_BLOCKS * BUBBLE_SNAP_BLOCKS {
+                bubbles[i].pos = info.pos
+                bubbles[i].prev_pos = info.pos
+                bubbles[i].tracked = true
+            } else {
+                bubbles[i].pos = vec3d_lerp(bubbles[i].pos, info.pos, share)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Computes the unit camera-up vector `[ux, uy, uz]` from Minecraft camera `(yaw_deg, pitch_deg)`.
+@budget(max_heap_allocs: 0)
+pub fn bubble_camera_up(yaw_deg: f32, pitch_deg: f32) -> [f64; 3] {
+    let yaw: f64 = yaw_deg.to_f64() * 0.017453292519943295f64
+    let pitch: f64 = pitch_deg.to_f64() * 0.017453292519943295f64
+    let sy: f64 = std.f64.sin(yaw)
+    let cy: f64 = std.f64.cos(yaw)
+    let sp: f64 = std.f64.sin(pitch)
+    let cp: f64 = std.f64.cos(pitch)
+    [-sy * sp, cp, cy * sp]
+}
+
+priv fn bee_has_custom_name(bee_id: ai.EntityId) -> bool needs { marrow.WorldRead } {
+    let buf: [u8; 64] = [0u8; 64]
+    marrow.WorldRead.entity_custom_name(bee_id, mut buf) > 0i64
+}
+
+/// Draws all visible bubbles in 3D world space using Minecraft's live `Font` via `Gpu.world_text_draw_outlined`.
+/// Call every frame from `.WorldRenderInstanced`.
+pub fn bubbles_render(
+    mut bubbles: Vec<BeeBubble>,
+    style: str,
+    radius: f64,
+    now_ns: u64,
+) needs { marrow.Gpu, marrow.WorldRead } {
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if !std.f32.is_finite(cam.yaw) || !std.f32.is_finite(cam.pitch) {
+        return
+    }
+    let eye: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
+    let up: [f64; 3] = bubble_camera_up(cam.yaw, cam.pitch)
+    let partial: f64 = std.f64.clamp(cam.partial_tick.to_f64(), 0.0f64, 1.0f64)
+    let plate: bool = std.text.eq_ignore_ascii_case(style, BUBBLE_STYLE_PLATE)
+    let id_quat: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let line_step: f64 = BUBBLE_LINE_HEIGHT_PX * BUBBLE_PIXEL_BLOCKS.to_f64()
+    let half_line: f64 = line_step * 0.5f64
+
+    let builder: marrow.WorldTextBuilder = marrow.WorldTextBuilder.new()
+    let i: u64 = 0u64
+    while i < bubbles.len() {
+        let idx: u64 = i
+        i += 1u64
+        let alpha: u8 = bubble_alpha(bubbles[idx], now_ns)
+        if alpha < BUBBLE_MIN_ALPHA {
+            continue
+        }
+        let info_opt: Option<marrow.EntityInfo> = marrow.WorldRead.entity_get(bubbles[idx].bee_id)
+        let .Some(info) = info_opt else { continue }
+        if info.dim != cam.dim || (info.flags & marrow.ENTITY_FLAG_INVISIBLE) != 0u32 {
+            continue
+        }
+        if !bubbles[idx].tracked {
+            bubbles[idx].pos = info.pos
+            bubbles[idx].prev_pos = info.pos
+            bubbles[idx].tracked = true
+        }
+        let feet: marrow.Vec3d = vec3d_lerp(bubbles[idx].prev_pos, bubbles[idx].pos, partial)
+        if vec3d_dist2(feet, eye) > radius * radius {
+            continue
+        }
+        let box_h: f64 = info.bb_max.y - info.bb_min.y
+        let height: f64 = if std.f64.is_finite(box_h) && box_h > 0.0f64 { box_h } else { BUBBLE_FALLBACK_BEE_HEIGHT }
+        let name_lift: f64 = if bee_has_custom_name(bubbles[idx].bee_id) { BUBBLE_NAMETAG_LIFT } else { 0.0f64 }
+        let anchor_y: f64 = feet.y + height + BUBBLE_GAP + name_lift
+
+        let lines: Vec<str> = bubble_wrap_lines(
+            bubble_display_text(bubbles[idx].text, bubbles[idx].mood),
+            BUBBLE_WRAP_WIDTH_PX,
+            BUBBLE_MAX_LINES,
+        )
+        let fore: u32 = mood_rgba(bubbles[idx].mood, bubbles[idx].intensity, alpha)
+        let outline: u32 = if plate { 0u32 } else { mood_outline_rgba(bubbles[idx].mood, bubbles[idx].intensity, alpha) }
+        let plate_bg: u32 = if plate { bubble_scale_rgba_alpha(BUBBLE_PLATE_RGBA, alpha) } else { 0u32 }
+        let flags: u16 = if plate {
+            marrow.WORLD_TEXT_ALIGN_CENTER
+                | marrow.WORLD_TEXT_FLAG_VCENTER
+                | marrow.WORLD_TEXT_FLAG_BILLBOARD
+                | marrow.WORLD_TEXT_FLAG_SHADOW
+                | marrow.WORLD_TEXT_FLAG_AUTO_LIGHT
+        } else {
+            marrow.WORLD_TEXT_ALIGN_CENTER
+                | marrow.WORLD_TEXT_FLAG_VCENTER
+                | marrow.WORLD_TEXT_FLAG_BILLBOARD
+                | marrow.WORLD_TEXT_FLAG_AUTO_LIGHT
+                | marrow.WORLD_TEXT_FLAG_MIN_LIGHT
+        }
+        let min_blk: u8 = if plate { 0u8 } else { BUBBLE_OUTLINE_MIN_LIGHT }
+
+        let n_lines: u64 = lines.len()
+        let li: u64 = 0u64
+        while li < n_lines {
+            if !lines[li].is_empty() {
+                let offset_up: f64 = (n_lines - 1u64 - li).to_f64() * line_step + half_line
+                let pos: [f64; 3] = [
+                    feet.x + up[0u64] * offset_up,
+                    anchor_y + up[1u64] * offset_up,
+                    feet.z + up[2u64] * offset_up,
+                ]
+                if marrow.WorldTextBuilder.push_outlined(
+                    mut builder,
+                    lines[li],
+                    pos,
+                    id_quat,
+                    BUBBLE_PIXEL_BLOCKS,
+                    fore,
+                    outline,
+                    flags,
+                    min_blk,
+                    0u8,
+                ) {
+                    if plate_bg != 0u32 {
+                        let last: u64 = builder.cmds.len() - 1u64
+                        builder.cmds[last].bg_rgba = plate_bg
+                    }
+                }
+            }
+            li += 1u64
+        }
+    }
+    if !builder.cmds.is_empty() {
+        let _drawn: u32 = marrow.Gpu.world_text_draw_outlined(
+            builder.cmds.view_of(),
+            builder.pool.view_of(),
+            builder.outlines.view_of(),
+        )
+    }
+}

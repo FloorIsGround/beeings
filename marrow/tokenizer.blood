@@ -1,0 +1,376 @@
+namespace beeings
+
+// SentencePiece-style (GGUF "llama") tokenizer matching the Beeings Java engine:
+// greedy highest-score bigram merges, then re-segmentation with byte fallback.
+
+/// Tokenizer type code for control tokens.
+pub const TOKEN_TYPE_CONTROL: i32 = 3i32
+
+/// Tokenizer type code for byte-fallback tokens.
+pub const TOKEN_TYPE_BYTE: i32 = 6i32
+
+/// SentencePiece space marker piece.
+pub const SPACE_PIECE: str = "▁"
+
+/// One code-point symbol in the linked merge list.
+@derive(Copy)
+priv struct Sym {
+    priv prev: i64
+    priv next: i64
+    priv start: u64
+    priv len: u64
+}
+
+/// One candidate bigram in the merge priority queue.
+@derive(Copy)
+priv struct Bigram {
+    priv left: i64
+    priv right: i64
+    priv score: f32
+    priv size: u64
+}
+
+/// Reverse merge split positions recorded for a candidate piece.
+@derive(Copy)
+priv struct MergeInfo {
+    priv start1: u64
+    priv len1: u64
+    priv start2: u64
+    priv len2: u64
+}
+
+/// Loaded SentencePiece/SPM tokenizer vocabulary.
+pub struct Tokenizer {
+    pub pieces: Vec<str>
+    pub scores: Vec<f32>
+    pub types: Vec<i32>
+    pub id_of: Map<str, u32>
+    pub byte_token: Vec<i32>
+    pub add_space_prefix: bool
+    pub bos: u32
+    pub eos: u32
+}
+
+/// Build a tokenizer from parsed GGUF metadata.
+pub fn tokenizer_from_gguf(g: Gguf) -> Result<Tokenizer, str> {
+    let pieces = g.get_strings("tokenizer.ggml.tokens")?
+    let scores = g.get_f32s("tokenizer.ggml.scores")?
+    let types = g.get_i32s("tokenizer.ggml.token_type")?
+    let n = pieces.len()
+    if scores.len() != n || types.len() != n {
+        return .Err("tokenizer arrays have mismatched lengths")
+    }
+    let id_of: Map<str, u32> = Map.new()
+    let byte_token = Vec.filled<i32>(256u64, -1i32)
+    let i: u64 = 0u64
+    while i < n {
+        let p = pieces[i]
+        if !id_of.contains_str(p) {
+            id_of.insert(p.clone(), i.to_u32())
+        }
+        let ty = types[i]
+        if ty == TOKEN_TYPE_BYTE && p.len() == 6u64 && p.starts_with("<0x") {
+            let hi = hex_digit(p.byte(3u64))
+            let lo = hex_digit(p.byte(4u64))
+            if hi >= 0i32 && lo >= 0i32 {
+                let b = (hi * 16i32 + lo).to_u64()
+                byte_token.items.set(b, i.to_i32())
+            }
+        }
+        i += 1u64
+    }
+    let bos: u32 = g.get_int("tokenizer.ggml.bos_token_id", 1i64).to_u32()
+    let eos: u32 = g.get_int("tokenizer.ggml.eos_token_id", 2i64).to_u32()
+    let add_space_prefix = g.get_bool("tokenizer.ggml.add_space_prefix", true)
+    .Ok(Tokenizer {
+        pieces: pieces
+        scores: scores
+        types: types
+        id_of: id_of
+        byte_token: byte_token
+        add_space_prefix: add_space_prefix
+        bos: bos
+        eos: eos
+    })
+}
+
+/// Vocabulary size (number of token pieces).
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
+    t.pieces.len()
+}
+
+/// Exact piece lookup; returns -1 when absent.
+pub fn Tokenizer.token_id(t: Tokenizer, piece: str) -> i32 {
+    match t.id_of.lookup_str(piece) {
+        .Some(id) => id.to_i32()
+        .None => -1i32
+    }
+}
+
+/// Raw piece text for token id `token`.
+pub fn Tokenizer.piece(t: Tokenizer, token: u32) -> str {
+    if token < t.pieces.len() {
+        t.pieces[token.to_u64()].clone()
+    } else {
+        ""
+    }
+}
+
+/// Token type code for token id `token`; -1 when out of range.
+pub fn Tokenizer.token_type(t: Tokenizer, token: u32) -> i32 {
+    if token < t.types.len() {
+        t.types[token.to_u64()]
+    } else {
+        -1i32
+    }
+}
+
+/// Encode plain UTF-8 text into token ids. Special tokens in the text are not recognized.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if text.is_empty() {
+        return out
+    }
+    let prefixed: str = if t.add_space_prefix {
+        let s = " "
+        s.push(text)
+        s
+    } else {
+        text.clone()
+    }
+    let s = prefixed.replace(" ", SPACE_PIECE)
+    let cps = str_to_cps(s)
+    let n = cps.len()
+    let zero = Sym { prev: -1i64, next: -1i64, start: 0u64, len: 0u64 }
+    let syms = Vec.filled<Sym>(n, zero)
+    let i: u64 = 0u64
+    while i < n {
+        let prev: i64 = if i == 0u64 { -1i64 } else { i.to_i64() - 1i64 }
+        let next: i64 = if i + 1u64 < n { (i + 1u64).to_i64() } else { -1i64 }
+        syms.items.set(i, Sym { prev: prev, next: next, start: i, len: 1u64 })
+        i += 1u64
+    }
+    let queue: Vec<Bigram> = Vec.new()
+    let rev: Map<str, MergeInfo> = Map.new()
+    let bi: u64 = 1u64
+    while bi < n {
+        try_add_bigram(t, cps.view_of(), syms, (bi - 1u64).to_i64(), bi.to_i64(), mut queue, mut rev)
+        bi += 1u64
+    }
+    while queue.len() > 0u64 {
+        let bg = heap_pop(mut queue)
+        let li = bg.left.to_u64()
+        let ri = bg.right.to_u64()
+        let l = syms[li]
+        let r = syms[ri]
+        if l.len == 0u64 || r.len == 0u64 || l.len + r.len != bg.size {
+            // Stale candidate; skip.
+        } else {
+            let merged = Sym { prev: l.prev, next: r.next, start: l.start, len: l.len + r.len }
+            syms.items.set(li, merged)
+            syms.items.set(ri, Sym { prev: r.prev, next: r.next, start: r.start, len: 0u64 })
+            if r.next >= 0i64 {
+                let rni = r.next.to_u64()
+                let rn = syms[rni]
+                syms.items.set(rni, Sym { prev: bg.left, next: rn.next, start: rn.start, len: rn.len })
+            }
+            try_add_bigram(t, cps.view_of(), syms, l.prev, bg.left, mut queue, mut rev)
+            try_add_bigram(t, cps.view_of(), syms, bg.left, merged.next, mut queue, mut rev)
+        }
+    }
+    let cur: i64 = 0i64
+    while cur >= 0i64 {
+        let y = syms[cur.to_u64()]
+        let piece = cps_slice_to_str(cps.view_of(), y.start, y.len)
+        resegment(t, piece, rev, mut out)
+        cur = y.next
+    }
+    out
+}
+
+/// Append the bytes produced by one token to `sink`; control tokens emit nothing.
+pub fn Tokenizer.decode_into(t: Tokenizer, token: u32, mut sink: std.bytes.Bytes) {
+    if token >= t.pieces.len() {
+        return
+    }
+    let ty = t.types[token.to_u64()]
+    if ty == TOKEN_TYPE_CONTROL {
+        return
+    }
+    let p = t.pieces[token.to_u64()]
+    if ty == TOKEN_TYPE_BYTE {
+        if p.len() >= 5u64 {
+            let hi = hex_digit(p.byte(3u64))
+            let lo = hex_digit(p.byte(4u64))
+            if hi >= 0i32 && lo >= 0i32 {
+                sink.push_byte((hi * 16i32 + lo).to_u8())
+            }
+        }
+        return
+    }
+    let replaced = p.replace(SPACE_PIECE, " ")
+    sink.push_str(replaced)
+}
+
+/// Decode a list of token ids into UTF-8 text (lossy on partial byte sequences).
+pub fn Tokenizer.decode(t: Tokenizer, tokens: [u32]) -> str {
+    let sink = std.bytes.Bytes.with_capacity(tokens.len() * 4u64)
+    for tok in tokens {
+        t.decode_into(tok, mut sink)
+    }
+    std.text.from_utf8_lossy(sink.view_of())
+}
+
+priv fn str_to_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        out.push(c.to_u64().to_u32())
+    }
+    out
+}
+
+priv fn cps_slice_to_str(cps: [u32], start: u64, len: u64) -> str {
+    let out = std.text.with_capacity(len * 4u64 + 4u64)
+    let i: u64 = 0u64
+    while i < len {
+        std.text.push_scalar(mut out, cps[start + i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn hex_digit(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_i32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_i32() + 10i32
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A').to_i32() + 10i32
+    } else {
+        -1i32
+    }
+}
+
+priv fn bigram_higher(a: Bigram, b: Bigram) -> bool {
+    if a.score > b.score {
+        true
+    } else if a.score < b.score {
+        false
+    } else if a.left < b.left {
+        true
+    } else if a.left > b.left {
+        false
+    } else {
+        a.right < b.right
+    }
+}
+
+priv fn heap_push(mut q: Vec<Bigram>, item: Bigram) {
+    q.push(item)
+    let i = q.len() - 1u64
+    let going = true
+    while going && i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        let child_v = q[i]
+        let parent_v = q[parent]
+        if bigram_higher(child_v, parent_v) {
+            q.items.set(i, parent_v)
+            q.items.set(parent, child_v)
+            i = parent
+        } else {
+            going = false
+        }
+    }
+}
+
+priv fn heap_pop(mut q: Vec<Bigram>) -> Bigram {
+    let n = q.len()
+    let root = q[0]
+    let last = q[n - 1u64]
+    q.truncate(n - 1u64)
+    if n > 1u64 {
+        q.items.set(0, last)
+        let size = n - 1u64
+        let pos: u64 = 0u64
+        let going = true
+        while going {
+            let child = pos * 2u64 + 1u64
+            if child >= size {
+                going = false
+            } else {
+                let right = child + 1u64
+                let best = child
+                if right < size && bigram_higher(q[right], q[child]) {
+                    best = right
+                }
+                if bigram_higher(q[best], q[pos]) {
+                    let a = q[pos]
+                    let b = q[best]
+                    q.items.set(pos, b)
+                    q.items.set(best, a)
+                    pos = best
+                } else {
+                    going = false
+                }
+            }
+        }
+    }
+    root
+}
+
+priv fn try_add_bigram(
+    t: Tokenizer,
+    cps: [u32],
+    syms: Vec<Sym>,
+    left: i64,
+    right: i64,
+    mut queue: Vec<Bigram>,
+    mut rev: Map<str, MergeInfo>,
+) {
+    if left < 0i64 || right < 0i64 {
+        return
+    }
+    let l = syms[left.to_u64()]
+    let r = syms[right.to_u64()]
+    let total = l.len + r.len
+    let text = cps_slice_to_str(cps, l.start, total)
+    match t.id_of.lookup_str(text) {
+        .Some(id) => {
+            let score = t.scores[id.to_u64()]
+            heap_push(mut queue, Bigram { left: left, right: right, score: score, size: total })
+            rev.insert(text, MergeInfo { start1: l.start, len1: l.len, start2: r.start, len2: r.len })
+        }
+        .None => {}
+    }
+}
+
+priv fn resegment(t: Tokenizer, text: str, rev: Map<str, MergeInfo>, mut out: Vec<u32>) {
+    match t.id_of.lookup_str(text) {
+        .Some(id) => {
+            out.push(id)
+            return
+        }
+        .None => {}
+    }
+    match rev.lookup_str(text) {
+        .None => {
+            let bytes = std.bytes.of_str(text)
+            for b in bytes {
+                let ti = t.byte_token[b.to_u64()]
+                if ti >= 0i32 {
+                    out.push(ti.to_u32())
+                } else {
+                    out.push(0u32)
+                }
+            }
+        }
+        .Some(m) => {
+            let cps = str_to_cps(text)
+            let base = m.start1
+            let lstr = cps_slice_to_str(cps.view_of(), 0u64, m.len1)
+            let rstr = cps_slice_to_str(cps.view_of(), m.start2 - base, m.len2)
+            resegment(t, lstr, rev, mut out)
+            resegment(t, rstr, rev, mut out)
+        }
+    }
+}

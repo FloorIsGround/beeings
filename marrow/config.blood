@@ -1,0 +1,729 @@
+namespace beeings
+
+/// Bundled 12M BeeLLM model identifier.
+pub const MODEL_12M: str = "12m"
+
+/// Bundled 1M BeeLLM model identifier.
+pub const MODEL_1M: str = "1m"
+
+/// Canned stub brain model identifier.
+pub const MODEL_STUB: str = "stub"
+
+/// Bubble style using outlined text without a background plate.
+pub const BUBBLE_STYLE_OUTLINE: str = "outline"
+
+/// Bubble style using a dark background plate.
+pub const BUBBLE_STYLE_PLATE: str = "plate"
+
+priv const CFG_KEY_ENABLED: str = "beeings.enabled"
+priv const CFG_KEY_BEHAVIOURS: str = "beeings.behaviours"
+priv const CFG_KEY_TEMPERAMENT: str = "beeings.temperament"
+priv const CFG_KEY_RADIUS: str = "beeings.radius"
+priv const CFG_KEY_COOLDOWN_SECONDS: str = "beeings.cooldown_seconds"
+priv const CFG_KEY_MAX_QUEUED_JOBS: str = "beeings.max_queued_jobs"
+priv const CFG_KEY_BUBBLE_DURATION_SECONDS: str = "beeings.bubble_duration_seconds"
+priv const CFG_KEY_BUBBLE_STYLE: str = "beeings.bubble_style"
+priv const CFG_KEY_HIDE_BUBBLES_WITH_HUD: str = "beeings.hide_bubbles_with_hud"
+priv const CFG_KEY_PLAYER_RANGE: str = "beeings.player_range"
+priv const CFG_KEY_AMBIENT_COOLDOWN_SECONDS: str = "beeings.ambient_cooldown_seconds"
+priv const CFG_KEY_MAX_REPLIES_PER_SECOND: str = "beeings.max_replies_per_second"
+priv const CFG_KEY_MAX_BUBBLES_PER_PLAYER: str = "beeings.max_bubbles_per_player"
+priv const CFG_KEY_MOOD_SPREAD_CHANCE: str = "beeings.mood_spread_chance"
+priv const CFG_KEY_MODEL: str = "beeings.model"
+
+/// Beeings configuration matching the Java config schema, including the Marrow camera FOV fallback.
+pub struct BeeingsConfig {
+    /// Master enable switch.
+    pub enabled: bool
+    /// Whether directive behaviours are enabled.
+    pub behaviours: bool
+    /// Base chance the model overrides a soft rule (0..1).
+    pub temperament: f64
+    /// Event radius in blocks (1..64).
+    pub radius: f64
+    /// Per-bee reaction cooldown in seconds (0..300).
+    pub cooldown_seconds: f64
+    /// Maximum queued brain jobs (1..16).
+    pub max_queued_jobs: u32
+    /// Bubble lifetime in seconds (0.5..60).
+    pub bubble_duration_seconds: f64
+    /// Bubble visual style (`outline` or `plate`).
+    pub bubble_style: str
+    /// Hide bubbles with the HUD when F1 is pressed.
+    pub hide_bubbles_with_hud: bool
+    /// Player observation range in blocks (4..128).
+    pub player_range: f64
+    /// Ambient remark cooldown in seconds (0..3600).
+    pub ambient_cooldown_seconds: f64
+    /// Server-wide replies per second; 0 picks the automatic model budget (0..200).
+    pub max_replies_per_second: f64
+    /// Maximum bubbles around one player (1..64).
+    pub max_bubbles_per_player: u32
+    /// Chance an ambient remark spreads a nearby mood (0..1).
+    pub mood_spread_chance: f64
+    /// Model selector: `12m`, `1m`, or `stub`.
+    pub model: str
+}
+
+/// Returns the exact Java default configuration.
+pub fn config_default() -> BeeingsConfig {
+    BeeingsConfig {
+        enabled: true
+        behaviours: true
+        temperament: 0.3f64
+        radius: 16.0f64
+        cooldown_seconds: 6.0f64
+        max_queued_jobs: 2u32
+        bubble_duration_seconds: 4.0f64
+        bubble_style: BUBBLE_STYLE_OUTLINE
+        hide_bubbles_with_hud: false
+        player_range: 24.0f64
+        ambient_cooldown_seconds: 25.0f64
+        max_replies_per_second: 0.0f64
+        max_bubbles_per_player: 3u32
+        mood_spread_chance: 0.2f64
+        model: MODEL_12M
+    }
+}
+
+priv fn clamp_finite_f64(value: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if !std.f64.is_finite(value) {
+        return fallback
+    }
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn clamp_u32(value: u32, lo: u32, hi: u32) -> u32 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+/// Clamps every numeric configuration field to its Java bounds and applies safe fallbacks.
+pub fn config_clamp(cfg: BeeingsConfig) -> BeeingsConfig {
+    BeeingsConfig {
+        enabled: cfg.enabled
+        behaviours: cfg.behaviours
+        temperament: clamp_finite_f64(cfg.temperament, 0.0f64, 1.0f64, 0.3f64)
+        radius: clamp_finite_f64(cfg.radius, 1.0f64, 64.0f64, 16.0f64)
+        cooldown_seconds: clamp_finite_f64(cfg.cooldown_seconds, 0.0f64, 300.0f64, 6.0f64)
+        max_queued_jobs: clamp_u32(cfg.max_queued_jobs, 1u32, 16u32)
+        bubble_duration_seconds: clamp_finite_f64(
+            cfg.bubble_duration_seconds,
+            0.5f64,
+            60.0f64,
+            4.0f64,
+        )
+        bubble_style: cfg.bubble_style.clone()
+        hide_bubbles_with_hud: cfg.hide_bubbles_with_hud
+        player_range: clamp_finite_f64(cfg.player_range, 4.0f64, 128.0f64, 24.0f64)
+        ambient_cooldown_seconds: clamp_finite_f64(
+            cfg.ambient_cooldown_seconds,
+            0.0f64,
+            3600.0f64,
+            25.0f64,
+        )
+        max_replies_per_second: clamp_finite_f64(
+            cfg.max_replies_per_second,
+            0.0f64,
+            200.0f64,
+            0.0f64,
+        )
+        max_bubbles_per_player: clamp_u32(cfg.max_bubbles_per_player, 1u32, 64u32)
+        mood_spread_chance: clamp_finite_f64(cfg.mood_spread_chance, 0.0f64, 1.0f64, 0.2f64)
+        model: cfg.model.clone()
+    }
+}
+
+/// Returns true when two configs hold the same settings.
+pub fn config_equals(a: BeeingsConfig, b: BeeingsConfig) -> bool {
+    a.enabled == b.enabled
+        && a.behaviours == b.behaviours
+        && a.temperament == b.temperament
+        && a.radius == b.radius
+        && a.cooldown_seconds == b.cooldown_seconds
+        && a.max_queued_jobs == b.max_queued_jobs
+        && a.bubble_duration_seconds == b.bubble_duration_seconds
+        && a.bubble_style == b.bubble_style
+        && a.hide_bubbles_with_hud == b.hide_bubbles_with_hud
+        && a.player_range == b.player_range
+        && a.ambient_cooldown_seconds == b.ambient_cooldown_seconds
+        && a.max_replies_per_second == b.max_replies_per_second
+        && a.max_bubbles_per_player == b.max_bubbles_per_player
+        && a.mood_spread_chance == b.mood_spread_chance
+        && a.model == b.model
+}
+
+/// Computes the effective server-wide reply budget per second.
+pub fn config_effective_rate(cfg: BeeingsConfig) -> f64 {
+    if cfg.max_replies_per_second > 0.0f64 {
+        return cfg.max_replies_per_second
+    }
+    let model: str = std.text.ascii_lower_str(cfg.model)
+    if model == MODEL_1M || model == MODEL_STUB {
+        20.0f64
+    } else {
+        6.0f64
+    }
+}
+
+priv fn json_looks_number(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.'
+}
+
+priv fn json_skip_ws(s: str, mut i: u64) {
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn json_hex_value(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        ((b - 'a') + 10u8).to_i32()
+    } else if b >= 'A' && b <= 'F' {
+        ((b - 'A') + 10u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+priv fn json_parse_hex4(s: str, at: u64) -> Option<u32> {
+    if at + 4u64 > s.len() {
+        return .None
+    }
+    let v0: i32 = json_hex_value(s.byte(at))
+    let v1: i32 = json_hex_value(s.byte(at + 1u64))
+    let v2: i32 = json_hex_value(s.byte(at + 2u64))
+    let v3: i32 = json_hex_value(s.byte(at + 3u64))
+    if v0 < 0i32 || v1 < 0i32 || v2 < 0i32 || v3 < 0i32 {
+        return .None
+    }
+    .Some(
+        (v0 * 4096i32 + v1 * 256i32 + v2 * 16i32 + v3).to_u32(),
+    )
+}
+
+priv fn json_parse_string(s: str, mut i: u64) -> Option<str> {
+    let n: u64 = s.len()
+    if i >= n || s.byte(i) != '"' {
+        return .None
+    }
+    i += 1u64
+    let out: str = ""
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            i += 1u64
+            return .Some(out)
+        }
+        if b == '\\' {
+            i += 1u64
+            if i >= n {
+                return .None
+            }
+            let e: u8 = s.byte(i)
+            i += 1u64
+            if e == '"' {
+                std.text.push_scalar(mut out, 34u32)
+            } else if e == '\\' {
+                std.text.push_scalar(mut out, 92u32)
+            } else if e == '/' {
+                std.text.push_scalar(mut out, 47u32)
+            } else if e == 'b' {
+                std.text.push_scalar(mut out, 8u32)
+            } else if e == 'f' {
+                std.text.push_scalar(mut out, 12u32)
+            } else if e == 'n' {
+                std.text.push_scalar(mut out, 10u32)
+            } else if e == 'r' {
+                std.text.push_scalar(mut out, 13u32)
+            } else if e == 't' {
+                std.text.push_scalar(mut out, 9u32)
+            } else if e == 'u' {
+                let hi_opt: Option<u32> = json_parse_hex4(s, i)
+                let .Some(hi) = hi_opt else { return .None }
+                i += 4u64
+                let cp: u32 = hi
+                if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                    if i + 6u64 <= n && s.byte(i) == '\\' && s.byte(i + 1u64) == 'u' {
+                        let lo_opt: Option<u32> = json_parse_hex4(s, i + 2u64)
+                        let .Some(lo) = lo_opt else { return .None }
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            cp = 0x10000u32
+                                + ((hi - 0xD800u32) << 10u32)
+                                + (lo - 0xDC00u32)
+                            i += 6u64
+                        } else {
+                            cp = 0xFFFDu32
+                        }
+                    } else {
+                        cp = 0xFFFDu32
+                    }
+                } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                    cp = 0xFFFDu32
+                }
+                std.text.push_scalar(mut out, cp)
+            } else {
+                return .None
+            }
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, i)
+            let cp: u32 = d.c
+            std.text.push_scalar(mut out, cp)
+            i += d.len
+        }
+    }
+    .None
+}
+
+priv fn json_skip_value(s: str, mut i: u64) -> bool {
+    let n: u64 = s.len()
+    if i >= n {
+        return false
+    }
+    let first: u8 = s.byte(i)
+    if first == '"' {
+        if json_parse_string(s, mut i) is .None {
+            return false
+        }
+        return true
+    }
+    if first == '{' || first == '[' {
+        let depth: u64 = 0u64
+        while i < n {
+            let b: u8 = s.byte(i)
+            if b == '"' {
+                if json_parse_string(s, mut i) is .None {
+                    return false
+                }
+            } else if b == '{' || b == '[' {
+                depth += 1u64
+                i += 1u64
+            } else if b == '}' || b == ']' {
+                depth -= 1u64
+                i += 1u64
+                if depth == 0u64 {
+                    return true
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        return false
+    }
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == ',' || b == '}' || b == ']' || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+            || b == 12u8
+        {
+            break
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn json_read_number(s: str, mut i: u64) -> Option<str> {
+    let n: u64 = s.len()
+    if i >= n || !json_looks_number(s.byte(i)) {
+        let _: bool = json_skip_value(s, mut i)
+        return .None
+    }
+    let start: u64 = i
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == ',' || b == '}' || b == ']' || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+            || b == 12u8
+        {
+            break
+        }
+        i += 1u64
+    }
+    if i == start {
+        return .None
+    }
+    .Some(s[start..i].clone())
+}
+
+priv fn json_take_f64(s: str, mut i: u64) -> Option<f64> {
+    let tok_opt: Option<str> = json_read_number(s, mut i)
+    let .Some(tok) = tok_opt else { return .None }
+    let parsed: f64 = try {
+        std.num.parse_f64(tok)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if std.f64.is_finite(parsed) {
+        .Some(parsed)
+    } else {
+        .None
+    }
+}
+
+priv fn json_take_i64(s: str, mut i: u64) -> Option<i64> {
+    let tok_opt: Option<str> = json_read_number(s, mut i)
+    let .Some(tok) = tok_opt else { return .None }
+    let parsed: i64 = try {
+        std.num.parse_i64(tok)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+priv fn json_take_bool(s: str, mut i: u64) -> Option<bool> {
+    let n: u64 = s.len()
+    if i + 4u64 <= n && std.text.matches_at(s, i, "true") {
+        i += 4u64
+        return .Some(true)
+    }
+    if i + 5u64 <= n && std.text.matches_at(s, i, "false") {
+        i += 5u64
+        return .Some(false)
+    }
+    let _: bool = json_skip_value(s, mut i)
+    .None
+}
+
+priv fn json_take_string(s: str, mut i: u64) -> Option<str> {
+    let n: u64 = s.len()
+    if i < n && s.byte(i) == '"' {
+        return json_parse_string(s, mut i)
+    }
+    let _: bool = json_skip_value(s, mut i)
+    .None
+}
+
+priv fn json_is_null(s: str, at: u64) -> bool {
+    at + 4u64 <= s.len() && std.text.matches_at(s, at, "null")
+}
+
+/// Parses a Beeings JSON configuration document, keeping defaults for missing or invalid values.
+pub fn config_from_json(json_text: str) -> BeeingsConfig {
+    let cfg: BeeingsConfig = config_default()
+    let n: u64 = json_text.len()
+    let i: u64 = 0u64
+    json_skip_ws(json_text, mut i)
+    if i >= n || json_text.byte(i) != '{' {
+        return cfg
+    }
+    i += 1u64
+    let mqj_opt: Option<i64> = .None
+    let max_concurrent_opt: Option<i64> = .None
+    let done: bool = false
+    while !done && i < n {
+        json_skip_ws(json_text, mut i)
+        if i >= n {
+            break
+        }
+        let ch: u8 = json_text.byte(i)
+        if ch == '}' {
+            i += 1u64
+            done = true
+        } else if ch == ',' {
+            i += 1u64
+        } else if ch == '"' {
+            let key_opt: Option<str> = json_parse_string(json_text, mut i)
+            if key_opt is .None {
+                break
+            }
+            let .Some(key) = key_opt else { break }
+            json_skip_ws(json_text, mut i)
+            if i >= n || json_text.byte(i) != ':' {
+                break
+            }
+            i += 1u64
+            json_skip_ws(json_text, mut i)
+            if i >= n {
+                break
+            }
+            if json_is_null(json_text, i) {
+                i += 4u64
+            } else if key == "enabled" {
+                let v_opt: Option<bool> = json_take_bool(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.enabled = v
+                }
+            } else if key == "behaviours" {
+                let v_opt: Option<bool> = json_take_bool(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.behaviours = v
+                }
+            } else if key == "hideBubblesWithHud" {
+                let v_opt: Option<bool> = json_take_bool(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.hide_bubbles_with_hud = v
+                }
+            } else if key == "radius" {
+                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.radius = v
+                }
+            } else if key == "cooldownSeconds" {
+                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.cooldown_seconds = v
+                }
+            } else if key == "temperament" {
+                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.temperament = v
+                }
+            } else if key == "maxQueuedJobs" {
+                let v_opt: Option<i64> = json_take_i64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    mqj_opt = .Some(v)
+                }
+            } else if key == "maxConcurrent" {
+                let v_opt: Option<i64> = json_take_i64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    max_concurrent_opt = .Some(v)
+                }
+            } else if key == "bubbleDurationSeconds" {
+                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.bubble_duration_seconds = v
+                }
+            } else if key == "bubbleStyle" {
+                let v_opt: Option<str> = json_take_string(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.bubble_style = v
+                }
+            } else if key == "playerRange" {
+                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.player_range = v
+                }
+            } else if key == "ambientCooldownSeconds" {
+                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.ambient_cooldown_seconds = v
+                }
+            } else if key == "maxRepliesPerSecond" {
+                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.max_replies_per_second = v
+                }
+            } else if key == "maxBubblesPerPlayer" {
+                let v_opt: Option<i64> = json_take_i64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    let clamped: i64 = clamp_i64(v, 1i64, 64i64)
+                    cfg.max_bubbles_per_player = clamped.to_u32()
+                }
+            } else if key == "moodSpreadChance" {
+                let v_opt: Option<f64> = json_take_f64(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.mood_spread_chance = v
+                }
+            } else if key == "model" {
+                let v_opt: Option<str> = json_take_string(json_text, mut i)
+                if v_opt is .Some(v) {
+                    cfg.model = v
+                }
+            } else {
+                let _: bool = json_skip_value(json_text, mut i)
+            }
+        } else {
+            break
+        }
+    }
+    let limit_opt: Option<i64> = if mqj_opt is .Some(_) {
+        mqj_opt
+    } else {
+        max_concurrent_opt
+    }
+    if limit_opt is .Some(v) {
+        let clamped: i64 = clamp_i64(v, 1i64, 16i64)
+        cfg.max_queued_jobs = clamped.to_u32()
+    }
+    config_clamp(cfg)
+}
+
+priv fn clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn parse_bool_text(raw: str, fallback: bool) -> bool {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    if std.text.eq_ignore_ascii_case(t, "true")
+        || std.text.eq_ignore_ascii_case(t, "1")
+        || std.text.eq_ignore_ascii_case(t, "yes")
+        || std.text.eq_ignore_ascii_case(t, "on")
+    {
+        true
+    } else if std.text.eq_ignore_ascii_case(t, "false")
+        || std.text.eq_ignore_ascii_case(t, "0")
+        || std.text.eq_ignore_ascii_case(t, "no")
+        || std.text.eq_ignore_ascii_case(t, "off")
+    {
+        false
+    } else {
+        fallback
+    }
+}
+
+priv fn parse_f64_text(raw: str, fallback: f64) -> f64 {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    let parsed: f64 = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return fallback,
+    }
+    if std.f64.is_finite(parsed) {
+        parsed
+    } else {
+        fallback
+    }
+}
+
+priv fn parse_u32_clamped_text(raw: str, fallback: u32, lo: i64, hi: i64) -> u32 {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    let parsed: i64 = try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } => return fallback,
+        std.Overflow { .. } => return fallback,
+    }
+    clamp_i64(parsed, lo, hi).to_u32()
+}
+
+priv fn parse_str_text(raw: str, fallback: str) -> str {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        fallback
+    } else {
+        t.clone()
+    }
+}
+
+/// Loads every Beeings setting from `marrow.Save` config keys, falling back to defaults and clamping bounds.
+pub fn config_load_marrow() -> BeeingsConfig needs { marrow.Save } {
+    let def: BeeingsConfig = config_default()
+    let cfg: BeeingsConfig = BeeingsConfig {
+        enabled: parse_bool_text(marrow.Save.cfg_get(CFG_KEY_ENABLED, ""), def.enabled)
+        behaviours: parse_bool_text(marrow.Save.cfg_get(CFG_KEY_BEHAVIOURS, ""), def.behaviours)
+        temperament: parse_f64_text(
+            marrow.Save.cfg_get(CFG_KEY_TEMPERAMENT, ""),
+            def.temperament,
+        )
+        radius: parse_f64_text(marrow.Save.cfg_get(CFG_KEY_RADIUS, ""), def.radius)
+        cooldown_seconds: parse_f64_text(
+            marrow.Save.cfg_get(CFG_KEY_COOLDOWN_SECONDS, ""),
+            def.cooldown_seconds,
+        )
+        max_queued_jobs: parse_u32_clamped_text(
+            marrow.Save.cfg_get(CFG_KEY_MAX_QUEUED_JOBS, ""),
+            def.max_queued_jobs,
+            1i64,
+            16i64,
+        )
+        bubble_duration_seconds: parse_f64_text(
+            marrow.Save.cfg_get(CFG_KEY_BUBBLE_DURATION_SECONDS, ""),
+            def.bubble_duration_seconds,
+        )
+        bubble_style: parse_str_text(
+            marrow.Save.cfg_get(CFG_KEY_BUBBLE_STYLE, ""),
+            def.bubble_style,
+        )
+        hide_bubbles_with_hud: parse_bool_text(
+            marrow.Save.cfg_get(CFG_KEY_HIDE_BUBBLES_WITH_HUD, ""),
+            def.hide_bubbles_with_hud,
+        )
+        player_range: parse_f64_text(
+            marrow.Save.cfg_get(CFG_KEY_PLAYER_RANGE, ""),
+            def.player_range,
+        )
+        ambient_cooldown_seconds: parse_f64_text(
+            marrow.Save.cfg_get(CFG_KEY_AMBIENT_COOLDOWN_SECONDS, ""),
+            def.ambient_cooldown_seconds,
+        )
+        max_replies_per_second: parse_f64_text(
+            marrow.Save.cfg_get(CFG_KEY_MAX_REPLIES_PER_SECOND, ""),
+            def.max_replies_per_second,
+        )
+        max_bubbles_per_player: parse_u32_clamped_text(
+            marrow.Save.cfg_get(CFG_KEY_MAX_BUBBLES_PER_PLAYER, ""),
+            def.max_bubbles_per_player,
+            1i64,
+            64i64,
+        )
+        mood_spread_chance: parse_f64_text(
+            marrow.Save.cfg_get(CFG_KEY_MOOD_SPREAD_CHANCE, ""),
+            def.mood_spread_chance,
+        )
+        model: parse_str_text(marrow.Save.cfg_get(CFG_KEY_MODEL, ""), def.model)
+    }
+    config_clamp(cfg)
+}
+
+priv fn bool_text(v: bool) -> str {
+    if v {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Persists every clamped Beeings setting to `marrow.Save` config keys.
+pub fn config_save_marrow(cfg: BeeingsConfig) needs { marrow.Save } {
+    let c: BeeingsConfig = config_clamp(cfg.clone())
+    marrow.Save.cfg_set(CFG_KEY_ENABLED, bool_text(c.enabled))
+    marrow.Save.cfg_set(CFG_KEY_BEHAVIOURS, bool_text(c.behaviours))
+    marrow.Save.cfg_set(CFG_KEY_TEMPERAMENT, "${c.temperament}")
+    marrow.Save.cfg_set(CFG_KEY_RADIUS, "${c.radius}")
+    marrow.Save.cfg_set(CFG_KEY_COOLDOWN_SECONDS, "${c.cooldown_seconds}")
+    marrow.Save.cfg_set(CFG_KEY_MAX_QUEUED_JOBS, "${c.max_queued_jobs}")
+    marrow.Save.cfg_set(CFG_KEY_BUBBLE_DURATION_SECONDS, "${c.bubble_duration_seconds}")
+    marrow.Save.cfg_set(CFG_KEY_BUBBLE_STYLE, c.bubble_style)
+    marrow.Save.cfg_set(CFG_KEY_HIDE_BUBBLES_WITH_HUD, bool_text(c.hide_bubbles_with_hud))
+    marrow.Save.cfg_set(CFG_KEY_PLAYER_RANGE, "${c.player_range}")
+    marrow.Save.cfg_set(CFG_KEY_AMBIENT_COOLDOWN_SECONDS, "${c.ambient_cooldown_seconds}")
+    marrow.Save.cfg_set(CFG_KEY_MAX_REPLIES_PER_SECOND, "${c.max_replies_per_second}")
+    marrow.Save.cfg_set(CFG_KEY_MAX_BUBBLES_PER_PLAYER, "${c.max_bubbles_per_player}")
+    marrow.Save.cfg_set(CFG_KEY_MOOD_SPREAD_CHANCE, "${c.mood_spread_chance}")
+    marrow.Save.cfg_set(CFG_KEY_MODEL, c.model)
+}

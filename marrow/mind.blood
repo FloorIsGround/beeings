@@ -1,0 +1,725 @@
+namespace beeings
+
+/// World event kinds understood by the bee mind.
+@derive(Copy, Eq)
+pub enum BeeEventKind {
+    /// The bee was hurt.
+    Hurt
+    /// The bee's hive was broken.
+    HiveBroken
+    /// A beehive was placed near the bee.
+    HivePlaced
+    /// Honey was taken from the hive.
+    HoneyTaken
+    /// Honey was taken after smoking the hive.
+    HoneyTakenSmoked
+    /// A flower was offered to the bee.
+    FlowerOffered
+    /// A flower was planted near the bee.
+    FlowerPlanted
+    /// A flower the bee was on was broken.
+    FlowerBroken
+    /// A creature arrived near the bee.
+    CreatureArrived
+    /// The bee is in a crowded group of bees.
+    BeeCrowd
+    /// The bee has had no other bee around for a while.
+    Lonely
+    /// The bee met another bee.
+    BeeMeeting
+    /// It started to rain.
+    Rain
+    /// Night fell.
+    Night
+    /// Ambient idle observation.
+    Idle
+}
+
+/// Actionable directive kinds produced by resolving a reply.
+@derive(Copy, Eq)
+pub enum ActionKind {
+    /// No directive.
+    None
+    /// Attack or anger at the actor.
+    Sting
+    /// Follow a friendly actor.
+    Follow
+    /// Hover near a friendly actor.
+    Hover
+    /// Return to the hive.
+    ReturnToHive
+    /// Wander around nearby.
+    Wander
+    /// Spin in place.
+    Spin
+    /// Fly to a named block target.
+    FlyToBlock
+}
+
+/// Resolved directive specification for the game-side goal controller.
+pub struct BeeDirectiveSpec {
+    /// Action to perform.
+    pub action: ActionKind
+    /// Duration in ticks (0 when no action).
+    pub duration_ticks: u32
+    /// Block display name target for `.FlyToBlock`, or empty.
+    pub target_block_name: str
+    /// Mood behaviour used when no nearby block matches `target_block_name`.
+    pub fallback: ActionKind
+    /// True when the directive should trigger anger at the actor.
+    pub trigger_anger: bool
+}
+
+/// Something a bee noticed, with the names that prompts mention.
+pub struct BeeEvent {
+    /// What happened.
+    pub kind: BeeEventKind
+    /// Display name of whoever did it, or empty.
+    pub actor: str
+    /// True when the actor is a hostile mob. Players are never hostile.
+    pub actor_hostile: bool
+    /// True when the actor is a player.
+    pub actor_player: bool
+    /// Display name of the block or item involved, or empty.
+    pub object: str
+}
+
+/// Creates an event nobody caused.
+pub fn bee_event(kind: BeeEventKind) -> BeeEvent {
+    BeeEvent { kind, actor: "", actor_hostile: false, actor_player: false, object: "" }
+}
+
+/// Creates an event caused by an actor, optionally about a block or item.
+pub fn bee_event_by(kind: BeeEventKind, actor: str, hostile: bool, player: bool, object: str) -> BeeEvent {
+    BeeEvent {
+        kind
+        actor: actor.clone()
+        actor_hostile: hostile && !player
+        actor_player: player
+        object: object.clone()
+    }
+}
+
+/// Decision produced by `mind_decide` before calling a brain.
+pub struct MindDecision {
+    /// Prompt text for the brain.
+    pub prompt: str
+    /// Forced start of the reply, or empty when the model chooses the mood.
+    pub prefill: str
+    /// Mood picked by rules, or `.None` when the model decides (even with a caught mood as prefill).
+    pub rule_mood: Option<Mood>
+}
+
+/// What a bee says and does about an event.
+pub struct MindOutcome {
+    /// Reply with the final mood.
+    pub reply: BeeReply
+    /// Behaviour for the game side.
+    pub spec: BeeDirectiveSpec
+}
+
+/// Returns the name of an event kind for logs.
+pub fn event_name(kind: BeeEventKind) -> str {
+    match kind {
+        .Hurt => "Hurt",
+        .HiveBroken => "HiveBroken",
+        .HivePlaced => "HivePlaced",
+        .HoneyTaken => "HoneyTaken",
+        .HoneyTakenSmoked => "HoneyTakenSmoked",
+        .FlowerOffered => "FlowerOffered",
+        .FlowerPlanted => "FlowerPlanted",
+        .FlowerBroken => "FlowerBroken",
+        .CreatureArrived => "CreatureArrived",
+        .BeeCrowd => "BeeCrowd",
+        .Lonely => "Lonely",
+        .BeeMeeting => "BeeMeeting",
+        .Rain => "Rain",
+        .Night => "Night",
+        .Idle => "Idle",
+    }
+}
+
+/// Returns the small stable number of an event kind.
+pub fn event_code(kind: BeeEventKind) -> u32 {
+    match kind {
+        .Hurt => 0u32,
+        .HiveBroken => 1u32,
+        .HivePlaced => 2u32,
+        .HoneyTaken => 3u32,
+        .HoneyTakenSmoked => 4u32,
+        .FlowerOffered => 5u32,
+        .FlowerPlanted => 6u32,
+        .FlowerBroken => 7u32,
+        .CreatureArrived => 8u32,
+        .BeeCrowd => 9u32,
+        .Lonely => 10u32,
+        .BeeMeeting => 11u32,
+        .Rain => 12u32,
+        .Night => 13u32,
+        .Idle => 14u32,
+    }
+}
+
+/// Returns true for HARD events that get urgent priority (hurt, hive broken, honey taken).
+pub fn event_is_urgent(kind: BeeEventKind) -> bool {
+    match kind {
+        .Hurt => true,
+        .HiveBroken => true,
+        .HoneyTaken => true,
+        _ => false,
+    }
+}
+
+/// Returns true for SOFT events where temperament may override the rule mood.
+pub fn event_is_soft(kind: BeeEventKind) -> bool {
+    match kind {
+        .FlowerPlanted => true,
+        .HivePlaced => true,
+        .FlowerOffered => true,
+        .FlowerBroken => true,
+        .HoneyTakenSmoked => true,
+        _ => false,
+    }
+}
+
+/// Returns the dispatch priority of an event: 3 for hard events down to 0 for idle remarks.
+pub fn event_priority(kind: BeeEventKind) -> u32 {
+    match kind {
+        .Hurt => 3u32,
+        .HiveBroken => 3u32,
+        .HoneyTaken => 3u32,
+        .FlowerPlanted => 2u32,
+        .HivePlaced => 2u32,
+        .FlowerBroken => 2u32,
+        .HoneyTakenSmoked => 2u32,
+        .FlowerOffered => 1u32,
+        .Rain => 1u32,
+        .Night => 1u32,
+        .BeeMeeting => 1u32,
+        _ => 0u32,
+    }
+}
+
+/// Returns true for remarks nobody directly caused. They wait for the long ambient cooldown.
+pub fn event_is_ambient(kind: BeeEventKind) -> bool {
+    !event_is_urgent(kind) && !event_is_soft(kind)
+}
+
+@overflow(wrap)
+priv fn java_random_next_int(seed: u64) -> i32 {
+    let internal: u64 = (seed ^ 0x5DEECE66Du64) & 0xFFFFFFFFFFFFu64
+    let next: u64 = (internal * 0x5DEECE66Du64 + 0xBu64) & 0xFFFFFFFFFFFFu64
+    ((next >> 16u64) & 0xFFFFFFFFu64).to_i32()
+}
+
+/// Returns the deterministic per-bee temperament offset (`0.5` for contrarian bees, else `0.0`).
+pub fn bee_personality_bias(bee_id: u64) -> f64 {
+    let next: i32 = java_random_next_int(bee_id)
+    if next % 10i32 == 0i32 {
+        0.5f64
+    } else {
+        0.0f64
+    }
+}
+
+priv fn mind_mood_prefix(mood: Mood) -> str {
+    let out: str = "["
+    out.push(mood_name(mood))
+    out.push(":")
+    out
+}
+
+priv fn mind_rule_mood(kind: BeeEventKind) -> Option<Mood> {
+    match kind {
+        .Hurt => .Some(Mood.Angry),
+        .HiveBroken => .Some(Mood.Angry),
+        .HoneyTaken => .Some(Mood.Angry),
+        .FlowerPlanted => .Some(Mood.Happy),
+        .HivePlaced => .Some(Mood.Happy),
+        .FlowerOffered => .Some(Mood.Happy),
+        .FlowerBroken => .Some(Mood.Sad),
+        .HoneyTakenSmoked => .Some(Mood.Sad),
+        _ => .None,
+    }
+}
+
+priv fn mind_is_catching(mood: Mood) -> bool {
+    match mood {
+        .Happy => true,
+        .Loving => true,
+        .Sad => true,
+        .Confused => true,
+        _ => false,
+    }
+}
+
+/// Builds a mind decision for an event.
+///
+/// A bee that is already angry stays angry in what it says, whatever happens. Otherwise rules pick the mood of hard
+/// events and, unless temperament lets the model decide, of soft ones. A mood caught from a neighbour only seeds
+/// replies the model decides. `rng_roll` is the temperament roll and `pick` selects the prompt wording.
+pub fn mind_decide(
+    event: BeeEvent,
+    bee_id: u64,
+    already_angry: bool,
+    mood_spread: Option<Mood>,
+    temperament: f64,
+    rng_roll: f64,
+    pick: u64,
+) -> MindDecision {
+    let prompt: str = prompt_for_event(event, pick)
+    if already_angry {
+        return MindDecision { prompt, prefill: mind_mood_prefix(Mood.Angry), rule_mood: .Some(Mood.Angry) }
+    }
+    let base: f64 = if std.f64.is_finite(temperament) { temperament } else { 0.3f64 }
+    let raw: f64 = base + bee_personality_bias(bee_id)
+    let chaos: f64 = if raw < 0.0f64 { 0.0f64 } else if raw > 1.0f64 { 1.0f64 } else { raw }
+    let rules_decide: bool = event_is_urgent(event.kind) || (event_is_soft(event.kind) && rng_roll >= chaos)
+    let rule_opt: Option<Mood> = mind_rule_mood(event.kind)
+    if rules_decide && rule_opt is .Some(rule) {
+        return MindDecision { prompt, prefill: mind_mood_prefix(rule), rule_mood: .Some(rule) }
+    }
+    if mood_spread is .Some(nudge) && mind_is_catching(nudge) {
+        return MindDecision { prompt, prefill: mind_mood_prefix(nudge), rule_mood: .None }
+    }
+    MindDecision { prompt, prefill: "", rule_mood: .None }
+}
+
+priv fn mind_is_verb_boundary_ok(phrase: str, at: u64) -> bool {
+    if at == 0u64 {
+        return true
+    }
+    let prev: u8 = phrase.byte(at - 1u64)
+    if prev >= 'a' && prev <= 'z' {
+        return false
+    }
+    if prev >= 'A' && prev <= 'Z' {
+        return false
+    }
+    if prev >= 0x80u8 {
+        return false
+    }
+    true
+}
+
+priv fn mind_find_verb(phrase: str, verb: str) -> i64 {
+    let idx: u64 = try {
+        phrase.find(verb)?
+    } catch {
+        std.NotFound { .. } => return -1i64,
+    }
+    if !mind_is_verb_boundary_ok(phrase, idx) {
+        return -1i64
+    }
+    idx.to_i64()
+}
+
+priv fn mind_strip_preposition(rest: str) -> str {
+    if rest.starts_with("around ") {
+        return rest[7u64..].clone()
+    }
+    if rest.starts_with("about ") {
+        return rest[6u64..].clone()
+    }
+    if rest.starts_with("over ") {
+        return rest[5u64..].clone()
+    }
+    if rest.starts_with("onto ") {
+        return rest[5u64..].clone()
+    }
+    if rest.starts_with("on ") {
+        return rest[3u64..].clone()
+    }
+    if rest.starts_with("to ") {
+        return rest[3u64..].clone()
+    }
+    if rest.starts_with("at ") {
+        return rest[3u64..].clone()
+    }
+    if rest.starts_with("into ") {
+        return rest[5u64..].clone()
+    }
+    if rest.starts_with("near ") {
+        return rest[5u64..].clone()
+    }
+    if rest.starts_with("with ") {
+        return rest[5u64..].clone()
+    }
+    rest.clone()
+}
+
+priv fn mind_strip_fillers(rest: str) -> str {
+    let r: str = rest.clone()
+    let changed: bool = true
+    while changed {
+        changed = false
+        if r.starts_with("the ") {
+            r = r[4u64..].clone()
+            changed = true
+        } else if r.starts_with("an ") {
+            r = r[3u64..].clone()
+            changed = true
+        } else if r.starts_with("a ") {
+            r = r[2u64..].clone()
+            changed = true
+        } else if r.starts_with("your ") {
+            r = r[5u64..].clone()
+            changed = true
+        } else if r.starts_with("my ") {
+            r = r[3u64..].clone()
+            changed = true
+        } else if r.starts_with("his ") {
+            r = r[4u64..].clone()
+            changed = true
+        } else if r.starts_with("her ") {
+            r = r[4u64..].clone()
+            changed = true
+        } else if r.starts_with("its ") {
+            r = r[4u64..].clone()
+            changed = true
+        } else if r.starts_with("some ") {
+            r = r[5u64..].clone()
+            changed = true
+        }
+    }
+    r
+}
+
+priv fn mind_cut_target(rest: str) -> str {
+    let out: str = ""
+    let n: u64 = rest.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = rest.byte(i)
+        if (b >= 'a' && b <= 'z') || b == 32u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    out.trim()
+}
+
+priv fn mind_parse_target(rest: str) -> Option<str> {
+    let r0: str = mind_strip_preposition(rest)
+    let r1: str = mind_strip_fillers(r0)
+    let cut: str = mind_cut_target(r1)
+    if cut.is_empty() {
+        return .None
+    }
+    let words: Vec<str> = cut.split(" ")
+    if words.len() == 0u64 {
+        return .None
+    }
+    let first: str = words[0u64].clone()
+    if first == "you" || first == "me" || first == "herself" {
+        return .None
+    }
+    let out: str = ""
+    out.push(first)
+    if words.len() > 1u64 {
+        let second: str = words[1u64].clone()
+        if !second.ends_with("ly") && second != "and" && second != "is" {
+            out.push(" ")
+            out.push(second)
+        }
+    }
+    .Some(out)
+}
+
+priv fn mind_parse_action(phrase: str) -> Option<ActionParse> {
+    let p: str = mind_normalize_phrase(phrase)
+    let go_to_verbs: [str; 12] = [
+        "hops onto",
+        "hops on",
+        "lands on",
+        "flies to",
+        "dives into",
+        "dives at",
+        "zooms to",
+        "buzzes to",
+        "rests on",
+        "sits on",
+        "visits",
+        "sniffs",
+    ]
+    let spin_verbs: [str; 10] = [
+        "circles",
+        "twirls",
+        "spins",
+        "dances",
+        "does a little",
+        "zips around",
+        "loops",
+        "wiggles",
+        "bounces",
+        "flies in circles",
+    ]
+    let sting_verbs: [str; 3] = ["stings", "attacks", "charges"]
+    let hover_verbs: [str; 6] = [
+        "hugs",
+        "snuggles",
+        "cuddles",
+        "nuzzles",
+        "follows",
+        "hides behind",
+    ]
+    for verb in go_to_verbs {
+        let at: i64 = mind_find_verb(p, verb)
+        if at >= 0i64 {
+            let start: u64 = (at.to_u64()) + verb.len()
+            let rest: str = p[start..].trim()
+            return .Some(ActionParse {
+                kind: ActionKind.FlyToBlock
+                target: mind_parse_target(rest)
+            })
+        }
+    }
+    for verb in spin_verbs {
+        let at: i64 = mind_find_verb(p, verb)
+        if at >= 0i64 {
+            let start: u64 = (at.to_u64()) + verb.len()
+            let rest: str = p[start..].trim()
+            return .Some(ActionParse {
+                kind: ActionKind.Spin
+                target: mind_parse_target(rest)
+            })
+        }
+    }
+    for verb in sting_verbs {
+        let at: i64 = mind_find_verb(p, verb)
+        if at >= 0i64 {
+            let start: u64 = (at.to_u64()) + verb.len()
+            let rest: str = p[start..].trim()
+            return .Some(ActionParse {
+                kind: ActionKind.Sting
+                target: mind_parse_target(rest)
+            })
+        }
+    }
+    for verb in hover_verbs {
+        let at: i64 = mind_find_verb(p, verb)
+        if at >= 0i64 {
+            let start: u64 = (at.to_u64()) + verb.len()
+            let rest: str = p[start..].trim()
+            return .Some(ActionParse {
+                kind: ActionKind.Hover
+                target: mind_parse_target(rest)
+            })
+        }
+    }
+    .None
+}
+
+priv fn mind_normalize_phrase(phrase: str) -> str {
+    let lowered: str = std.text.ascii_lower_str(phrase)
+    let out: str = ""
+    let pending_space: bool = false
+    for cp in lowered.chars() {
+        if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 11u32 || cp == 12u32 || cp == 13u32 {
+            if out.len() > 0u64 {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push(" ")
+                pending_space = false
+            }
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out
+}
+
+priv fn mind_first_action(reply_text: str) -> Option<ActionParse> {
+    let n: u64 = reply_text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if reply_text.byte(i) == '*' {
+            let j: u64 = i + 1u64
+            let found: bool = false
+            while j < n {
+                if reply_text.byte(j) == '*' {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found {
+                return .None
+            }
+            let phrase: str = reply_text[i + 1u64..j].clone()
+            let count: u64 = std.text.char_count(phrase)
+            if count >= 2u64 && count <= 80u64 {
+                let parsed_opt: Option<ActionParse> = mind_parse_action(phrase)
+                if parsed_opt is .Some(parsed) {
+                    return .Some(parsed)
+                }
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn mind_levenshtein(a: str, b: str) -> u64 {
+    let b_len: u64 = b.len()
+    let prev: Vec<u64> = Vec.with_capacity<u64>(b_len + 1u64)
+    let cur: Vec<u64> = Vec.with_capacity<u64>(b_len + 1u64)
+    let j0: u64 = 0u64
+    while j0 <= b_len {
+        prev.push(j0)
+        cur.push(0u64)
+        j0 += 1u64
+    }
+    let a_len: u64 = a.len()
+    let i: u64 = 1u64
+    while i <= a_len {
+        cur[0u64] = i
+        let j: u64 = 1u64
+        while j <= b_len {
+            let cost: u64 = if a.byte(i - 1u64) == b.byte(j - 1u64) {
+                0u64
+            } else {
+                1u64
+            }
+            let del: u64 = cur[j - 1u64] + 1u64
+            let ins: u64 = prev[j] + 1u64
+            let sub: u64 = prev[j - 1u64] + cost
+            let m1: u64 = if del < ins { del } else { ins }
+            cur[j] = if m1 < sub { m1 } else { sub }
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k <= b_len {
+            let t: u64 = prev[k]
+            prev[k] = cur[k]
+            cur[k] = t
+            k += 1u64
+        }
+        i += 1u64
+    }
+    prev[b_len]
+}
+
+priv fn mind_closest_name(wanted: str, candidates: [str]) -> Option<str> {
+    if wanted.is_empty() {
+        return .None
+    }
+    let w: str = std.text.ascii_lower_str(wanted)
+    let suffix: str = " "
+    suffix.push(w)
+    let prefix: str = w.clone()
+    prefix.push(" ")
+    let best: Option<str> = .None
+    let best_score: f64 = std.f64.MAX
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let candidate: str = candidates[i].clone()
+        let n: str = std.text.ascii_lower_str(candidate)
+        let score: f64 = if n == w {
+            0.0f64
+        } else if n.ends_with(suffix) || n.starts_with(prefix) {
+            0.1f64
+        } else {
+            let dist: u64 = mind_levenshtein(w, n)
+            let max_len: u64 = if w.len() > n.len() { w.len() } else { n.len() }
+            if max_len == 0u64 {
+                0.0f64
+            } else {
+                dist.to_f64() / max_len.to_f64()
+            }
+        }
+        if score < best_score {
+            best_score = score
+            best = .Some(candidate)
+        }
+        i += 1u64
+    }
+    if best_score <= 0.34f64 {
+        best
+    } else {
+        .None
+    }
+}
+
+priv fn mind_duration(action: ActionKind) -> u32 {
+    match action {
+        .None => 0u32,
+        .Spin => DIRECTIVE_SPIN_TICKS,
+        _ => DIRECTIVE_DURATION_TICKS,
+    }
+}
+
+/// Resolves a raw model reply (including any prefill) into the final reply and a bounded behaviour.
+///
+/// The model may add flavour but never escalate: `.Sting` needs an actor and either a hard event whose mood rules
+/// picked, or a hostile actor in an ambient event. Real anger is never cancelled by a cute `*action*`.
+pub fn mind_resolve(event: BeeEvent, has_actor: bool, rule_mood: Option<Mood>, raw: str) -> MindOutcome {
+    let reply: BeeReply = reply_parse(raw)
+    if rule_mood is .Some(rule) && reply.mood != rule {
+        // Malformed continuation of the prefill: keep the mood the rules picked.
+        reply.mood = rule
+    }
+    let hostility_allowed: bool = has_actor
+        && (if event_is_urgent(event.kind) {
+            rule_mood is .Some(_)
+        } else {
+            event_is_ambient(event.kind) && event.actor_hostile
+        })
+    let friendly: bool = has_actor && !event.actor_hostile
+    let high: bool = reply.intensity == Intensity.High
+    let mood_action: ActionKind = match reply.mood {
+        .Angry => if hostility_allowed { ActionKind.Sting } else { ActionKind.None },
+        .Happy => if friendly { ActionKind.Follow } else if high { ActionKind.Spin } else { ActionKind.None },
+        .Loving => if friendly { ActionKind.Hover } else { ActionKind.None },
+        .Sad => ActionKind.ReturnToHive,
+        .Confused => ActionKind.Wander,
+        .Curious => ActionKind.Wander,
+        _ => ActionKind.None,
+    }
+    let action: ActionKind = mood_action
+    let target: str = ""
+    if mood_action != ActionKind.Sting && mind_first_action(raw) is .Some(parsed) {
+        match parsed.kind {
+            .Sting => {
+                if hostility_allowed {
+                    action = ActionKind.Sting
+                }
+            },
+            .Spin => { action = ActionKind.Spin },
+            .Hover => {
+                if friendly {
+                    action = ActionKind.Hover
+                }
+            },
+            .FlyToBlock => {
+                if parsed.target is .Some(t) {
+                    action = ActionKind.FlyToBlock
+                    target = t.clone()
+                } else if friendly {
+                    action = ActionKind.Follow
+                }
+            },
+            _ => {},
+        }
+    }
+    MindOutcome {
+        reply
+        spec: BeeDirectiveSpec {
+            action
+            duration_ticks: mind_duration(action)
+            target_block_name: target
+            fallback: mood_action
+            trigger_anger: action == ActionKind.Sting
+        }
+    }
+}
+
+priv struct ActionParse {
+    priv kind: ActionKind
+    priv target: Option<str>
+}

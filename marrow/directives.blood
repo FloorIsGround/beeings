@@ -1,0 +1,604 @@
+namespace beeings
+
+// Bee steering directives powered by Marrow v0.3.9 native mob primitives:
+// `WorldWrite.entity_move_to`, `entity_stop_navigation`, `entity_look_at`,
+// `entity_set_anger`, `WorldRead.bee_info`, and `marrow.player_entity`.
+
+/// Default tick duration for non-spin steering directives.
+pub const DIRECTIVE_DURATION_TICKS: u32 = 100u32
+
+/// Tick duration for the spin directive matching Java `SPIN_TICKS`.
+pub const DIRECTIVE_SPIN_TICKS: u32 = 60u32
+
+/// Default vanilla anger duration in ticks when a bee decides to sting.
+pub const DIRECTIVE_ANGER_TICKS: i32 = 400i32
+
+/// Distance in blocks searched for a hive to return to when `bee_info` has no remembered hive.
+pub const DIRECTIVE_HIVE_RANGE: i32 = 16i32
+
+/// Distance in blocks searched for a block named in an `*action*`.
+pub const DIRECTIVE_BLOCK_RANGE: i32 = 8i32
+
+/// Maximum number of simultaneously active per-bee directives.
+pub const DIRECTIVES_MAX_ACTIVE: u64 = 64u64
+
+/// Active steering directive attached to one live vanilla bee.
+pub struct BeeDirectiveState {
+    /// Target bee entity handle.
+    pub bee_id: ai.EntityId
+    /// Dimension containing the bee.
+    pub dim: i32
+    /// Resolved directive specification.
+    pub spec: BeeDirectiveSpec
+    /// Actor for follow, hover, or sting: an entity handle or a `player_actor` key. Null when nobody is involved.
+    pub actor_id: ai.EntityId
+    /// Distance in blocks beyond which the bee loses interest in the actor.
+    pub range: f64
+    /// Anchor or target block position in world space.
+    pub target_pos: marrow.Vec3d
+    /// Remaining ticks before the directive expires.
+    pub remaining_ticks: u32
+    /// Tick counter inside this directive (used to pace path re-requests).
+    pub elapsed_ticks: u32
+}
+
+/// Resolves a block state ID into its canonical string (e.g. `minecraft:beehive[facing=north,honey_level=5]`).
+pub fn dir_block_name(state: u32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(state, mut buf)
+    if n <= 0i64 {
+        return ""
+    }
+    let take_raw: u64 = n.to_u64()
+    let take: u64 = if take_raw <= 256u64 { take_raw } else { 256u64 }
+    try {
+        std.text.from_utf8_slice(buf[0u64..take])?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Reads a single block-state property string via `WorldRead.block_state_prop` (returns empty if absent).
+pub fn dir_block_prop(state: u32, prop: str) -> str needs { marrow.WorldRead } {
+    if state == 0u32 {
+        return ""
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let n: i32 = marrow.WorldRead.block_state_prop(state, prop, mut buf)
+    if n <= 0i32 {
+        return ""
+    }
+    let take: u64 = std.num.min(n.to_u64(), 64u64)
+    try {
+        std.text.from_utf8_slice(buf[0u64..take])?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Returns true when a block state name names a beehive or bee nest.
+pub fn block_name_is_hive(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    lower.contains("bee_nest") || lower.contains("beehive")
+}
+
+/// Returns true when a block state name names an air block.
+pub fn block_name_is_air(name: str) -> bool {
+    if name.is_empty() {
+        return true
+    }
+    let lower: str = std.text.ascii_lower_str(name)
+    lower == "minecraft:air" || lower == "air" || lower.contains(":air[")
+        || lower == "minecraft:cave_air" || lower == "minecraft:void_air"
+}
+
+/// Returns true when a campfire block state name is explicitly lit.
+pub fn block_name_campfire_lit(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    if !lower.contains("campfire") {
+        return false
+    }
+    if lower.contains("lit=false") {
+        return false
+    }
+    true
+}
+
+// Marks actor keys that hold a player id. The host addresses players by id and mobs by entity handle.
+priv const ACTOR_PLAYER_BIT: u64 = 1u64 << 63u64
+
+/// Returns the actor key of a player.
+pub fn player_actor(player_id: u32) -> u64 {
+    ACTOR_PLAYER_BIT | player_id.to_u64()
+}
+
+/// Returns true when an actor key names a player.
+pub fn actor_is_player(actor: u64) -> bool {
+    (actor & ACTOR_PLAYER_BIT) != 0u64
+}
+
+/// Live state of an actor.
+@derive(Copy)
+pub struct ActorView {
+    /// Entity handle, or null when the host does not mirror this player as an entity.
+    pub entity: ai.EntityId
+    /// Dimension of the actor.
+    pub dim: i32
+    /// Feet position.
+    pub pos: marrow.Vec3d
+    /// Bounding box height in blocks.
+    pub height: f64
+    /// False for creative and spectator players, which bees must never attack.
+    pub attackable: bool
+}
+
+priv fn actor_player_entity(player_id: u32) -> ai.EntityId needs { marrow.WorldRead } {
+    let id: ai.EntityId = marrow.player_entity(player_id)
+    if marrow.WorldRead.entity_get(id) is .Some(info) {
+        if info.type_hash == prim.id_hash_full("minecraft:player") {
+            return id
+        }
+    }
+    ai.ENTITY_NULL
+}
+
+/// Looks up a living, non-spectating actor. Returns `.None` once it died, left, or was unloaded.
+pub fn actor_view(actor: u64) -> Option<ActorView> needs { marrow.WorldRead } {
+    if actor == 0u64 {
+        return .None
+    }
+    if !actor_is_player(actor) {
+        let id: ai.EntityId = ai.EntityId { bits: actor }
+        let .Some(info) = marrow.WorldRead.entity_get(id) else { return .None }
+        if info.health <= 0.0f32 || (info.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 {
+            return .None
+        }
+        return .Some(ActorView {
+            entity: id
+            dim: info.dim
+            pos: info.pos
+            height: info.bb_max.y - info.bb_min.y
+            attackable: info.type_hash != prim.id_hash_full("minecraft:player")
+        })
+    }
+    let pid: u32 = (actor & 0xFFFF_FFFFu64).to_u32()
+    let players: [u32; 64] = [0u32; 64]
+    let n: u64 = std.num.min(marrow.WorldRead.player_list(mut players).to_u64(), 64u64)
+    if !vec_u32_contains(players[0u64..n], pid) {
+        return .None
+    }
+    let attackable: bool = false
+    if marrow.WorldRead.player_vitals(pid) is .Some(v) {
+        if v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR {
+            return .None
+        }
+        attackable = v.game_mode == marrow.GAME_MODE_SURVIVAL || v.game_mode == marrow.GAME_MODE_ADVENTURE
+    }
+    .Some(ActorView {
+        entity: actor_player_entity(pid)
+        dim: marrow.WorldRead.player_dim(pid)
+        pos: marrow.WorldRead.player_pos(pid)
+        height: 1.8f64
+        attackable
+    })
+}
+
+/// Reads the cube of block states within `reach` blocks of `center`. Returns an empty list when the host cannot.
+///
+/// Cells are ordered with `x` fastest, then `z`, then `y`, starting at `floor(center) - reach`.
+pub fn blocks_around(dim: i32, center: marrow.Vec3d, reach: i32) -> Vec<u32> needs { marrow.WorldRead } {
+    let size: u32 = (reach * 2i32 + 1i32).to_u32()
+    let cells: u64 = size.to_u64() * size.to_u64() * size.to_u64()
+    let out: Vec<u32> = Vec.filled<u32>(cells, 0u32)
+    let got: u32 = marrow.WorldRead.get_blocks(
+        dim,
+        std.f64.floor(center.x).to_i32() - reach,
+        std.f64.floor(center.y).to_i32() - reach,
+        std.f64.floor(center.z).to_i32() - reach,
+        size,
+        size,
+        size,
+        mut out.view_of_mut(),
+    )
+    if got.to_u64() != cells {
+        return Vec.new<u32>()
+    }
+    out
+}
+
+/// Returns the integer block position of cell `i` in a `blocks_around` result.
+pub fn blocks_around_pos(center: marrow.Vec3d, reach: i32, i: u64) -> (i32, i32, i32) {
+    let size: u64 = (reach * 2i32 + 1i32).to_u64()
+    (
+        std.f64.floor(center.x).to_i32() - reach + (i % size).to_i32(),
+        std.f64.floor(center.y).to_i32() - reach + (i / (size * size)).to_i32(),
+        std.f64.floor(center.z).to_i32() - reach + ((i / size) % size).to_i32(),
+    )
+}
+
+@derive(Copy)
+priv struct NearestState {
+    priv state: u32
+    priv dist2: f64
+    priv pos: marrow.Vec3d
+}
+
+// Returns the nearest block of every distinct non-air state within `reach` blocks (a sphere, like Java).
+priv fn dir_nearest_states(dim: i32, center: marrow.Vec3d, reach: i32) -> Vec<NearestState> needs { marrow.WorldRead } {
+    let cells: Vec<u32> = blocks_around(dim, center, reach)
+    let found: Vec<NearestState> = Vec.new<NearestState>()
+    let index: Map<u32, u64> = Map.new<u32, u64>()
+    let max2: f64 = reach.to_f64() * reach.to_f64()
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let state: u32 = cells[i]
+        if state != 0u32 && state != marrow.BLOCK_UNLOADED {
+            let (bx, by, bz) = blocks_around_pos(center, reach, i)
+            let pos: marrow.Vec3d = marrow.Vec3d {
+                x: bx.to_f64() + 0.5f64
+                y: by.to_f64() + 0.5f64
+                z: bz.to_f64() + 0.5f64
+            }
+            let d2: f64 = vec3d_dist2(pos, center)
+            if d2 <= max2 {
+                match index.lookup(state) {
+                    .Some(at) => {
+                        if d2 < found[at].dist2 {
+                            found[at] = NearestState { state, dist2: d2, pos }
+                        }
+                    },
+                    .None => {
+                        index.insert(state, found.len())
+                        found.push(NearestState { state, dist2: d2, pos })
+                    },
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// Finds the nearest beehive or bee nest within 16 blocks of `center`.
+pub fn directives_find_hive(dim: i32, center: marrow.Vec3d) -> Option<marrow.Vec3d> needs { marrow.WorldRead } {
+    let states: Vec<NearestState> = dir_nearest_states(dim, center, DIRECTIVE_HIVE_RANGE)
+    let best: Option<marrow.Vec3d> = .None
+    let best2: f64 = std.f64.MAX
+    let i: u64 = 0u64
+    while i < states.len() {
+        if states[i].dist2 < best2 && block_name_is_hive(dir_block_name(states[i].state)) {
+            best2 = states[i].dist2
+            best = .Some(states[i].pos)
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Finds the nearest block within 8 blocks whose display name is the closest fuzzy match for `wanted_name`.
+pub fn directives_find_block(
+    dim: i32,
+    center: marrow.Vec3d,
+    wanted_name: str,
+) -> Option<marrow.Vec3d> needs { marrow.WorldRead } {
+    if wanted_name.is_empty() {
+        return .None
+    }
+    let states: Vec<NearestState> = dir_nearest_states(dim, center, DIRECTIVE_BLOCK_RANGE)
+    let names: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < states.len() {
+        let name: str = dir_block_name(states[i].state)
+        names.push(if block_name_is_air(name) { "" } else { block_display_name(name) })
+        i += 1u64
+    }
+    let .Some(chosen) = mind_closest_name(wanted_name, names.view_of()) else { return .None }
+    let best: Option<marrow.Vec3d> = .None
+    let best2: f64 = std.f64.MAX
+    let k: u64 = 0u64
+    while k < states.len() {
+        if names[k] == chosen && states[k].dist2 < best2 {
+            best2 = states[k].dist2
+            best = .Some(states[k].pos)
+        }
+        k += 1u64
+    }
+    best
+}
+
+// Picks an open point 2 to 5 blocks away, like vanilla `HoverRandomPos`.
+priv fn dir_wander_point(dim: i32, from: marrow.Vec3d, rng: u64) -> Option<marrow.Vec3d> needs { marrow.WorldRead } {
+    let attempt: u64 = 0u64
+    while attempt < 10u64 {
+        let h: u64 = sched_mix_u64(rng ^ attempt)
+        let angle: f64 = (h & 0xFFFFu64).to_f64() / 65536.0f64 * 6.283185307179586f64
+        let dist: f64 = 2.0f64 + ((h >> 16u64) & 0xFFFFu64).to_f64() / 65536.0f64 * 3.0f64
+        let rise: f64 = ((h >> 32u64) & 0xFFFFu64).to_f64() / 65536.0f64 * 3.0f64 - 1.0f64
+        let to: marrow.Vec3d = marrow.Vec3d {
+            x: from.x + std.f64.cos(angle) * dist
+            y: from.y + rise
+            z: from.z + std.f64.sin(angle) * dist
+        }
+        let state: u32 = marrow.WorldRead.get_block(
+            dim,
+            std.f64.floor(to.x).to_i32(),
+            std.f64.floor(to.y).to_i32(),
+            std.f64.floor(to.z).to_i32(),
+        )
+        if state == 0u32 {
+            return .Some(to)
+        }
+        attempt += 1u64
+    }
+    .None
+}
+
+/// Builds a directive for a resolved spec. Returns `.None` when the bee cannot act on it: no actor in range, no
+/// hive nearby, or no matching block and nothing to fall back to.
+pub fn directive_state_new(
+    bee_id: ai.EntityId,
+    dim: i32,
+    spec: BeeDirectiveSpec,
+    actor_id: ai.EntityId,
+    bee_pos: marrow.Vec3d,
+    range: f64,
+    rng: u64,
+) -> Option<BeeDirectiveState> needs { marrow.WorldRead } {
+    let action: ActionKind = spec.action
+    let target: marrow.Vec3d = bee_pos
+    if action == ActionKind.FlyToBlock {
+        match directives_find_block(dim, bee_pos, spec.target_block_name) {
+            .Some(pos) => { target = pos },
+            .None => { action = spec.fallback },
+        }
+    }
+    match action {
+        .None => return .None,
+        .Follow => {
+            let .Some(_) = actor_view(actor_id.bits) else { return .None }
+        },
+        .Hover => {
+            let .Some(_) = actor_view(actor_id.bits) else { return .None }
+        },
+        .Sting => {
+            let .Some(actor) = actor_view(actor_id.bits) else { return .None }
+            if !actor.attackable {
+                return .None
+            }
+            if marrow.WorldRead.bee_info(bee_id) is .Some(bi) && bi.has_stung {
+                return .None
+            }
+        },
+        .ReturnToHive => {
+            // Prefer the bee's own remembered hive from `WorldRead.bee_info`, falling back to nearby hives.
+            let own_hive: Option<marrow.Vec3d> = match marrow.WorldRead.bee_info(bee_id) {
+                .Some(bi) => if bi.has_hive {
+                    .Some(marrow.Vec3d {
+                        x: bi.hive_pos.x.to_f64() + 0.5f64
+                        y: bi.hive_pos.y.to_f64() + 0.5f64
+                        z: bi.hive_pos.z.to_f64() + 0.5f64
+                    })
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            match own_hive {
+                .Some(pos) => { target = pos },
+                .None => {
+                    let .Some(pos) = directives_find_hive(dim, bee_pos) else { return .None }
+                    target = pos
+                },
+            }
+        },
+        .Wander => {
+            let .Some(pos) = dir_wander_point(dim, bee_pos, rng) else { return .None }
+            target = pos
+        },
+        _ => {},
+    }
+    .Some(BeeDirectiveState {
+        bee_id
+        dim
+        spec: BeeDirectiveSpec {
+            action
+            duration_ticks: mind_duration(action)
+            target_block_name: spec.target_block_name.clone()
+            fallback: spec.fallback
+            trigger_anger: action == ActionKind.Sting
+        }
+        actor_id
+        range
+        target_pos: target
+        remaining_ticks: mind_duration(action)
+        elapsed_ticks: 0u32
+    })
+}
+
+/// Inserts or replaces a bee's active directive, evicting the oldest when full.
+pub fn directives_replace(mut list: Vec<BeeDirectiveState>, move state_in: BeeDirectiveState) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].bee_id.bits == state_in.bee_id.bits {
+            let _old: BeeDirectiveState = try {
+                list.remove(i)?
+            } catch {
+                std.NotFound { .. } => break,
+            }
+            break
+        }
+        i += 1u64
+    }
+    if list.len() >= DIRECTIVES_MAX_ACTIVE {
+        let _evicted: bool = try {
+            let _oldest: BeeDirectiveState = list.remove(0u64)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+    }
+    list.push(move state_in)
+}
+
+/// Drops the directive of one bee, for example because it got angry.
+pub fn directives_drop(mut list: Vec<BeeDirectiveState>, bee_bits: u64) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].bee_id.bits == bee_bits {
+            let _: bool = try {
+                let _old: BeeDirectiveState = list.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Removes every active directive.
+pub fn directives_clear(mut list: Vec<BeeDirectiveState>) {
+    list.clear()
+}
+
+/// Returns the number of active directives.
+pub fn directives_count(list: Vec<BeeDirectiveState>) -> u64 {
+    list.len()
+}
+
+// Advances one directive using native vanilla mob navigation, look control, and anger.
+// Returns false when finished.
+priv fn directive_step(mut d: BeeDirectiveState, info: marrow.EntityInfo) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let first: bool = d.elapsed_ticks == 0u32
+    let repath: bool = first || (d.elapsed_ticks % 6u32) == 0u32
+    d.elapsed_ticks += 1u32
+    match d.spec.action {
+        .None => return false,
+        .Spin => {
+            // Smooth visual rotation runs client-side via `Gpu.entity_pose_offset(POSE_PART_ROOT)`.
+            // Server only holds the bee gently in place without overriding authoritative yaw.
+            if first {
+                let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(d.bee_id)
+            }
+        },
+        .Wander => {
+            if vec3d_dist2(info.pos, d.target_pos) < 1.0f64 {
+                let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(d.bee_id)
+                return false
+            }
+            if repath {
+                let _moved: bool = marrow.WorldWrite.entity_move_to(d.bee_id, d.target_pos, 1.0f32)
+            }
+            let _look: bool = marrow.WorldWrite.entity_look_at(d.bee_id, d.target_pos)
+        },
+        .ReturnToHive => {
+            let state: u32 = marrow.WorldRead.get_block(
+                d.dim,
+                std.f64.floor(d.target_pos.x).to_i32(),
+                std.f64.floor(d.target_pos.y).to_i32(),
+                std.f64.floor(d.target_pos.z).to_i32(),
+            )
+            if state == 0u32 || vec3d_dist2(info.pos, d.target_pos) <= 2.25f64 {
+                let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(d.bee_id)
+                return false
+            }
+            if repath {
+                let _moved: bool = marrow.WorldWrite.entity_move_to(d.bee_id, d.target_pos, 1.2f32)
+            }
+            let _look: bool = marrow.WorldWrite.entity_look_at(d.bee_id, d.target_pos)
+        },
+        .FlyToBlock => {
+            if vec3d_dist2(info.pos, d.target_pos) <= 1.5625f64 {
+                let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(d.bee_id)
+                return false
+            }
+            if repath {
+                let _moved: bool = marrow.WorldWrite.entity_move_to(d.bee_id, d.target_pos, 1.1f32)
+            }
+            let _look: bool = marrow.WorldWrite.entity_look_at(d.bee_id, d.target_pos)
+        },
+        .Sting => {
+            let .Some(actor) = actor_view(d.actor_id.bits) else { return false }
+            if actor.dim != d.dim || !actor.attackable || actor.entity.bits == 0u64 {
+                return false
+            }
+            // Hand off directly to vanilla NeutralMob anger so the bee runs real vanilla angry attack AI.
+            let _angry: bool = marrow.WorldWrite.entity_set_anger(d.bee_id, actor.entity, DIRECTIVE_ANGER_TICKS)
+            let _look: bool = marrow.WorldWrite.entity_look_at(d.bee_id, marrow.Vec3d {
+                x: actor.pos.x
+                y: actor.pos.y + actor.height * 0.65f64
+                z: actor.pos.z
+            })
+            return false
+        },
+        _ => {
+            let .Some(actor) = actor_view(d.actor_id.bits) else {
+                let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(d.bee_id)
+                return false
+            }
+            if actor.dim != d.dim || vec3d_dist2(info.pos, actor.pos) > d.range * d.range {
+                let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(d.bee_id)
+                return false
+            }
+            let chest: marrow.Vec3d = marrow.Vec3d {
+                x: actor.pos.x
+                y: actor.pos.y + actor.height * 0.65f64
+                z: actor.pos.z
+            }
+            let _look: bool = marrow.WorldWrite.entity_look_at(d.bee_id, chest)
+            let stop: f64 = if d.spec.action == ActionKind.Hover { 1.5f64 } else { 2.0f64 }
+            if vec3d_dist2(info.pos, chest) <= stop * stop {
+                let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(d.bee_id)
+            } else if repath {
+                let _moved: bool = marrow.WorldWrite.entity_move_to(d.bee_id, chest, 1.15f32)
+            }
+        },
+    }
+    d.remaining_ticks -= 1u32
+    if d.remaining_ticks == 0u32 {
+        let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(d.bee_id)
+        return false
+    }
+    true
+}
+
+/// Advances every active directive, steering live bees and dropping finished entries.
+pub fn directives_tick(
+    mut list: Vec<BeeDirectiveState>,
+    cfg: BeeingsConfig,
+    _tick: u64,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !cfg.behaviours {
+        let j: u64 = 0u64
+        while j < list.len() {
+            let _stopped: bool = marrow.WorldWrite.entity_stop_navigation(list[j].bee_id)
+            j += 1u64
+        }
+        list.clear()
+        return
+    }
+    let bee_hash: u64 = prim.id_hash_full("minecraft:bee")
+    let i: u64 = 0u64
+    while i < list.len() {
+        let keep: bool = match marrow.WorldRead.entity_get(list[i].bee_id) {
+            .Some(info) => info.type_hash == bee_hash && info.health > 0.0f32 && info.dim == list[i].dim
+                && list[i].remaining_ticks > 0u32
+                && directive_step(mut list[i], info),
+            .None => false,
+        }
+        if keep {
+            i += 1u64
+        } else {
+            let removed: bool = try {
+                let _done: BeeDirectiveState = list.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            if !removed {
+                return
+            }
+        }
+    }
+}

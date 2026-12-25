@@ -1,0 +1,203 @@
+name: Marrow Release
+
+on:
+  push:
+    tags:
+      - 'marrow-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Marrow release tag to publish as draft (e.g. marrow-v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: '0.0.22'
+  MARROW_VERSION: '0.3.9'
+
+jobs:
+  validate:
+    name: Validate Marrow Release Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      mc: ${{ steps.meta.outputs.mc }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate marrow-v* tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ "$TAG" != marrow-v* ]]; then
+            echo "Error: Marrow release tag '${TAG}' must start with 'marrow-v' (e.g. marrow-v0.1.0)." >&2
+            exit 1
+          fi
+          TAG_VERSION="${TAG#marrow-v}"
+          MOD_VERSION="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' marrow/marrow.blood | head -n1)"
+          MC_VERSION="$(sed -nE 's/^[[:space:]]*mc:[[:space:]]*\["([^"]+)".*/\1/p' marrow/marrow.blood | head -n1)"
+          if [[ "$TAG_VERSION" != "$MOD_VERSION" ]]; then
+            echo "Error: tag version (${TAG_VERSION}) does not match marrow/marrow.blood version (${MOD_VERSION})." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${MOD_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "mc=${MC_VERSION}" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build, Verify, Pack & Draft Marrow Release
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blood & Marrow toolchains
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/beeings-marrow/blood-${{ env.BLOOD_VERSION }}
+            ~/.cache/beeings-marrow/marrow-${{ env.MARROW_VERSION }}
+          key: beeings-marrow-linux-x86_64-blood-${{ env.BLOOD_VERSION }}-marrow-${{ env.MARROW_VERSION }}
+
+      - name: Ensure Clang 16+ is installed
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          clang --version
+
+      - name: Install and verify Blood ${{ env.BLOOD_VERSION }} and Marrow v${{ env.MARROW_VERSION }}
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          DL="$(mktemp -d)"
+          trap 'rm -rf "$DL"' EXIT
+
+          B_BASE="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          B_ARC="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$DL/blood.SHA256SUMS.txt" "$B_BASE/SHA256SUMS.txt"
+          curl -fsSL --retry 3 -o "$DL/$B_ARC" "$B_BASE/$B_ARC"
+          (cd "$DL" && grep " $B_ARC\$" blood.SHA256SUMS.txt | sha256sum -c -)
+          B_DIR="$HOME/.cache/beeings-marrow/blood-${BLOOD_VERSION}"
+          rm -rf "$B_DIR"
+          mkdir -p "$B_DIR"
+          tar -xzf "$DL/$B_ARC" -C "$B_DIR"
+          if [[ "$(find "$B_DIR" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]]; then
+            SUB="$(find "$B_DIR" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+            if [[ -n "$SUB" && "$SUB" != "$B_DIR/bin" ]]; then
+              mv "$SUB"/* "$B_DIR/"
+              rmdir "$SUB"
+            fi
+          fi
+          BLOOD_BIN_FOUND="$(find "$B_DIR" -maxdepth 3 -type f -name blood | head -n1)"
+          chmod +x "$BLOOD_BIN_FOUND"
+
+          M_TAG="v${MARROW_VERSION}"
+          M_BASE="https://github.com/MarrowMC/marrow/releases/download/${M_TAG}"
+          M_ARC="marrow-${M_TAG}-linux-x86_64.tar.gz"
+          M_SDK="marrow-sdk-${M_TAG}.tar.gz"
+          curl -fsSL --retry 3 -o "$DL/marrow.SHA256SUMS" "$M_BASE/SHA256SUMS"
+          curl -fsSL --retry 3 -o "$DL/$M_ARC" "$M_BASE/$M_ARC"
+          curl -fsSL --retry 3 -o "$DL/$M_SDK" "$M_BASE/$M_SDK"
+          (cd "$DL" && sha256sum --ignore-missing -c marrow.SHA256SUMS)
+          M_DIR="$HOME/.cache/beeings-marrow/marrow-${MARROW_VERSION}"
+          rm -rf "$M_DIR"
+          mkdir -p "$M_DIR/cli" "$M_DIR/sdk"
+          tar -xzf "$DL/$M_ARC" -C "$M_DIR/cli"
+          tar -xzf "$DL/$M_SDK" -C "$M_DIR/sdk"
+          if [[ ! -d "$M_DIR/sdk/packages" ]]; then
+            SUB="$(find "$M_DIR/sdk" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+            if [[ -n "$SUB" && -d "$SUB/packages" ]]; then
+              mv "$SUB"/* "$M_DIR/sdk/"
+              rmdir "$SUB"
+            fi
+          fi
+          MARROW_BIN_FOUND="$(find "$M_DIR/cli" -type f -name marrow | head -n1)"
+          chmod +x "$MARROW_BIN_FOUND"
+
+      - name: Build, test, fuse, and pack Marrow release artifacts
+        env:
+          BEEINGS_MARROW_TAG: ${{ needs.validate.outputs.tag }}
+          BEEINGS_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          B_DIR="$HOME/.cache/beeings-marrow/blood-${BLOOD_VERSION}"
+          M_DIR="$HOME/.cache/beeings-marrow/marrow-${MARROW_VERSION}"
+          BLOOD_BIN="$(find "$B_DIR" -maxdepth 3 -type f -name blood | head -n1)"
+          MARROW_BIN="$(find "$M_DIR/cli" -type f -name marrow | head -n1)"
+          export BLOOD_BIN
+          export BLOOD_CC="$(command -v clang)"
+          export MARROW_BIN
+          export MARROW_SDK="$M_DIR/sdk"
+          if [[ -d "$B_DIR/share/blood/std-store" ]]; then
+            export BLOOD_STD_STORE="$B_DIR/share/blood/std-store"
+          elif [[ -d "$B_DIR/std-store" ]]; then
+            export BLOOD_STD_STORE="$B_DIR/std-store"
+          fi
+
+          ./tools/build-marrow.sh
+          ./tools/pack-marrow.sh
+
+          mkdir -p build/release/marrow-dist
+          cp build/release/beeings-marrow-*.clot build/release/marrow-dist/
+          cp build/release/marrow-pack/beeings-*.marrow build/release/marrow-dist/
+          cp build/release/marrow-pack/beeings-assets-*.zip build/release/marrow-dist/
+          (cd build/release/marrow-dist && sha256sum * > SHA256SUMS-marrow.txt)
+
+          {
+            echo "## Beeings for Marrow ${BEEINGS_MARROW_TAG} (Minecraft ${{ needs.validate.outputs.mc }})"
+            echo
+            echo "- **Marrow SDK / Runtime:** \`v${MARROW_VERSION}\`"
+            echo "- **Blood Toolchain:** \`${BLOOD_VERSION}\`"
+            echo "- **Registry Layers:** \`beeings-${{ needs.validate.outputs.version }}.marrow\` (code) + \`beeings-assets-*.zip\` (BeeLLM models & icon)"
+            echo "- **Pre-fused Linux x86_64 Clot:** \`beeings-marrow-${{ needs.validate.outputs.version }}+${{ needs.validate.outputs.mc }}.clot\`"
+            echo
+            echo "### Marrow Registry Submission"
+            echo "Once this release is published, submit \`beeings-registry-entry.json\` (included in the workflow artifact) as \`mods/beeings.json\` to [MarrowMC/registry](https://github.com/MarrowMC/registry) (or via [marrowmc.com/submit](https://marrowmc.com/submit/)) so Marrow's registry CI builds Linux, Windows, and macOS \`.clot\` packages automatically."
+            echo
+            echo "### Licensing"
+            echo "- Beeings is licensed under the **MIT License** (\`LICENSE\`)."
+            echo "- Bundled Q8_0-quantized [BeeLLM](https://huggingface.co/schizophyllume/BeeLLM) models by \`schizophyllume\` are licensed under **Apache-2.0** (\`BeeLLM-LICENSE.txt\` and \`NOTICE.txt\`)."
+            echo "- Mod icon artwork by **NyakoHeart**."
+          } > build/release/MARROW-RELEASE-NOTES.md
+
+      - name: Upload Marrow release bundle & registry entry artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beeings-${{ needs.validate.outputs.tag }}
+          path: |
+            build/release/marrow-dist/
+            build/release/marrow-pack/marrow-pack.json
+            build/release/marrow-pack/beeings-registry-entry.json
+            build/release/MARROW-RELEASE-NOTES.md
+          retention-days: 30
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            build/release/marrow-dist/beeings-*.marrow \
+            build/release/marrow-dist/beeings-assets-*.zip \
+            build/release/marrow-dist/beeings-marrow-*.clot \
+            build/release/marrow-dist/SHA256SUMS-marrow.txt \
+            --draft \
+            --title "Beeings for Marrow ${TAG}" \
+            --notes-file build/release/MARROW-RELEASE-NOTES.md

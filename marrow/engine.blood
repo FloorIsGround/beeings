@@ -1,0 +1,914 @@
+namespace beeings
+
+// Pure-Blood BeeLLM engine: GGUF load, SentencePiece chat prompting, sampling,
+// synchronous replies, incremental tick-sliced sessions, and LRU KV prefix cache.
+
+/// Maximum sequence length used by the Java engine and both bundled models.
+pub const BEE_MAX_SEQ: u64 = 256u64
+
+/// Maximum number of prompt tokens stored in the prefix cache.
+pub const BEE_CACHE_MAX_PROMPT_TOKENS: u64 = 64u64
+
+/// Maximum number of entries in the prefix cache.
+pub const BEE_CACHE_MAX_ENTRIES: u64 = 32u64
+
+/// Maximum byte budget for the prefix cache (8 MiB).
+pub const BEE_CACHE_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+/// Sampling and generation parameters for BeeEngine.
+@derive(Copy)
+pub struct GenOptions {
+    pub max_tokens: u32
+    pub temperature: f32
+    pub top_k: u32
+    pub top_p: f32
+    pub repeat_penalty: f32
+    pub seed: u64
+}
+
+/// Default creative sampling options matching Java BeeEngine (with seeded PRNG).
+pub fn gen_options_default(seed: u64) -> GenOptions {
+    GenOptions {
+        max_tokens: 48u32
+        temperature: 0.7f32
+        top_k: 40u32
+        top_p: 0.9f32
+        repeat_penalty: 1.15f32
+        seed: seed
+    }
+}
+
+/// Deterministic greedy options (temperature 0.0, repeat penalty disabled).
+pub fn gen_options_greedy(max_tokens: u32) -> GenOptions {
+    GenOptions {
+        max_tokens: max_tokens
+        temperature: 0.0f32
+        top_k: 0u32
+        top_p: 1.0f32
+        repeat_penalty: 1.0f32
+        seed: 0u64
+    }
+}
+
+/// Result of one incremental decoding step.
+pub enum GenStep {
+    InProgress {
+        generated_tokens: u32
+    }
+    Finished {
+        text: str
+    }
+}
+
+/// One immutable prefix-cache snapshot of K/V entries and optional logits.
+pub struct KvEntry {
+    pub tokens: Vec<u32>
+    pub len: u64
+    pub k: Vec<Vec<f32>>
+    pub v: Vec<Vec<f32>>
+    pub logits: Vec<f32>
+    pub has_logits: bool
+    pub last_use: u64
+    pub bytes: u64
+}
+
+/// Bounded LRU KV prefix cache owned by a BeeEngine.
+pub struct PrefixCache {
+    pub entries: Vec<KvEntry>
+    pub bytes: u64
+    pub use_counter: u64
+}
+
+/// Loaded pure-Blood GGUF + SentencePiece + Llama inference engine.
+pub struct BeeEngine {
+    pub model: LlamaModel
+    pub tokenizer: Tokenizer
+    pub user_token: i32
+    pub bee_token: i32
+    pub bos: u32
+    pub eos: u32
+    pub name: str
+    pub cache: PrefixCache
+}
+
+/// Incremental tick-sliced generation session so a single Minecraft tick never stalls.
+pub struct GenSession {
+    pub tokens: Vec<u32>
+    pub prompt_len: u64
+    pub prefill: str
+    pub opts: GenOptions
+    pub state: LlamaState
+    pub pos: u64
+    pub prefill_pos: u64
+    pub prefill_done: bool
+    pub lookup_done: bool
+    pub generated_tokens: u32
+    pub out_bytes: std.bytes.Bytes
+    pub rng_state: u64
+    pub history: Vec<u32>
+    pub finished: bool
+    pub final_text: str
+    pub raw_mode: bool
+}
+
+/// Load a BeeEngine directly from raw GGUF bytes.
+pub fn bee_engine_load_bytes(raw: [u8]) -> Result<BeeEngine, str> {
+    let g = gguf_parse(raw)?
+    let tokenizer = tokenizer_from_gguf(g)?
+    let user_token = tokenizer.token_id("<|user|>")
+    let bee_token = tokenizer.token_id("<|bee|>")
+    let bos = tokenizer.bos
+    let eos = tokenizer.eos
+    let name: str = match g.get_string("general.name") {
+        .Some(n) => n
+        .None => "BeeLLM".clone()
+    }
+    let model = llama_model_from_gguf(mut g)?
+    .Ok(BeeEngine {
+        model: model
+        tokenizer: tokenizer
+        user_token: user_token
+        bee_token: bee_token
+        bos: bos
+        eos: eos
+        name: name
+        cache: PrefixCache { entries: Vec.new<KvEntry>(), bytes: 0u64, use_counter: 0u64 }
+    })
+}
+
+/// Human-readable model name from `general.name` (or "BeeLLM").
+pub fn bee_engine_name(eng: BeeEngine) -> str {
+    eng.name.clone()
+}
+
+/// Whether the model uses the `[s][|user|]...[|bee|]` chat format.
+pub fn bee_engine_is_chat_model(eng: BeeEngine) -> bool {
+    eng.user_token >= 0i32 && eng.bee_token >= 0i32
+}
+
+/// Build the prompt token ids for plain user text (without prefill).
+pub fn bee_engine_prompt_tokens(eng: BeeEngine, text: str) -> Vec<u32> {
+    let toks = Vec.new<u32>()
+    toks.push(eng.bos)
+    if eng.user_token >= 0i32 && eng.bee_token >= 0i32 {
+        toks.push(eng.user_token.to_u32())
+    }
+    let ids = eng.tokenizer.encode(text)
+    for id in ids {
+        toks.push(id)
+    }
+    if eng.user_token >= 0i32 && eng.bee_token >= 0i32 {
+        toks.push(eng.bee_token.to_u32())
+    }
+    toks
+}
+
+/// Format a user prompt + optional prefill into exact prompt token IDs.
+pub fn bee_engine_encode_chat_prompt(eng: BeeEngine, prompt: str, prefill: str) -> Vec<u32> {
+    let toks = bee_engine_prompt_tokens(eng, prompt)
+    if prefill.len() > 0u64 {
+        let ids = eng.tokenizer.encode(prefill)
+        for id in ids {
+            toks.push(id)
+        }
+    }
+    toks
+}
+
+/// Clear the engine's LRU prefix cache (useful for tests and model swaps).
+pub fn bee_engine_clear_prefix_cache(mut eng: BeeEngine) {
+    eng.cache.entries.clear()
+    eng.cache.bytes = 0u64
+}
+
+/// Current number of entries in the prefix cache.
+pub fn bee_engine_prefix_cache_len(eng: BeeEngine) -> u64 {
+    eng.cache.entries.len()
+}
+
+/// Synchronous chat reply with optional forced prefill (e.g. "[angry:high] ").
+pub fn bee_engine_reply(mut eng: BeeEngine, prompt: str, prefill: str, opts: GenOptions) -> str {
+    let sess = bee_engine_start_reply(eng, prompt, prefill, opts)
+    run_session_to_finish(mut eng, mut sess)
+}
+
+/// Synchronous raw completion without chat template wrapper.
+pub fn bee_engine_complete(mut eng: BeeEngine, text: str, opts: GenOptions) -> str {
+    let toks = Vec.new<u32>()
+    toks.push(eng.bos)
+    let ids = eng.tokenizer.encode(text)
+    for id in ids {
+        toks.push(id)
+    }
+    let sess = start_session(eng, toks, "", opts, true)
+    run_session_to_finish(mut eng, mut sess)
+}
+
+/// Start an incremental generation session (prefill phase runs in `bee_engine_step`).
+pub fn bee_engine_start_reply(eng: BeeEngine, prompt: str, prefill: str, opts: GenOptions) -> GenSession {
+    let toks = bee_engine_encode_chat_prompt(eng, prompt, prefill)
+    start_session(eng, toks, prefill, opts, false)
+}
+
+/// Advance an incremental session by up to `max_steps` tokens (prefill chunks or decode tokens).
+pub fn bee_engine_step(mut eng: BeeEngine, mut sess: GenSession, max_steps: u32) -> GenStep {
+    if sess.finished {
+        return .Finished { text: sess.final_text.clone() }
+    }
+    if max_steps == 0u32 {
+        return .InProgress { generated_tokens: sess.generated_tokens }
+    }
+    if !sess.lookup_done {
+        prefetch_cache(mut eng, mut sess)
+        sess.lookup_done = true
+    }
+    let steps: u32 = 0u32
+    let looping: bool = true
+    while looping && steps < max_steps && !sess.finished {
+        if sess.opts.max_tokens == 0u32 {
+            finish_session(mut sess)
+            looping = false
+        } else if !sess.prefill_done {
+            let p = sess.prefill_pos
+            let last = p + 1u64 == sess.prompt_len
+            match llama_forward(eng.model, mut sess.state, sess.tokens[p], p, last) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            sess.prefill_pos = p + 1u64
+            sess.pos = p + 1u64
+            steps += 1u32
+            if sess.prefill_pos == 2u64 && sess.prompt_len > 2u64 {
+                maybe_capture_header(mut eng, sess)
+            }
+            if sess.prefill_pos >= sess.prompt_len {
+                sess.prefill_done = true
+                after_prefill(mut eng, sess)
+            }
+        } else {
+            let next = sample_step(mut sess)
+            steps += 1u32
+            if next == eng.eos || eng.tokenizer.token_type(next) == TOKEN_TYPE_CONTROL {
+                finish_session(mut sess)
+                looping = false
+            } else {
+                eng.tokenizer.decode_into(next, mut sess.out_bytes)
+                sess.generated_tokens += 1u32
+                history_push(mut sess.history, next)
+                if sess.generated_tokens >= sess.opts.max_tokens || sess.pos >= sess.state.max_seq {
+                    finish_session(mut sess)
+                    looping = false
+                } else {
+                    let fwd_pos = sess.pos
+                    match llama_forward(eng.model, mut sess.state, next, fwd_pos, true) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    sess.pos = fwd_pos + 1u64
+                }
+            }
+        }
+    }
+    if sess.finished {
+        .Finished { text: sess.final_text.clone() }
+    } else {
+        .InProgress { generated_tokens: sess.generated_tokens }
+    }
+}
+
+priv fn start_session(eng: BeeEngine, raw_tokens: Vec<u32>, prefill: str, opts: GenOptions, raw_mode: bool) -> GenSession {
+    let toks = truncate_prompt(eng, raw_tokens, opts.max_tokens)
+    let prompt_len = toks.len()
+    let state = llama_new_state(eng.model, BEE_MAX_SEQ)
+    let hist = Vec.new<u32>()
+    for id in toks {
+        history_push(mut hist, id)
+    }
+    let pf: str = if raw_mode { "" } else { prefill.clone() }
+    GenSession {
+        tokens: toks
+        prompt_len: prompt_len
+        prefill: pf
+        opts: opts
+        state: state
+        pos: 0u64
+        prefill_pos: 0u64
+        prefill_done: false
+        lookup_done: false
+        generated_tokens: 0u32
+        out_bytes: std.bytes.Bytes.with_capacity(128u64)
+        rng_state: opts.seed
+        history: hist
+        finished: false
+        final_text: ""
+        raw_mode: raw_mode
+    }
+}
+
+priv fn run_session_to_finish(mut eng: BeeEngine, mut sess: GenSession) -> str {
+    let done = false
+    let result: str = ""
+    while !done {
+        let step = bee_engine_step(mut eng, mut sess, 512u32)
+        match step {
+            .Finished { text } => {
+                result = text
+                done = true
+            }
+            .InProgress { generated_tokens: _ } => {}
+        }
+    }
+    result
+}
+
+priv fn truncate_prompt(eng: BeeEngine, prompt: Vec<u32>, max_tokens: u32) -> Vec<u32> {
+    let keep_i: i64 = 256i64 - max_tokens.to_i64() - 1i64
+    let keep: u64 = if keep_i < 1i64 { 1u64 } else { keep_i.to_u64() }
+    let size = prompt.len()
+    if size <= keep {
+        let arr = Vec.with_capacity(size)
+        for t in prompt {
+            arr.push(t)
+        }
+        return arr
+    }
+    let chat = eng.user_token >= 0i32 && eng.bee_token >= 0i32
+    let preserve = chat
+        && size >= 2u64
+        && prompt[0] == eng.bos
+        && prompt[1] == eng.user_token.to_u32()
+        && keep >= 3u64
+    let prefix_len: u64 = if preserve { 2u64 } else { 1u64 }
+    let arr = Vec.filled<u32>(keep, 0u32)
+    arr.items.set(0u64, eng.bos)
+    if preserve {
+        arr.items.set(1u64, eng.user_token.to_u32())
+    }
+    let tail_len = keep - prefix_len
+    let tail_start = size - tail_len
+    let i: u64 = 0u64
+    while i < tail_len {
+        arr.items.set(prefix_len + i, prompt[tail_start + i])
+        i += 1u64
+    }
+    arr
+}
+
+priv fn history_push(mut h: Vec<u32>, tok: u32) {
+    if h.len() >= 64u64 {
+        h.drop_front(h.len() - 63u64)
+    }
+    h.push(tok)
+}
+
+priv fn finish_session(mut sess: GenSession) {
+    if sess.finished {
+        return
+    }
+    let gen = decode_utf8_trim_incomplete(sess.out_bytes.view_of())
+    if sess.raw_mode {
+        let blank = std.text.trim(gen).is_empty()
+        if blank {
+            sess.final_text = ""
+        } else {
+            sess.final_text = std.text.trim_end(gen)
+        }
+    } else {
+        let combined = std.text.concat(sess.prefill, gen)
+        sess.final_text = std.text.trim(combined)
+    }
+    sess.finished = true
+}
+
+// ---------------- Sampler ----------------
+
+priv fn sample_step(mut sess: GenSession) -> u32 {
+    let (tok, new_rng) = sampler_sample(sess.state.logits.view_of(), sess.opts, sess.history.view_of(), sess.rng_state)
+    sess.rng_state = new_rng
+    tok
+}
+
+/// Sample one token from logits using repeat penalty, temperature, top-k, and top-p.
+/// Returns the chosen token id and the updated splitmix64 PRNG state.
+pub fn sampler_sample(logits: [f32], opts: GenOptions, history: [u32], rng_state: u64) -> (u32, u64) {
+    let n = logits.len()
+    if n == 0u64 {
+        return (0u32, rng_state)
+    }
+    // Copy logits so repeat penalty never mutates cached/final logits.
+    let work = Vec.with_capacity(n)
+    for x in logits {
+        work.push(x)
+    }
+    let penalty = opts.repeat_penalty
+    if penalty != 1.0f32 && history.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < history.len() {
+            let tok = history[i].to_u64()
+            let seen_before = history_seen(history, i, history[i])
+            if tok < n && !seen_before {
+                let v = work[tok]
+                if v > 0.0f32 {
+                    work.items.set(tok, v / penalty)
+                } else {
+                    work.items.set(tok, v * penalty)
+                }
+            }
+            i += 1u64
+        }
+    }
+    if opts.temperature <= 0.0f32 {
+        let best: u64 = 0u64
+        let i: u64 = 1u64
+        while i < n {
+            if work[i] > work[best] {
+                best = i
+            }
+            i += 1u64
+        }
+        return (best.to_u32(), rng_state)
+    }
+    let k: u64 = if opts.top_k > 0u32 {
+        let kk = opts.top_k.to_u64()
+        if kk < n { kk } else { n }
+    } else {
+        n
+    }
+    let temp = opts.temperature
+    if k == n && opts.top_p >= 1.0f32 {
+        let max: f32 = work[0]
+        let i: u64 = 1u64
+        while i < n {
+            if work[i] > max {
+                max = work[i]
+            }
+            i += 1u64
+        }
+        let prob = Vec.with_capacity(n)
+        let sum: f64 = 0.0f64
+        let j: u64 = 0u64
+        while j < n {
+            let diff = work[j] - max
+            let arg = (diff / temp).to_f64()
+            let p = arg.exp()
+            prob.push(p)
+            sum = sum + p
+            j += 1u64
+        }
+        let (rnd, nrng) = rng_next_double(rng_state)
+        let r: f64 = rnd * sum
+        let t: u64 = 0u64
+        while t < n {
+            r = r - prob[t]
+            if r <= 0.0f64 {
+                return (t.to_u32(), nrng)
+            }
+            t += 1u64
+        }
+        return ((n - 1u64).to_u32(), nrng)
+    }
+    let idx = Vec.filled<u32>(k, 0u32)
+    let val = Vec.filled<f32>(k, 0.0f32)
+    let i0: u64 = 0u64
+    while i0 < k {
+        idx.items.set(i0, i0.to_u32())
+        val.items.set(i0, work[i0])
+        i0 += 1u64
+    }
+    let hstart: u64 = k / 2u64
+    let hi: u64 = hstart
+    while hi > 0u64 {
+        hi = hi - 1u64
+        sift_down(mut idx, mut val, hi, k)
+    }
+    let si: u64 = k
+    while si < n {
+        let v = work[si]
+        if v > val[0] {
+            idx.items.set(0u64, si.to_u32())
+            val.items.set(0u64, v)
+            sift_down(mut idx, mut val, 0u64, k)
+        }
+        si += 1u64
+    }
+    let end: u64 = k - 1u64
+    while end > 0u64 {
+        let ti = idx[0u64]
+        let te = idx[end]
+        idx.items.set(0u64, te)
+        idx.items.set(end, ti)
+        let tv = val[0u64]
+        let ve = val[end]
+        val.items.set(0u64, ve)
+        val.items.set(end, tv)
+        sift_down(mut idx, mut val, 0u64, end)
+        end = end - 1u64
+    }
+    let maxd: f64 = val[0u64].to_f64()
+    let prob = Vec.with_capacity(k)
+    let sum: f64 = 0.0f64
+    let p0: u64 = 0u64
+    while p0 < k {
+        let arg = (val[p0].to_f64() - maxd) / temp.to_f64()
+        let p = arg.exp()
+        prob.push(p)
+        sum = sum + p
+        p0 += 1u64
+    }
+    let cum: f64 = 0.0f64
+    let cut: u64 = k
+    let ci: u64 = 0u64
+    let found_cut = false
+    while ci < k && !found_cut {
+        cum = cum + prob[ci] / sum
+        if cum >= opts.top_p.to_f64() {
+            cut = ci + 1u64
+            found_cut = true
+        }
+        ci += 1u64
+    }
+    let total: f64 = 0.0f64
+    let tt: u64 = 0u64
+    while tt < cut {
+        total = total + prob[tt]
+        tt += 1u64
+    }
+    let (rnd, nrng) = rng_next_double(rng_state)
+    let r: f64 = rnd * total
+    let ri: u64 = 0u64
+    while ri < cut {
+        r = r - prob[ri]
+        if r <= 0.0f64 {
+            return (idx[ri], nrng)
+        }
+        ri += 1u64
+    }
+    return (idx[cut - 1u64], nrng)
+}
+
+priv fn history_seen(history: [u32], at: u64, tok: u32) -> bool {
+    let i: u64 = 0u64
+    while i < at {
+        if history[i] == tok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn f32_compare(a: f32, b: f32) -> i32 {
+    if a < b {
+        -1i32
+    } else if a > b {
+        1i32
+    } else {
+        let ai = a.to_bits().to_i32()
+        let bi = b.to_bits().to_i32()
+        if ai < bi {
+            -1i32
+        } else if ai > bi {
+            1i32
+        } else {
+            0i32
+        }
+    }
+}
+
+priv fn is_worse(v_a: f32, i_a: u32, v_b: f32, i_b: u32) -> bool {
+    let c = f32_compare(v_a, v_b)
+    if c < 0i32 {
+        true
+    } else if c > 0i32 {
+        false
+    } else {
+        i_a > i_b
+    }
+}
+
+priv fn sift_down(mut idx: Vec<u32>, mut val: Vec<f32>, start: u64, size: u64) {
+    let pos = start
+    let cur_idx = idx[pos]
+    let cur_val = val[pos]
+    let half = size / 2u64
+    let going = true
+    while going && pos < half {
+        let child = pos * 2u64 + 1u64
+        let right = child + 1u64
+        let best = child
+        if right < size && is_worse(val[right], idx[right], val[child], idx[child]) {
+            best = right
+        }
+        if !is_worse(val[best], idx[best], cur_val, cur_idx) {
+            going = false
+        } else {
+            idx.items.set(pos, idx[best])
+            val.items.set(pos, val[best])
+            pos = best
+        }
+    }
+    idx.items.set(pos, cur_idx)
+    val.items.set(pos, cur_val)
+}
+
+priv fn rng_next_double(state: u64) -> (f64, u64) {
+    let next_state = std.u64.wrapping_add(state, 0x9E37_79B9_7F4A_7C15u64)
+    let z = next_state
+    z = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xBF58_476D_1CE4_E5B9u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 27u64), 0x94D0_49BB_1331_11EBu64)
+    z = z ^ (z >> 31u64)
+    let d = (z >> 11u64).to_f64() * (1.0f64 / 9007199254740992.0f64)
+    (d, next_state)
+}
+
+// ---------------- UTF-8 tail trimming ----------------
+
+/// Decode UTF-8 bytes after trimming any incomplete trailing multi-byte sequence.
+pub fn decode_utf8_trim_incomplete(bytes: [u8]) -> str {
+    let valid = trim_incomplete_utf8_length(bytes, bytes.len())
+    if valid == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_lossy(bytes[0..valid])
+    }
+}
+
+/// Length of the longest valid UTF-8 prefix that does not end mid-code-point.
+pub fn trim_incomplete_utf8_length(bytes: [u8], len: u64) -> u64 {
+    if len == 0u64 {
+        return 0u64
+    }
+    let i: i64 = len.to_i64() - 1i64
+    while i >= 0i64 && (bytes[i.to_u64()] & 0xC0u8) == 0x80u8 {
+        i -= 1i64
+    }
+    let cont_count: u64 = ((len.to_i64() - 1i64) - i).to_u64()
+    if i < 0i64 {
+        return 0u64
+    }
+    let lead = bytes[i.to_u64()]
+    if cont_count == 0u64 {
+        if (lead & 0x80u8) == 0u8 {
+            return len
+        } else {
+            return len - 1u64
+        }
+    }
+    let expected: u64 = if (lead & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (lead & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (lead & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else if (lead & 0x80u8) == 0u8 {
+        return i.to_u64() + 1u64
+    } else {
+        return i.to_u64()
+    }
+    let actual: u64 = len - i.to_u64()
+    if actual == expected {
+        len
+    } else if actual < expected {
+        i.to_u64()
+    } else {
+        i.to_u64() + expected
+    }
+}
+
+// ---------------- Prefix KV cache ----------------
+
+priv fn cache_entry_bytes(n_layers: u64, kv: u64, len: u64, has_logits: bool, vocab: u64) -> u64 {
+    let copy_len = len * kv
+    let base = n_layers * 2u64 * copy_len
+    let total = if has_logits { base + vocab } else { base }
+    total * 4u64
+}
+
+priv fn tokens_prefix_equal(a: [u32], b: [u32], len: u64) -> bool {
+    if a.len() < len || b.len() < len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tokens_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    tokens_prefix_equal(a, b, a.len())
+}
+
+priv fn find_prefix_entry(cache: PrefixCache, prompt: [u32]) -> i64 {
+    let best: i64 = -1i64
+    let best_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        let e = cache.entries[i]
+        let plen = prompt.len()
+        let ok_len = e.len <= plen
+        let ok_logits = !(e.len == plen && !e.has_logits)
+        if ok_len && ok_logits && tokens_prefix_equal(e.tokens.view_of(), prompt, e.len) {
+            if e.len > best_len {
+                best = i.to_i64()
+                best_len = e.len
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn has_header_entry(cache: PrefixCache, a: u32, b: u32) -> bool {
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        let e = cache.entries[i]
+        if e.len == 2u64 && e.tokens.len() >= 2u64 && e.tokens[0u64] == a && e.tokens[1u64] == b {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn prefetch_cache(mut eng: BeeEngine, mut sess: GenSession) {
+    let idx = find_prefix_entry(eng.cache, sess.tokens.view_of())
+    if idx < 0i64 {
+        return
+    }
+    let ei = idx.to_u64()
+    let len = eng.cache.entries[ei].len
+    match llama_ensure_capacity(mut sess.state, eng.model, len) {
+        .Ok(_) => {}
+        .Err(_) => { return }
+    }
+    let kv = kv_dim(eng.model)
+    let copy_len = len * kv
+    let layers = eng.model.n_layers
+    let l: u64 = 0u64
+    while l < layers {
+        let s: u64 = 0u64
+        while s < copy_len {
+            let kvv = eng.cache.entries[ei].k[l][s]
+            let vvv = eng.cache.entries[ei].v[l][s]
+            sess.state.key_cache[l].items.set(s, kvv)
+            sess.state.value_cache[l].items.set(s, vvv)
+            s += 1u64
+        }
+        l += 1u64
+    }
+    if eng.cache.entries[ei].has_logits {
+        let n = eng.cache.entries[ei].logits.len()
+        let i: u64 = 0u64
+        while i < n {
+            let v = eng.cache.entries[ei].logits[i]
+            sess.state.logits.items.set(i, v)
+            i += 1u64
+        }
+    }
+    sess.prefill_pos = len
+    sess.pos = len
+    if len == sess.prompt_len {
+        sess.prefill_done = true
+    } else {
+        sess.prefill_done = false
+    }
+    eng.cache.use_counter += 1u64
+    let uc = eng.cache.use_counter
+    eng.cache.entries[ei].last_use = uc
+}
+
+priv fn capture_snapshot(eng: BeeEngine, sess: GenSession, len: u64, include_logits: bool) -> KvEntry {
+    let kv = kv_dim(eng.model)
+    let copy_len = len * kv
+    let layers = eng.model.n_layers
+    let k: Vec<Vec<f32>> = Vec.with_capacity(layers)
+    let v: Vec<Vec<f32>> = Vec.with_capacity(layers)
+    let l: u64 = 0u64
+    while l < layers {
+        let kl = Vec.with_capacity(copy_len)
+        let vl = Vec.with_capacity(copy_len)
+        let i: u64 = 0u64
+        while i < copy_len {
+            kl.push(sess.state.key_cache[l][i])
+            vl.push(sess.state.value_cache[l][i])
+            i += 1u64
+        }
+        k.push(kl)
+        v.push(vl)
+        l += 1u64
+    }
+    let logits: Vec<f32> = Vec.new<f32>()
+    if include_logits {
+        let i: u64 = 0u64
+        while i < sess.state.logits.len() {
+            logits.push(sess.state.logits[i])
+            i += 1u64
+        }
+    }
+    let toks = Vec.with_capacity(len)
+    let ti: u64 = 0u64
+    while ti < len && ti < sess.tokens.len() {
+        toks.push(sess.tokens[ti])
+        ti += 1u64
+    }
+    let bytes = cache_entry_bytes(layers, kv, len, include_logits, eng.model.vocab_size)
+    KvEntry {
+        tokens: toks
+        len: len
+        k: k
+        v: v
+        logits: logits
+        has_logits: include_logits
+        last_use: 0u64
+        bytes: bytes
+    }
+}
+
+priv fn empty_entry() -> KvEntry {
+    KvEntry {
+        tokens: Vec.new<u32>()
+        len: 0u64
+        k: Vec.new<Vec<f32>>()
+        v: Vec.new<Vec<f32>>()
+        logits: Vec.new<f32>()
+        has_logits: false
+        last_use: 0u64
+        bytes: 0u64
+    }
+}
+
+priv fn cache_store(mut eng: BeeEngine, move entry: KvEntry) {
+    if entry.bytes > BEE_CACHE_MAX_BYTES {
+        return
+    }
+    eng.cache.use_counter += 1u64
+    entry.last_use = eng.cache.use_counter
+    let found: i64 = -1i64
+    let i: u64 = 0u64
+    while i < eng.cache.entries.len() {
+        if tokens_equal(eng.cache.entries[i].tokens.view_of(), entry.tokens.view_of()) {
+            found = i.to_i64()
+            i = eng.cache.entries.len()
+        } else {
+            i += 1u64
+        }
+    }
+    if found >= 0i64 {
+        let fi = found.to_u64()
+        let added = entry.bytes
+        let old = eng.cache.entries.swap_remove(fi) ?? empty_entry()
+        eng.cache.bytes = eng.cache.bytes - old.bytes
+        eng.cache.entries.push(entry)
+        eng.cache.bytes = eng.cache.bytes + added
+    } else {
+        eng.cache.bytes = eng.cache.bytes + entry.bytes
+        eng.cache.entries.push(entry)
+    }
+    let evicting = true
+    while evicting && (eng.cache.entries.len() > BEE_CACHE_MAX_ENTRIES || eng.cache.bytes > BEE_CACHE_MAX_BYTES) {
+        let victim: u64 = 0u64
+        let min_use: u64 = eng.cache.entries[0u64].last_use
+        let j: u64 = 1u64
+        while j < eng.cache.entries.len() {
+            if eng.cache.entries[j].last_use < min_use {
+                min_use = eng.cache.entries[j].last_use
+                victim = j
+            }
+            j += 1u64
+        }
+        let ev = eng.cache.entries.swap_remove(victim) ?? empty_entry()
+        eng.cache.bytes = eng.cache.bytes - ev.bytes
+        if eng.cache.entries.len() == 0u64 {
+            return
+        }
+    }
+}
+
+priv fn maybe_capture_header(mut eng: BeeEngine, sess: GenSession) {
+    let chat = eng.user_token >= 0i32 && eng.bee_token >= 0i32
+    if !chat || sess.prompt_len <= 2u64 {
+        return
+    }
+    if sess.tokens[0u64] != eng.bos || sess.tokens[1u64] != eng.user_token.to_u32() {
+        return
+    }
+    if has_header_entry(eng.cache, sess.tokens[0u64], sess.tokens[1u64]) {
+        return
+    }
+    let entry = capture_snapshot(eng, sess, 2u64, false)
+    cache_store(mut eng, move entry)
+}
+
+priv fn after_prefill(mut eng: BeeEngine, sess: GenSession) {
+    if sess.prompt_len <= BEE_CACHE_MAX_PROMPT_TOKENS {
+        let entry = capture_snapshot(eng, sess, sess.prompt_len, true)
+        cache_store(mut eng, move entry)
+    }
+}

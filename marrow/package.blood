@@ -1,0 +1,13 @@
+Package {
+    name: "beeings"
+    caps: []
+    test_caps: [.Fs, .Env]
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "prim", caps: [] },
+        Dep { name: "math", caps: [] },
+        Dep { name: "ai", caps: [] },
+        Dep { name: "resource", caps: [] },
+    ]
+}

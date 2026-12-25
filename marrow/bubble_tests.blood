@@ -1,0 +1,149 @@
+namespace beeings
+
+// Tests for the native world-text bubble palette, line wrapping, camera-up stacking,
+// `Gpu.world_text_draw_outlined` submission, and `POSE_PART_ROOT` cosmetic bee spin.
+
+priv fn bt_near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "bubble_palette_matches_java_and_packs_rrggbbaa" {
+    let moods: [Mood; 10] = [
+        Mood.Happy, Mood.Angry, Mood.Sad, Mood.Loving, Mood.Curious,
+        Mood.Confused, Mood.Scared, Mood.Sleepy, Mood.Neutral, Mood.Playful,
+    ]
+    let high: [u32; 10] = [
+        0xFFDB73u32, 0xFF8E80u32, 0x8FCBFFu32, 0xFF8FC7u32, 0x8AE3C9u32,
+        0x8AE3C9u32, 0xD4A6FFu32, 0xABB5FFu32, 0xFFFFFFu32, 0xFFFFFFu32,
+    ]
+    let low: [u32; 10] = [
+        0xFFEBB0u32, 0xFFAA85u32, 0xBFDEFAu32, 0xFFC4E1u32, 0xC3EDDFu32,
+        0xC3EDDFu32, 0xE5D3FBu32, 0xCFD4F6u32, 0xFFFFFFu32, 0xFFFFFFu32,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert mood_rgb(moods[i], Intensity.High) == high[i]
+        assert mood_rgb(moods[i], Intensity.Low) == low[i]
+        assert mood_rgb(moods[i], Intensity.Medium) == low[i]
+        i += 1u64
+    }
+    assert mood_rgba(Mood.Loving, Intensity.High, 255u8) == 0xFF8FC7FFu32
+    assert mood_rgba(Mood.Loving, Intensity.Low, 128u8) == 0xFFC4E180u32
+    assert mood_outline_rgba(Mood.Loving, Intensity.High, 255u8) == 0x4C2A3BFFu32
+    assert mood_outline_rgba(Mood.Happy, Intensity.Low, 255u8) == 0x4C4634FFu32
+    assert mood_outline_rgba(Mood.Neutral, Intensity.High, 0u8) == 0x4C4C4C00u32
+    assert bubble_scale_rgba_alpha(BUBBLE_PLATE_RGBA, 255u8) == BUBBLE_PLATE_RGBA
+    assert bubble_scale_rgba_alpha(BUBBLE_PLATE_RGBA, 0u8) == 0x18130E00u32
+}
+
+test "bubble_wrap_lines_handles_unicode_words_and_ellipsis" {
+    let one: Vec<str> = bubble_wrap_lines("\u{2665} mmm~ bzz~", BUBBLE_WRAP_WIDTH_PX, BUBBLE_MAX_LINES)
+    assert one.len() == 1u64 && one[0u64] == "\u{2665} mmm~ bzz~"
+    let words: Vec<str> = bubble_wrap_lines("buzz buzz buzz buzz buzz buzz", BUBBLE_WRAP_WIDTH_PX, BUBBLE_MAX_LINES)
+    assert words.len() == 2u64 && words[0u64] == "buzz buzz buzz buzz" && words[1u64] == "buzz buzz"
+    let long: str = ""
+    let i: u64 = 0u64
+    while i < 20u64 {
+        long.push("buzz ")
+        i += 1u64
+    }
+    let cut: Vec<str> = bubble_wrap_lines(long, BUBBLE_WRAP_WIDTH_PX, BUBBLE_MAX_LINES)
+    assert cut.len() == 3u64 && cut[2u64].ends_with("\u{2026}")
+    assert bubble_wrap_lines("", BUBBLE_WRAP_WIDTH_PX, BUBBLE_MAX_LINES).len() == 1u64
+}
+
+test "bubble_camera_up_matches_unit_up_vector" {
+    let u0: [f64; 3] = bubble_camera_up(0.0f32, 0.0f32)
+    assert bt_near(u0[0u64], 0.0f64, 0.0001f64)
+    assert bt_near(u0[1u64], 1.0f64, 0.0001f64)
+    assert bt_near(u0[2u64], 0.0f64, 0.0001f64)
+    let u1: [f64; 3] = bubble_camera_up(45.0f32, 30.0f32)
+    let norm: f64 = std.f64.sqrt(u1[0u64] * u1[0u64] + u1[1u64] * u1[1u64] + u1[2u64] * u1[2u64])
+    assert bt_near(norm, 1.0f64, 0.0001f64)
+    assert u1[1u64] > 0.8f64
+}
+
+test "bubbles_render_emits_outlined_and_plate_world_text_and_respects_custom_name" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_register_def(s, 4u8, prim.id_hash_full("minecraft:bee"), 77u32)
+    let bee_id: ai.EntityId = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| -> ai.EntityId {
+        ai.EntityWorld.spawn(mut st.entities, 77u32, 0i32, 2.0f64, 64.0f64, 4.0f64, 0.35f32, 0.6f32, 10.0f32)
+    })
+    marrow.sim_set_camera_pose(s, marrow.CameraPose {
+        x: 0.0f64
+        y: 65.0f64
+        z: 0.0f64
+        yaw: 0.0f32
+        pitch: 0.0f32
+        partial_tick: 0.0f32
+        dim: 0i32
+        pad: 0u64
+    })
+    let bubbles: Vec<BeeBubble> = Vec.new<BeeBubble>()
+    let _added: bool = bubbles_add(
+        mut bubbles,
+        bubble_new(
+            bee_id,
+            "sweet honey!",
+            Mood.Loving,
+            Intensity.High,
+            1_000_000_000u64,
+            4_000_000_000u64,
+            false,
+            .Some(marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 4.0f64 }),
+        ),
+        6u32,
+    )
+    // Outline style emits native 8-way outline with AUTO_LIGHT | MIN_LIGHT | BILLBOARD and bg_rgba == 0.
+    provide { marrow.SimHost(s) } {
+        bubbles_render(mut bubbles, BUBBLE_STYLE_OUTLINE, 24.0f64, 2_000_000_000u64)
+    }
+    let outline_y: f64 = std.sync.Shared.with_mutex<marrow.SimState, f64>(s, |mut st: marrow.SimState| -> f64 {
+        assert st.world_text_draws.len() == 1u64
+        let d: marrow.SimWorldTextDraw = st.world_text_draws[0u64]
+        assert d.text == "\u{2665} sweet honey!"
+        assert d.cmd.rgba == mood_rgba(Mood.Loving, Intensity.High, 255u8)
+        assert d.outline_rgba == mood_outline_rgba(Mood.Loving, Intensity.High, 255u8)
+        assert d.cmd.bg_rgba == 0u32
+        assert d.cmd.block_light == BUBBLE_OUTLINE_MIN_LIGHT
+        assert (d.cmd.flags & marrow.WORLD_TEXT_FLAG_BILLBOARD) != 0u16
+        assert (d.cmd.flags & marrow.WORLD_TEXT_FLAG_MIN_LIGHT) != 0u16
+        let y: f64 = d.cmd.pos[1u64]
+        st.world_text_draws.clear()
+        y
+    })
+
+    // Named bees lift the bubble by BUBBLE_NAMETAG_LIFT; plate style clears outline and sets bg_rgba + shadow.
+    marrow.sim_set_entity_custom_name(s, bee_id, .Some("Buzzy"))
+    provide { marrow.SimHost(s) } {
+        bubbles_render(mut bubbles, BUBBLE_STYLE_PLATE, 24.0f64, 2_000_000_000u64)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        assert st.world_text_draws.len() == 1u64
+        let d: marrow.SimWorldTextDraw = st.world_text_draws[0u64]
+        assert d.outline_rgba == 0u32
+        assert d.cmd.bg_rgba == BUBBLE_PLATE_RGBA
+        assert (d.cmd.flags & marrow.WORLD_TEXT_FLAG_SHADOW) != 0u16
+        assert bt_near(d.cmd.pos[1u64] - outline_y, BUBBLE_NAMETAG_LIFT, 0.001f64)
+    })
+}
+
+test "spins_apply_poses_sets_pose_part_root_yaw" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_register_def(s, 4u8, prim.id_hash_full("minecraft:bee"), 77u32)
+    let bee_id: ai.EntityId = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| -> ai.EntityId {
+        ai.EntityWorld.spawn(mut st.entities, 77u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.35f32, 0.6f32, 10.0f32)
+    })
+    let spins: Vec<BeeSpin> = Vec.new<BeeSpin>()
+    spins_add(mut spins, bee_id, 1_000_000_000u64, 3_000_000_000u64)
+    provide { marrow.SimHost(s) } {
+        spins_apply_poses(spins, 1_250_000_000u64)
+    }
+    let off_opt: Option<marrow.EntityPoseOffset> = marrow.sim_entity_pose_offset(s, bee_id, marrow.POSE_PART_ROOT)
+    let .Some(off) = off_opt else { assert false; return }
+    assert off.rot_rad[1u64] > 1.5f32 && off.rot_rad[1u64] < 2.5f32
+    spins_expire(mut spins, 4_500_000_000u64)
+    assert spins.len() == 0u64
+}

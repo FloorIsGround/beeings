@@ -1,0 +1,234 @@
+namespace beeings
+
+priv fn prompt_article(noun: str) -> str {
+    let out: str = ""
+    if noun.len() == 0u64 {
+        out.push("something")
+        return out
+    }
+    let first: u8 = noun.byte(0u64)
+    if first == 'a' || first == 'e' || first == 'i' || first == 'o' || first == 'u' {
+        out.push("an ")
+    } else {
+        out.push("a ")
+    }
+    out.push(noun)
+    out
+}
+
+priv fn prompt_pick(options: [str], pick: u64) -> str {
+    options[pick % options.len()].clone()
+}
+
+/// Returns the prompt for an event, choosing among the wordings of `BeeMind.java` with `pick`.
+pub fn prompt_for_event(event: BeeEvent, pick: u64) -> str {
+    let actor: str = std.text.ascii_lower_str(event.actor)
+    let player: bool = event.actor_player
+    let mob: bool = !actor.is_empty() && !player
+    let a: str = if actor.is_empty() { "something" } else { prompt_article(actor) }
+    let o: str = if event.object.is_empty() { "flower" } else { std.text.ascii_lower_str(event.object) }
+    let an_o: str = prompt_article(o)
+    match event.kind {
+        .Hurt => if player {
+            prompt_pick(["*swats at you*", "*hits you*", "*smacks you*"], pick)
+        } else if mob {
+            prompt_pick(["*${a} attacks you*", "*${a} hits you*"], pick)
+        } else {
+            "*something hurts you*"
+        },
+        .HiveBroken => if player {
+            prompt_pick(["*breaks your beehive*", "*smashes your hive*"], pick)
+        } else if mob {
+            "*${a} breaks your hive*"
+        } else {
+            "*your hive is destroyed*"
+        },
+        .HoneyTaken => prompt_pick(["*takes honey from your hive*", "*steals your honey*"], pick),
+        .HoneyTakenSmoked => prompt_pick(
+            ["*calms the hive with smoke and takes some honey*", "*gently takes honey from your smoky hive*"],
+            pick,
+        ),
+        .FlowerPlanted => prompt_pick(
+            ["*plants ${an_o} next to you*", "*places ${an_o} near you*", "*plants ${an_o} for you*"],
+            pick,
+        ),
+        .HivePlaced => prompt_pick(["*places ${an_o} near you*", "*builds you a new home*"], pick),
+        .FlowerOffered => prompt_pick(
+            ["*holds out ${an_o}*", "*offers you ${an_o}*", "*gives you ${an_o}*"],
+            pick,
+        ),
+        .FlowerBroken => prompt_pick(
+            ["*breaks the ${o} you were on*", "*picks the ${o}*", "*tramples ${an_o}*"],
+            pick,
+        ),
+        .CreatureArrived => if player {
+            prompt_pick(["*walks up to you*", "*waves at you*"], pick)
+        } else if event.actor_hostile {
+            prompt_pick(["*${a} walks past you*", "*${a} creeps toward you*", "*${a} comes near your hive*"], pick)
+        } else {
+            prompt_pick(["*${a} sits next to you*", "*${a} walks past you*"], pick)
+        },
+        .Rain => prompt_pick(["*it starts to rain*", "*rain falls on your wings*"], pick),
+        .Night => prompt_pick(["*the sun goes down*", "*it gets dark*"], pick),
+        .Idle => prompt_pick(["*buzzes around*", "*flies over the meadow*"], pick),
+        .BeeCrowd => prompt_pick(
+            ["*the other bees buzz all around you*", "*flies with your friends*", "*lots of bees fly next to you*"],
+            pick,
+        ),
+        .Lonely => prompt_pick(
+            [
+                "*flies alone, no other bees around*",
+                "*you can't find any other bees*",
+                "*the other bees are far away*",
+            ],
+            pick,
+        ),
+        .BeeMeeting => prompt_pick(
+            [
+                "*another bee flies up to you*",
+                "*a bee lands next to you*",
+                "*a bee bumps into you*",
+                "*another bee buzzes hello*",
+            ],
+            pick,
+        ),
+    }
+}
+
+/// Chooses a client fallback prompt from local observations and a deterministic random word.
+pub fn prompt_client_fallback(
+    is_rain: bool,
+    is_night: bool,
+    held_flower: str,
+    near_bees: u32,
+    rng_u64: u64,
+) -> str {
+    if !held_flower.is_empty() {
+        return "*holds out ${prompt_article(held_flower)}*"
+    }
+    if is_rain {
+        return "*it starts to rain*"
+    }
+    if is_night {
+        return "*the sun goes down*"
+    }
+    if near_bees >= 4u32 {
+        return "*the other bees buzz all around you*"
+    }
+    if rng_u64 % 20u64 == 0u64 {
+        return "*buzzes around*"
+    }
+    ""
+}
+
+priv fn prompt_strip_full_tag(text: str) -> str {
+    let n: u64 = text.len()
+    if n < 4u64 || text.byte(0u64) != '[' {
+        return text.clone()
+    }
+    let j: u64 = 1u64
+    while j < n {
+        let b: u8 = text.byte(j)
+        if b >= 'a' && b <= 'z' {
+            j += 1u64
+        } else {
+            break
+        }
+    }
+    if j <= 1u64 || j + 1u64 >= n || text.byte(j) != ':' {
+        return text.clone()
+    }
+    let after: u64 = j + 1u64
+    if after + 4u64 <= n && std.text.matches_at(text, after, "low]") {
+        return text[after + 4u64..].trim_start().clone()
+    }
+    if after + 5u64 <= n && std.text.matches_at(text, after, "high]") {
+        return text[after + 5u64..].trim_start().clone()
+    }
+    text.clone()
+}
+
+priv fn prompt_strip_mood_only(text: str) -> str {
+    let n: u64 = text.len()
+    let j: u64 = 0u64
+    while j < n {
+        if text.byte(j) == ':' {
+            return text[j + 1u64..].clone()
+        }
+        j += 1u64
+    }
+    text.clone()
+}
+
+priv fn prompt_stub_base(prompt: str, rng_u64: u64) -> str {
+    let key: str = std.text.ascii_lower_str(prompt)
+    let idx: u64 = rng_u64 % 2u64
+    if key.contains("swats") || key.contains("anger") {
+        if idx == 0u64 {
+            "[angry:high] BZZ! Back off!"
+        } else {
+            "[scared:high] Hey! Watch the wings!"
+        }
+    } else if key.contains("holds out") {
+        if idx == 0u64 {
+            "[happy:high] A flower! For me? *wiggles*"
+        } else {
+            "[curious:low] Bzz… mind if I take a sniff?"
+        }
+    } else if key.contains("rain") {
+        if idx == 0u64 {
+            "[sad:low] My wings are getting soggy…"
+        } else {
+            "[scared:low] Oh bzz, where's the hive?"
+        }
+    } else if key.contains("sun goes down") {
+        if idx == 0u64 {
+            "[sleepy:low] Just one more buzz…"
+        } else {
+            "[sleepy:low] Time to tuck in my wings."
+        }
+    } else if key.contains("pollen") {
+        if idx == 0u64 {
+            "[happy:high] Pollen pants! *wiggles*"
+        } else {
+            "[happy:low] Another load for the hive."
+        }
+    } else if key.contains("smoke") {
+        if idx == 0u64 {
+            "[sleepy:low] Warm and cozy…"
+        } else {
+            "[curious:low] Does anyone else smell woodsmoke?"
+        }
+    } else if key.contains("hive") {
+        if idx == 0u64 {
+            "[happy:low] Home sweet honey."
+        } else {
+            "[curious:low] Wonder who's in the hive."
+        }
+    } else if idx == 0u64 {
+        "[curious:low] What's over there? Bzz."
+    } else {
+        "[happy:low] Just doing bee things."
+    }
+}
+
+/// Produces a canned stub brain reply for the prompt, applying the optional prefill deterministically.
+pub fn stub_brain_respond(prompt: str, prefill: str, rng_u64: u64) -> str {
+    let base: str = prompt_stub_base(prompt, rng_u64)
+    if prefill.is_empty() {
+        return base
+    }
+    if prefill.ends_with(":") {
+        let body: str = prompt_strip_mood_only(base)
+        let out: str = prefill.clone()
+        out.push(body)
+        return out
+    }
+    let body: str = prompt_strip_full_tag(base)
+    let out: str = prefill.clone()
+    if !out.ends_with(" ") && !body.is_empty() {
+        out.push(" ")
+    }
+    out.push(body)
+    out
+}
