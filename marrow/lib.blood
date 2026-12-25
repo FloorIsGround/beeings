@@ -267,6 +267,13 @@ priv fn decode_infer_job(src: [u8]) -> Option<(str, u64, str, str)> {
     .Some((model_kind, seed, prompt, prefill))
 }
 
+priv fn load_model_asset(primary: str, legacy: str) -> Option<Vec<u8>> needs { marrow.Assets } {
+    match load_asset_bytes_streaming(primary) {
+        .Some(raw) => .Some(move raw),
+        .None => load_asset_bytes_streaming(legacy),
+    }
+}
+
 priv fn worker_ensure_engine(mut wst: WorkerEngineState, wanted: str) needs { marrow.Assets } {
     if wst.loaded_model == wanted {
         return
@@ -277,11 +284,20 @@ priv fn worker_ensure_engine(mut wst: WorkerEngineState, wanted: str) needs { ma
         return
     }
     let raw_opt: Option<Vec<u8>> = if wanted == MODEL_1M {
-        load_asset_bytes_streaming("assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf")
+        load_model_asset(
+            "assets/beeings/data/BeeLLM-2.0-1M-Mood.bin",
+            "assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf",
+        )
     } else {
-        match load_asset_bytes_streaming("assets/beeings/models/BeeLLM-2.0-12M-Mood.gguf") {
+        match load_model_asset(
+            "assets/beeings/data/BeeLLM-2.0-12M-Mood.bin",
+            "assets/beeings/models/BeeLLM-2.0-12M-Mood.gguf",
+        ) {
             .Some(raw) => .Some(move raw),
-            .None => load_asset_bytes_streaming("assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf"),
+            .None => load_model_asset(
+                "assets/beeings/data/BeeLLM-2.0-1M-Mood.bin",
+                "assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf",
+            ),
         }
     }
     match raw_opt {

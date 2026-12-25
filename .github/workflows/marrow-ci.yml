@@ -1,0 +1,141 @@
+name: Marrow CI
+
+on:
+  push:
+    branches: [main, multiloader]
+    paths:
+      - 'marrow/**'
+      - 'src/main/resources/beeings/models/**'
+      - 'src/test/resources/golden/**'
+      - 'tools/build-marrow.sh'
+      - 'tools/pack-marrow.sh'
+      - '.github/workflows/marrow-ci.yml'
+      - '.github/workflows/marrow-release.yml'
+  pull_request:
+    branches: [main, multiloader]
+    paths:
+      - 'marrow/**'
+      - 'src/main/resources/beeings/models/**'
+      - 'src/test/resources/golden/**'
+      - 'tools/build-marrow.sh'
+      - 'tools/pack-marrow.sh'
+      - '.github/workflows/marrow-ci.yml'
+      - '.github/workflows/marrow-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marrow-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: '0.0.22'
+  MARROW_VERSION: '0.3.9'
+
+jobs:
+  marrow:
+    name: Blood/Marrow Check, Test, Fuse & Pack (26.4.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blood & Marrow toolchains
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/beeings-marrow/blood-${{ env.BLOOD_VERSION }}
+            ~/.cache/beeings-marrow/marrow-${{ env.MARROW_VERSION }}
+          key: beeings-marrow-linux-x86_64-blood-${{ env.BLOOD_VERSION }}-marrow-${{ env.MARROW_VERSION }}
+
+      - name: Ensure Clang 16+ is installed
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          clang --version
+
+      - name: Install and verify Blood ${{ env.BLOOD_VERSION }} and Marrow v${{ env.MARROW_VERSION }}
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          DL="$(mktemp -d)"
+          trap 'rm -rf "$DL"' EXIT
+
+          # 1. Blood toolchain (SHA-256 verified)
+          B_BASE="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          B_ARC="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$DL/blood.SHA256SUMS.txt" "$B_BASE/SHA256SUMS.txt"
+          curl -fsSL --retry 3 -o "$DL/$B_ARC" "$B_BASE/$B_ARC"
+          (cd "$DL" && grep " $B_ARC\$" blood.SHA256SUMS.txt | sha256sum -c -)
+          B_DIR="$HOME/.cache/beeings-marrow/blood-${BLOOD_VERSION}"
+          rm -rf "$B_DIR"
+          mkdir -p "$B_DIR"
+          tar -xzf "$DL/$B_ARC" -C "$B_DIR"
+          if [[ ! -x "$B_DIR/bin/blood" ]]; then
+            SUB="$(find "$B_DIR" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+            if [[ -n "$SUB" && -x "$SUB/bin/blood" ]]; then
+              mv "$SUB"/* "$B_DIR/"
+              rmdir "$SUB"
+            fi
+          fi
+          chmod +x "$B_DIR/bin/blood"
+
+          # 2. Marrow CLI & SDK (SHA-256 verified)
+          M_TAG="v${MARROW_VERSION}"
+          M_BASE="https://github.com/MarrowMC/marrow/releases/download/${M_TAG}"
+          M_ARC="marrow-${M_TAG}-linux-x86_64.tar.gz"
+          M_SDK="marrow-sdk-${M_TAG}.tar.gz"
+          curl -fsSL --retry 3 -o "$DL/marrow.SHA256SUMS" "$M_BASE/SHA256SUMS"
+          curl -fsSL --retry 3 -o "$DL/$M_ARC" "$M_BASE/$M_ARC"
+          curl -fsSL --retry 3 -o "$DL/$M_SDK" "$M_BASE/$M_SDK"
+          (cd "$DL" && sha256sum --ignore-missing -c marrow.SHA256SUMS)
+          M_DIR="$HOME/.cache/beeings-marrow/marrow-${MARROW_VERSION}"
+          rm -rf "$M_DIR"
+          mkdir -p "$M_DIR/cli" "$M_DIR/sdk"
+          tar -xzf "$DL/$M_ARC" -C "$M_DIR/cli"
+          tar -xzf "$DL/$M_SDK" -C "$M_DIR/sdk"
+          if [[ ! -d "$M_DIR/sdk/packages" ]]; then
+            SUB="$(find "$M_DIR/sdk" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+            if [[ -n "$SUB" && -d "$SUB/packages" ]]; then
+              mv "$SUB"/* "$M_DIR/sdk/"
+              rmdir "$SUB"
+            fi
+          fi
+          MARROW_BIN_FOUND="$(find "$M_DIR/cli" -type f -name marrow | head -n1)"
+          chmod +x "$MARROW_BIN_FOUND"
+
+      - name: Check, test (53 tests + 20/20 golden parity), fuse, and pack
+        run: |
+          set -euo pipefail
+          B_DIR="$HOME/.cache/beeings-marrow/blood-${BLOOD_VERSION}"
+          M_DIR="$HOME/.cache/beeings-marrow/marrow-${MARROW_VERSION}"
+          MARROW_BIN="$(find "$M_DIR/cli" -type f -name marrow | head -n1)"
+          export BLOOD_BIN="$B_DIR/bin/blood"
+          export BLOOD_CC="$(command -v clang)"
+          export MARROW_BIN
+          export MARROW_SDK="$M_DIR/sdk"
+          if [[ -d "$B_DIR/share/blood/std-store" ]]; then
+            export BLOOD_STD_STORE="$B_DIR/share/blood/std-store"
+          fi
+
+          "$BLOOD_BIN" --version
+          "$MARROW_BIN" --version
+
+          ./tools/build-marrow.sh
+          ./tools/pack-marrow.sh
+
+      - name: Upload Marrow CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: beeings-marrow-ci
+          path: |
+            build/release/beeings-marrow-*.clot
+            build/release/marrow-pack/
+          retention-days: 14

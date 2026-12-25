@@ -34,11 +34,11 @@ if [[ -n "$BLOOD_RESOLVED" ]]; then
 fi
 
 MODELS_DIR="$ROOT_DIR/src/main/resources/beeings/models"
-mkdir -p "$STAGING/assets/beeings/models"
-cp "$MODELS_DIR/BeeLLM-2.0-12M-Mood.gguf" "$STAGING/assets/beeings/models/BeeLLM-2.0-12M-Mood.gguf"
-cp "$MODELS_DIR/BeeLLM-2.0-1M-Mood.gguf" "$STAGING/assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf"
-cp "$MODELS_DIR/BeeLLM-LICENSE.txt" "$STAGING/assets/beeings/models/BeeLLM-LICENSE.txt"
-cp "$MODELS_DIR/NOTICE.txt" "$STAGING/assets/beeings/models/NOTICE.txt"
+mkdir -p "$STAGING/assets/beeings/data"
+cp "$MODELS_DIR/BeeLLM-2.0-12M-Mood.gguf" "$STAGING/assets/beeings/data/BeeLLM-2.0-12M-Mood.bin"
+cp "$MODELS_DIR/BeeLLM-2.0-1M-Mood.gguf" "$STAGING/assets/beeings/data/BeeLLM-2.0-1M-Mood.bin"
+cp "$MODELS_DIR/BeeLLM-LICENSE.txt" "$STAGING/assets/beeings/data/BeeLLM-LICENSE.txt"
+cp "$MODELS_DIR/NOTICE.txt" "$STAGING/assets/beeings/data/NOTICE.txt"
 cp "$ROOT_DIR/LICENSE" "$STAGING/assets/beeings/LICENSE_beeings"
 
 OUT_DIR="$ROOT_DIR/build/release"
@@ -53,7 +53,7 @@ if [[ -n "${MARROW_SDK}" ]]; then
 fi
 "$MARROW_BIN" "${TEST_ARGS[@]}"
 
-FUSE_ARGS=(fuse "$ROOT_DIR/marrow" -o "$OUT_CLOT" --mc 26.4.1 --compile --assets-dir "$STAGING")
+FUSE_ARGS=(fuse "$ROOT_DIR/marrow" -o "$OUT_CLOT" --mc 26.4.1 --compile --release --assets-dir "$STAGING")
 if [[ -n "${MARROW_SDK}" ]]; then
     FUSE_ARGS+=(--sdk "$MARROW_SDK")
 fi

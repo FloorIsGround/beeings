@@ -198,12 +198,17 @@ marrow check marrow
 export BEEINGS_REPO_ROOT="$PWD"
 marrow test marrow
 
-# 3. Build, test, fuse, and inspect the release .clot package.
+# 3. Build, test, fuse (--release), and inspect the release .clot package.
 ./tools/build-marrow.sh
 
-# 4. Run the live headless Minecraft 26.4.1 E2E verification (captures 4 screenshots under build/smoke/marrow/).
+# 4. Pack registry code + assets layers, round-trip verify registry CI fusion, and emit mods/beeings.json.
+./tools/pack-marrow.sh
+
+# 5. Run the live headless Minecraft 26.4.1 E2E verification (captures 4 screenshots under build/smoke/marrow/).
 ./tools/smoke-marrow.sh
 ```
+
+`./tools/pack-marrow.sh` stages the bundled BeeLLM weights under Marrow's sanctioned binary-data path (`assets/beeings/data/BeeLLM-2.0-*-Mood.bin`), produces the reproducible `beeings-<ver>.marrow` code archive and hash-named `beeings-assets-<blake3>.zip` layer, round-trip verifies `marrow fuse --compile --release --no-export-content`, and writes a ready-to-submit `build/release/marrow-pack/beeings-registry-entry.json` for [MarrowMC/registry](https://github.com/MarrowMC/registry). Separate GitHub Actions workflows (`.github/workflows/marrow-ci.yml` and `.github/workflows/marrow-release.yml` on `marrow-v*` tags) run the full check, test, fuse, and pack pipeline independently of the Java workflows.
 
 `./tools/smoke-marrow.sh` boots a real headless Minecraft `26.4.1` client via `marrow mc-driver` (with `SDL_VIDEO_DRIVER=offscreen` and `ALSOFT_DRIVERS=null`), spawns bees in a superflat test arena, verifies real 12M `on_job` inference logs (`CreatureArrived`, `FlowerOffered`, `Hurt`) with zero warnings/traps, and verifies rendered bubble pixels across four captured PNGs (`01_bees_ambient.png`, `02_flower_offered.png`, `03_f1_bubbles_visible.png`, `04_angry_reaction.png`).
 
