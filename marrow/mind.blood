@@ -23,6 +23,8 @@ pub enum BeeEventKind {
     CreatureArrived
     /// The bee is in a crowded group of bees.
     BeeCrowd
+    /// The bee has had no other bee around for a while.
+    Lonely
     /// The bee met another bee.
     BeeMeeting
     /// It started to rain.
@@ -40,8 +42,6 @@ pub enum ActionKind {
     None
     /// Attack or anger at the actor.
     Sting
-    /// Flee from danger.
-    Flee
     /// Follow a friendly actor.
     Follow
     /// Hover near a friendly actor.
@@ -64,22 +64,100 @@ pub struct BeeDirectiveSpec {
     pub duration_ticks: u32
     /// Block display name target for `.FlyToBlock`, or empty.
     pub target_block_name: str
+    /// Mood behaviour used when no nearby block matches `target_block_name`.
+    pub fallback: ActionKind
     /// True when the directive should trigger anger at the actor.
     pub trigger_anger: bool
+}
+
+/// Something a bee noticed, with the names that prompts mention.
+pub struct BeeEvent {
+    /// What happened.
+    pub kind: BeeEventKind
+    /// Display name of whoever did it, or empty.
+    pub actor: str
+    /// True when the actor is a hostile mob. Players are never hostile.
+    pub actor_hostile: bool
+    /// True when the actor is a player.
+    pub actor_player: bool
+    /// Display name of the block or item involved, or empty.
+    pub object: str
+}
+
+/// Creates an event nobody caused.
+pub fn bee_event(kind: BeeEventKind) -> BeeEvent {
+    BeeEvent { kind, actor: "", actor_hostile: false, actor_player: false, object: "" }
+}
+
+/// Creates an event caused by an actor, optionally about a block or item.
+pub fn bee_event_by(kind: BeeEventKind, actor: str, hostile: bool, player: bool, object: str) -> BeeEvent {
+    BeeEvent {
+        kind
+        actor: actor.clone()
+        actor_hostile: hostile && !player
+        actor_player: player
+        object: object.clone()
+    }
 }
 
 /// Decision produced by `mind_decide` before calling a brain.
 pub struct MindDecision {
     /// Prompt text for the brain.
     pub prompt: str
-    /// Optional forced reply prefix.
+    /// Forced start of the reply, or empty when the model chooses the mood.
     pub prefill: str
-    /// Mood forced by rules or mood spread, if any.
-    pub forced_mood: Option<Mood>
-    /// Intensity forced by rules, if any.
-    pub forced_intensity: Option<Intensity>
-    /// True for urgent hard events that bypass bubble caps.
-    pub urgent: bool
+    /// Mood picked by rules, or `.None` when the model decides (even with a caught mood as prefill).
+    pub rule_mood: Option<Mood>
+}
+
+/// What a bee says and does about an event.
+pub struct MindOutcome {
+    /// Reply with the final mood.
+    pub reply: BeeReply
+    /// Behaviour for the game side.
+    pub spec: BeeDirectiveSpec
+}
+
+/// Returns the name of an event kind for logs.
+pub fn event_name(kind: BeeEventKind) -> str {
+    match kind {
+        .Hurt => "Hurt",
+        .HiveBroken => "HiveBroken",
+        .HivePlaced => "HivePlaced",
+        .HoneyTaken => "HoneyTaken",
+        .HoneyTakenSmoked => "HoneyTakenSmoked",
+        .FlowerOffered => "FlowerOffered",
+        .FlowerPlanted => "FlowerPlanted",
+        .FlowerBroken => "FlowerBroken",
+        .CreatureArrived => "CreatureArrived",
+        .BeeCrowd => "BeeCrowd",
+        .Lonely => "Lonely",
+        .BeeMeeting => "BeeMeeting",
+        .Rain => "Rain",
+        .Night => "Night",
+        .Idle => "Idle",
+    }
+}
+
+/// Returns the small stable number of an event kind.
+pub fn event_code(kind: BeeEventKind) -> u32 {
+    match kind {
+        .Hurt => 0u32,
+        .HiveBroken => 1u32,
+        .HivePlaced => 2u32,
+        .HoneyTaken => 3u32,
+        .HoneyTakenSmoked => 4u32,
+        .FlowerOffered => 5u32,
+        .FlowerPlanted => 6u32,
+        .FlowerBroken => 7u32,
+        .CreatureArrived => 8u32,
+        .BeeCrowd => 9u32,
+        .Lonely => 10u32,
+        .BeeMeeting => 11u32,
+        .Rain => 12u32,
+        .Night => 13u32,
+        .Idle => 14u32,
+    }
 }
 
 /// Returns true for HARD events that get urgent priority (hurt, hive broken, honey taken).
@@ -104,14 +182,27 @@ pub fn event_is_soft(kind: BeeEventKind) -> bool {
     }
 }
 
-/// Returns true only for events that may ever escalate to stinging or anger.
-pub fn event_allows_sting(kind: BeeEventKind) -> bool {
+/// Returns the dispatch priority of an event: 3 for hard events down to 0 for idle remarks.
+pub fn event_priority(kind: BeeEventKind) -> u32 {
     match kind {
-        .Hurt => true,
-        .HiveBroken => true,
-        .HoneyTaken => true,
-        _ => false,
+        .Hurt => 3u32,
+        .HiveBroken => 3u32,
+        .HoneyTaken => 3u32,
+        .FlowerPlanted => 2u32,
+        .HivePlaced => 2u32,
+        .FlowerBroken => 2u32,
+        .HoneyTakenSmoked => 2u32,
+        .FlowerOffered => 1u32,
+        .Rain => 1u32,
+        .Night => 1u32,
+        .BeeMeeting => 1u32,
+        _ => 0u32,
     }
+}
+
+/// Returns true for remarks nobody directly caused. They wait for the long ambient cooldown.
+pub fn event_is_ambient(kind: BeeEventKind) -> bool {
+    !event_is_urgent(kind) && !event_is_soft(kind)
 }
 
 @overflow(wrap)
@@ -162,67 +253,36 @@ priv fn mind_is_catching(mood: Mood) -> bool {
     }
 }
 
-/// Builds a mind decision for an event, applying per-bee temperament and safe mood spread.
+/// Builds a mind decision for an event.
+///
+/// A bee that is already angry stays angry in what it says, whatever happens. Otherwise rules pick the mood of hard
+/// events and, unless temperament lets the model decide, of soft ones. A mood caught from a neighbour only seeds
+/// replies the model decides. `rng_roll` is the temperament roll and `pick` selects the prompt wording.
 pub fn mind_decide(
-    kind: BeeEventKind,
+    event: BeeEvent,
     bee_id: u64,
-    subject_name: str,
+    already_angry: bool,
     mood_spread: Option<Mood>,
     temperament: f64,
     rng_roll: f64,
+    pick: u64,
 ) -> MindDecision {
-    let prompt: str = prompt_for_event(kind, subject_name)
-    let base_temperament: f64 = if std.f64.is_finite(temperament) {
-        temperament
-    } else {
-        0.3f64
+    let prompt: str = prompt_for_event(event, pick)
+    if already_angry {
+        return MindDecision { prompt, prefill: mind_mood_prefix(Mood.Angry), rule_mood: .Some(Mood.Angry) }
     }
-    let effective: f64 = base_temperament + bee_personality_bias(bee_id)
-    let clamped: f64 = if effective < 0.0f64 {
-        0.0f64
-    } else if effective > 1.0f64 {
-        1.0f64
-    } else {
-        effective
+    let base: f64 = if std.f64.is_finite(temperament) { temperament } else { 0.3f64 }
+    let raw: f64 = base + bee_personality_bias(bee_id)
+    let chaos: f64 = if raw < 0.0f64 { 0.0f64 } else if raw > 1.0f64 { 1.0f64 } else { raw }
+    let rules_decide: bool = event_is_urgent(event.kind) || (event_is_soft(event.kind) && rng_roll >= chaos)
+    let rule_opt: Option<Mood> = mind_rule_mood(event.kind)
+    if rules_decide && rule_opt is .Some(rule) {
+        return MindDecision { prompt, prefill: mind_mood_prefix(rule), rule_mood: .Some(rule) }
     }
-    let rules_decide: bool = if event_is_urgent(kind) {
-        true
-    } else if event_is_soft(kind) {
-        rng_roll >= clamped
-    } else {
-        false
+    if mood_spread is .Some(nudge) && mind_is_catching(nudge) {
+        return MindDecision { prompt, prefill: mind_mood_prefix(nudge), rule_mood: .None }
     }
-    let rule_opt: Option<Mood> = mind_rule_mood(kind)
-    if rules_decide && rule_opt is .Some(rule_mood) {
-        return MindDecision {
-            prompt
-            prefill: mind_mood_prefix(rule_mood)
-            forced_mood: .Some(rule_mood)
-            forced_intensity: .None
-            urgent: event_is_urgent(kind)
-        }
-    }
-    let nudge_opt: Option<Mood> = if mood_spread is .Some(nudge_mood) && mind_is_catching(nudge_mood) {
-        .Some(nudge_mood)
-    } else {
-        .None
-    }
-    if nudge_opt is .Some(nudge) {
-        return MindDecision {
-            prompt
-            prefill: mind_mood_prefix(nudge)
-            forced_mood: .Some(nudge)
-            forced_intensity: .None
-            urgent: event_is_urgent(kind)
-        }
-    }
-    MindDecision {
-        prompt
-        prefill: ""
-        forced_mood: .None
-        forced_intensity: .None
-        urgent: event_is_urgent(kind)
-    }
+    MindDecision { prompt, prefill: "", rule_mood: .None }
 }
 
 priv fn mind_is_verb_boundary_ok(phrase: str, at: u64) -> bool {
@@ -586,72 +646,76 @@ priv fn mind_closest_name(wanted: str, candidates: [str]) -> Option<str> {
     }
 }
 
-/// Resolves a parsed reply into a bounded directive spec; passive, flower, and arrival events never sting or trigger anger.
-pub fn mind_resolve_directive(
-    kind: BeeEventKind,
-    reply: BeeReply,
-    behaviours_enabled: bool,
-) -> BeeDirectiveSpec {
-    if !behaviours_enabled {
-        return BeeDirectiveSpec {
-            action: ActionKind.None
-            duration_ticks: 0u32
-            target_block_name: ""
-            trigger_anger: false
-        }
+priv fn mind_duration(action: ActionKind) -> u32 {
+    match action {
+        .None => 0u32,
+        .Spin => DIRECTIVE_SPIN_TICKS,
+        _ => DIRECTIVE_DURATION_TICKS,
     }
-    let allowed: bool = event_allows_sting(kind)
+}
+
+/// Resolves a raw model reply (including any prefill) into the final reply and a bounded behaviour.
+///
+/// The model may add flavour but never escalate: `.Sting` needs an actor and either a hard event whose mood rules
+/// picked, or a hostile actor in an ambient event. Real anger is never cancelled by a cute `*action*`.
+pub fn mind_resolve(event: BeeEvent, has_actor: bool, rule_mood: Option<Mood>, raw: str) -> MindOutcome {
+    let reply: BeeReply = reply_parse(raw)
+    if rule_mood is .Some(rule) && reply.mood != rule {
+        // Malformed continuation of the prefill: keep the mood the rules picked.
+        reply.mood = rule
+    }
+    let hostility_allowed: bool = has_actor
+        && (if event_is_urgent(event.kind) {
+            rule_mood is .Some(_)
+        } else {
+            event_is_ambient(event.kind) && event.actor_hostile
+        })
+    let friendly: bool = has_actor && !event.actor_hostile
+    let high: bool = reply.intensity == Intensity.High
     let mood_action: ActionKind = match reply.mood {
-        .Angry => if allowed { ActionKind.Sting } else { ActionKind.None },
-        .Happy => ActionKind.Follow,
-        .Loving => ActionKind.Hover,
+        .Angry => if hostility_allowed { ActionKind.Sting } else { ActionKind.None },
+        .Happy => if friendly { ActionKind.Follow } else if high { ActionKind.Spin } else { ActionKind.None },
+        .Loving => if friendly { ActionKind.Hover } else { ActionKind.None },
         .Sad => ActionKind.ReturnToHive,
-        .Curious => ActionKind.Wander,
         .Confused => ActionKind.Wander,
-        .Playful => ActionKind.Spin,
-        .Scared => ActionKind.Flee,
-        .Sleepy => ActionKind.None,
-        .Neutral => ActionKind.None,
+        .Curious => ActionKind.Wander,
+        _ => ActionKind.None,
     }
-    let final_action: ActionKind = mood_action
-    let target_name: str = ""
-    let action_opt: Option<ActionParse> = mind_first_action(reply.text)
-    if final_action != ActionKind.Sting {
-        if action_opt is .Some(parsed_action) {
-            let mapped: Option<ActionKind> = match parsed_action.kind {
-                .Sting => if allowed { .Some(ActionKind.Sting) } else { .None },
-                .Spin => .Some(ActionKind.Spin),
-                .Hover => .Some(ActionKind.Hover),
-                .FlyToBlock => if parsed_action.target is .Some(_) {
-                    .Some(ActionKind.FlyToBlock)
-                } else {
-                    .None
-                },
-                _ => .None,
-            }
-            if mapped is .Some(chosen) {
-                final_action = chosen
-                if chosen == ActionKind.FlyToBlock {
-                    if parsed_action.target is .Some(t) {
-                        target_name = t.clone()
-                    }
+    let action: ActionKind = mood_action
+    let target: str = ""
+    if mood_action != ActionKind.Sting && mind_first_action(raw) is .Some(parsed) {
+        match parsed.kind {
+            .Sting => {
+                if hostility_allowed {
+                    action = ActionKind.Sting
                 }
-            }
+            },
+            .Spin => { action = ActionKind.Spin },
+            .Hover => {
+                if friendly {
+                    action = ActionKind.Hover
+                }
+            },
+            .FlyToBlock => {
+                if parsed.target is .Some(t) {
+                    action = ActionKind.FlyToBlock
+                    target = t.clone()
+                } else if friendly {
+                    action = ActionKind.Follow
+                }
+            },
+            _ => {},
         }
     }
-    let trigger: bool = final_action == ActionKind.Sting
-    let duration: u32 = if final_action == ActionKind.None {
-        0u32
-    } else if final_action == ActionKind.Spin {
-        60u32
-    } else {
-        100u32
-    }
-    BeeDirectiveSpec {
-        action: final_action
-        duration_ticks: duration
-        target_block_name: target_name
-        trigger_anger: trigger
+    MindOutcome {
+        reply
+        spec: BeeDirectiveSpec {
+            action
+            duration_ticks: mind_duration(action)
+            target_block_name: target
+            fallback: mood_action
+            trigger_anger: action == ActionKind.Sting
+        }
     }
 }
 

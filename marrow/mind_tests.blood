@@ -1,6 +1,6 @@
 namespace beeings
 
-priv fn mind_test_all_kinds() -> [BeeEventKind; 14] {
+priv fn mind_test_all_kinds() -> [BeeEventKind; 15] {
     [
         BeeEventKind.Hurt,
         BeeEventKind.HiveBroken,
@@ -12,32 +12,12 @@ priv fn mind_test_all_kinds() -> [BeeEventKind; 14] {
         BeeEventKind.FlowerBroken,
         BeeEventKind.CreatureArrived,
         BeeEventKind.BeeCrowd,
+        BeeEventKind.Lonely,
         BeeEventKind.BeeMeeting,
         BeeEventKind.Rain,
         BeeEventKind.Night,
         BeeEventKind.Idle,
     ]
-}
-
-priv fn mind_test_reaction(
-    bee_id: u64,
-    kind: BeeEventKind,
-    urgent: bool,
-    tick: u64,
-) -> QueuedReaction {
-    QueuedReaction {
-        bee_id: bee_id
-        dim: 0i32
-        x: 0.0f64
-        y: 0.0f64
-        z: 0.0f64
-        actor_id: 0u64
-        kind: kind
-        prompt: "*buzzes around*"
-        prefill: ""
-        urgent: urgent
-        enqueued_tick: tick
-    }
 }
 
 priv fn mind_test_first_bee_with_bias(want: f64) -> u64 {
@@ -368,7 +348,9 @@ test "config_marrow_roundtrip_and_invalid_entries_simhost" {
 }
 
 test "mind_event_classification_and_personality_bias" {
-    let kinds: [BeeEventKind; 14] = mind_test_all_kinds()
+    let kinds: [BeeEventKind; 15] = mind_test_all_kinds()
+    let names: Vec<str> = Vec.new<str>()
+    let codes: u32 = 0u32
     for kind in kinds {
         let urgent: bool = kind == BeeEventKind.Hurt
             || kind == BeeEventKind.HiveBroken
@@ -379,12 +361,18 @@ test "mind_event_classification_and_personality_bias" {
             || kind == BeeEventKind.FlowerBroken
             || kind == BeeEventKind.HoneyTakenSmoked
         assert event_is_urgent(kind) == urgent
-        assert event_allows_sting(kind) == urgent
         assert event_is_soft(kind) == soft
+        assert event_is_ambient(kind) == (!urgent && !soft)
+        assert (event_priority(kind) == 3u32) == urgent
+        assert !names.contains(event_name(kind))
+        names.push(event_name(kind))
+        codes = codes | (1u32 << event_code(kind))
     }
+    assert codes == 0x7FFFu32
+    assert event_priority(.FlowerPlanted) == 2u32 && event_priority(.FlowerOffered) == 1u32
+    assert event_priority(.BeeMeeting) == 1u32 && event_priority(.CreatureArrived) == 0u32
+    assert event_priority(.Lonely) == 0u32
 
-    assert bee_personality_bias(0u64) == bee_personality_bias(0u64)
-    assert bee_personality_bias(123456u64) == bee_personality_bias(123456u64)
     let zero_bee: u64 = mind_test_first_bee_with_bias(0.0f64)
     let half_bee: u64 = mind_test_first_bee_with_bias(0.5f64)
     assert bee_personality_bias(zero_bee) == 0.0f64
@@ -400,267 +388,119 @@ test "mind_event_classification_and_personality_bias" {
     assert contrarians >= 3u64 && contrarians <= 20u64
 }
 
-test "mind_decide_hard_soft_temperament_and_mood_spread" {
-    let kinds: [BeeEventKind; 14] = mind_test_all_kinds()
-    for kind in kinds {
-        if event_is_urgent(kind) {
-            let d: MindDecision = mind_decide(
-                kind,
-                7u64,
-                "Steve",
-                .Some(Mood.Loving),
-                0.3f64,
-                0.99f64,
-            )
-            assert d.urgent
-            assert d.forced_mood is .Some(Mood.Angry)
-            assert !d.forced_intensity.is_some()
-            assert d.prefill == "[angry:"
-            assert d.prompt == prompt_for_event(kind, "Steve")
-        }
-    }
-
-    let bee_zero: u64 = mind_test_first_bee_with_bias(0.0f64)
-    let bee_half: u64 = mind_test_first_bee_with_bias(0.5f64)
-    let decided: MindDecision = mind_decide(
-        BeeEventKind.FlowerPlanted,
-        bee_zero,
-        "Dandelion",
-        .None,
-        0.2f64,
-        0.5f64,
-    )
-    assert !decided.urgent
-    assert decided.forced_mood is .Some(Mood.Happy)
-    assert decided.prefill == "[happy:"
-    assert decided.prompt == "*plants a dandelion next to you*"
-
-    let overridden: MindDecision = mind_decide(
-        BeeEventKind.FlowerPlanted,
-        bee_zero,
-        "Dandelion",
-        .None,
-        0.8f64,
-        0.1f64,
-    )
-    assert overridden.forced_mood is .None
-    assert !overridden.forced_intensity.is_some()
-    assert overridden.prefill == ""
-
-    let contrarian: MindDecision = mind_decide(
-        BeeEventKind.FlowerBroken,
-        bee_half,
-        "Dandelion",
-        .None,
-        0.3f64,
-        0.95f64,
-    )
-    assert contrarian.forced_mood is .Some(Mood.Sad)
-    assert contrarian.prefill == "[sad:"
-
-    let sad_nudge: MindDecision = mind_decide(
-        BeeEventKind.Idle,
-        bee_zero,
-        "",
-        .Some(Mood.Sad),
-        0.3f64,
-        0.5f64,
-    )
-    assert sad_nudge.forced_mood is .Some(Mood.Sad)
-    assert sad_nudge.prefill == "[sad:"
-    assert !sad_nudge.urgent
-
-    let angry_nudge: MindDecision = mind_decide(
-        BeeEventKind.Idle,
-        bee_zero,
-        "",
-        .Some(Mood.Angry),
-        0.3f64,
-        0.5f64,
-    )
-    assert angry_nudge.forced_mood is .None
-    assert angry_nudge.prefill == ""
-
-    let curious_nudge: MindDecision = mind_decide(
-        BeeEventKind.Idle,
-        bee_zero,
-        "",
-        .Some(Mood.Curious),
-        0.3f64,
-        0.5f64,
-    )
-    assert curious_nudge.forced_mood is .None
-    assert curious_nudge.prefill == ""
-
-    let confused_nudge: MindDecision = mind_decide(
-        BeeEventKind.BeeCrowd,
-        bee_zero,
-        "",
-        .Some(Mood.Confused),
-        0.3f64,
-        0.5f64,
-    )
-    assert confused_nudge.forced_mood is .Some(Mood.Confused)
-    assert confused_nudge.prefill == "[confused:"
-
-    let rule_beats_nudge: MindDecision = mind_decide(
-        BeeEventKind.FlowerOffered,
-        bee_zero,
-        "Dandelion",
-        .Some(Mood.Sad),
-        0.0f64,
-        0.5f64,
-    )
-    assert rule_beats_nudge.forced_mood is .Some(Mood.Happy)
-    assert rule_beats_nudge.prefill == "[happy:"
+// Decides about an event with a fixed bee, wording, and no neighbours.
+priv fn mind_test_decide(kind: BeeEventKind, spread: Option<Mood>, temperament: f64, roll: f64) -> MindDecision {
+    mind_decide(bee_event(kind), mind_test_first_bee_with_bias(0.0f64), false, spread, temperament, roll, 0u64)
 }
 
-test "mind_resolve_directive_safety_and_action_lexicon" {
-    let kinds: [BeeEventKind; 14] = mind_test_all_kinds()
-    let replies: [str; 10] = [
+test "mind_decide_hard_soft_temperament_and_mood_spread" {
+    for kind in mind_test_all_kinds() {
+        if event_is_urgent(kind) {
+            let d: MindDecision = mind_test_decide(kind, .Some(Mood.Loving), 1.0f64, 0.0f64)
+            assert d.rule_mood is .Some(Mood.Angry)
+            assert d.prefill == "[angry:"
+            assert d.prompt == prompt_for_event(bee_event(kind), 0u64)
+        }
+        // Whatever happens to an angry bee, the reply starts as anger.
+        let angry: MindDecision = mind_decide(bee_event(kind), 1u64, true, .Some(Mood.Happy), 1.0f64, 0.0f64, 0u64)
+        assert angry.prefill == "[angry:"
+        assert angry.rule_mood is .Some(Mood.Angry)
+    }
+
+    let decided: MindDecision = mind_test_decide(.FlowerPlanted, .None, 0.2f64, 0.5f64)
+    assert decided.rule_mood is .Some(Mood.Happy)
+    assert decided.prefill == "[happy:"
+    let overridden: MindDecision = mind_test_decide(.FlowerPlanted, .None, 0.8f64, 0.1f64)
+    assert overridden.rule_mood is .None
+    assert overridden.prefill == ""
+
+    let half_bee: u64 = mind_test_first_bee_with_bias(0.5f64)
+    let calm_roll: MindDecision = mind_decide(bee_event(.FlowerBroken), half_bee, false, .None, 0.3f64, 0.95f64, 0u64)
+    assert calm_roll.prefill == "[sad:"
+    let contrarian: MindDecision = mind_decide(bee_event(.FlowerBroken), half_bee, false, .None, 0.3f64, 0.7f64, 0u64)
+    assert contrarian.prefill == ""
+
+    // Caught moods only seed what the model decides, and anger or curiosity never spread.
+    let sad: MindDecision = mind_test_decide(.Idle, .Some(Mood.Sad), 0.3f64, 0.5f64)
+    assert sad.rule_mood is .None
+    assert sad.prefill == "[sad:"
+    assert mind_test_decide(.Idle, .Some(Mood.Angry), 0.3f64, 0.5f64).prefill == ""
+    assert mind_test_decide(.Idle, .Some(Mood.Curious), 0.3f64, 0.5f64).prefill == ""
+    assert mind_test_decide(.BeeCrowd, .Some(Mood.Confused), 0.3f64, 0.5f64).prefill == "[confused:"
+    assert mind_test_decide(.FlowerOffered, .Some(Mood.Sad), 0.0f64, 0.5f64).prefill == "[happy:"
+}
+
+priv fn mind_test_player_event(kind: BeeEventKind) -> BeeEvent {
+    bee_event_by(kind, "Steve", false, true, "")
+}
+
+priv fn mind_test_action(kind: BeeEventKind, actor: bool, raw: str) -> ActionKind {
+    let event: BeeEvent = if actor { mind_test_player_event(kind) } else { bee_event(kind) }
+    mind_resolve(event, actor, .None, raw).spec.action
+}
+
+test "mind_resolve_matches_java_behaviours_and_never_escalates" {
+    let replies: [str; 7] = [
         "[angry:high] *stings you* BZZZZ",
         "[angry:low] grr",
-        "[loving:low] *hugs you* mmm~",
         "[happy:high] *hops onto the dandelion* bzz!",
-        "[sad:low] bzz...",
-        "[confused:low] bz?",
         "[neutral:low] bzz",
         "garbage with no tag *stings you*",
         "[angry:",
         "[happy:low] *attacks the cat*",
     ]
-    for kind in kinds {
-        if !event_allows_sting(kind) {
-            for raw in replies {
-                let reply: BeeReply = reply_parse(raw)
-                let spec: BeeDirectiveSpec = mind_resolve_directive(kind, reply, true)
-                assert spec.action != ActionKind.Sting
-                assert !spec.trigger_anger
-            }
+    for kind in mind_test_all_kinds() {
+        for raw in replies {
+            // Without rules or a hostile actor nothing the model writes can hurt anybody.
+            let outcome: MindOutcome = mind_resolve(mind_test_player_event(kind), true, .None, raw)
+            assert outcome.spec.action != ActionKind.Sting
+            assert !outcome.spec.trigger_anger
         }
-        let angry_reply: BeeReply = reply_parse("[angry:high] *stings you* BZZZZ")
-        let disabled: BeeDirectiveSpec = mind_resolve_directive(kind, angry_reply, false)
-        assert disabled.action == ActionKind.None
-        assert disabled.duration_ticks == 0u32
-        assert disabled.target_block_name == ""
-        assert !disabled.trigger_anger
     }
+    // Rules picked anger for a hard event: a cute action does not cancel it, and a wrong tag does not change it.
+    let hurt: MindOutcome = mind_resolve(mind_test_player_event(.Hurt), true, .Some(Mood.Angry), "[angry:high] *hugs you* mmm")
+    assert hurt.spec.action == ActionKind.Sting && hurt.spec.trigger_anger
+    assert hurt.spec.duration_ticks == DIRECTIVE_DURATION_TICKS
+    let broken: MindOutcome = mind_resolve(mind_test_player_event(.Hurt), true, .Some(Mood.Angry), "[happy:low] *hugs you*")
+    assert broken.reply.mood == Mood.Angry && broken.spec.action == ActionKind.Sting
+    // Nobody to be angry at.
+    assert mind_resolve(bee_event(.HiveBroken), false, .Some(Mood.Angry), "[angry:high] BZZ").spec.action == ActionKind.None
+    // A hostile mob close by may be stung, but it is no friend.
+    let zombie: BeeEvent = bee_event_by(.CreatureArrived, "zombie", true, false, "")
+    assert mind_resolve(zombie, true, .None, "[angry:high] BZZ").spec.action == ActionKind.Sting
+    assert mind_resolve(zombie, true, .None, "[neutral:low] *stings you*").spec.action == ActionKind.Sting
+    assert mind_resolve(zombie, true, .None, "[happy:low] hi").spec.action == ActionKind.None
+    assert mind_resolve(zombie, true, .None, "[loving:low] *hugs you*").spec.action == ActionKind.None
 
-    let hurt_reply: BeeReply = reply_parse("[angry:high] *stings you* BZZZZ")
-    let hurt_spec: BeeDirectiveSpec =
-        mind_resolve_directive(BeeEventKind.Hurt, hurt_reply, true)
-    assert hurt_spec.action == ActionKind.Sting
-    assert hurt_spec.trigger_anger
-    assert hurt_spec.duration_ticks == 100u32
-    assert hurt_spec.target_block_name == ""
+    assert mind_test_action(.FlowerOffered, true, "[happy:low] bzz") == ActionKind.Follow
+    assert mind_test_action(.Idle, false, "[happy:low] bzz") == ActionKind.None
+    assert mind_test_action(.Idle, false, "[happy:high] bzz") == ActionKind.Spin
+    assert mind_test_action(.FlowerOffered, true, "[loving:low] mmm~") == ActionKind.Hover
+    assert mind_test_action(.Idle, false, "[loving:low] mmm~") == ActionKind.None
+    assert mind_test_action(.Idle, false, "[sad:low] bzz...") == ActionKind.ReturnToHive
+    assert mind_test_action(.Idle, false, "[curious:low] bz?") == ActionKind.Wander
+    assert mind_test_action(.Idle, false, "[confused:low] bz?") == ActionKind.Wander
+    assert mind_test_action(.Idle, false, "[playful:low] wheee") == ActionKind.None
+    assert mind_test_action(.Idle, false, "[scared:low] eep") == ActionKind.None
+    assert mind_test_action(.Idle, false, "[sleepy:low] zzz") == ActionKind.None
 
-    let hug_reply: BeeReply = reply_parse("[happy:low] *hugs the dandelion*")
-    let hug_spec: BeeDirectiveSpec =
-        mind_resolve_directive(BeeEventKind.Hurt, hug_reply, true)
-    assert hug_spec.action == ActionKind.Hover
-    assert !hug_spec.trigger_anger
-    assert hug_spec.duration_ticks == 100u32
-
-    let spin_directive: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.Hurt,
-        reply_parse("[happy:low] *circles the dandelion is sunshine*"),
-        true,
-    )
-    assert spin_directive.action == ActionKind.Spin
-    assert spin_directive.duration_ticks == 60u32
-    assert spin_directive.target_block_name == ""
-
-    let fly_directive: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.FlowerOffered,
-        reply_parse("[happy:low] *does a little loop around the flower and lands on it*"),
-        true,
-    )
-    assert fly_directive.action == ActionKind.FlyToBlock
-    assert fly_directive.target_block_name == "it"
-    assert fly_directive.duration_ticks == 100u32
-
-    let wander_reply: BeeReply = reply_parse("[curious:low] bz?")
-    let wander_spec: BeeDirectiveSpec =
-        mind_resolve_directive(BeeEventKind.Idle, wander_reply, true)
-    assert wander_spec.action == ActionKind.Wander
-    assert wander_spec.duration_ticks == 100u32
-
-    let sad_spec: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.Idle,
-        reply_parse("[sad:low] bzz..."),
-        true,
-    )
-    assert sad_spec.action == ActionKind.ReturnToHive
-
-    let loving_spec: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.Idle,
-        reply_parse("[loving:low] mmm~"),
-        true,
-    )
-    assert loving_spec.action == ActionKind.Hover
-
-    let playful_spec: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.Idle,
-        reply_parse("[playful:low] wheee"),
-        true,
-    )
-    assert playful_spec.action == ActionKind.Spin
-
-    let scared_spec: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.Idle,
-        reply_parse("[scared:low] eep"),
-        true,
-    )
-    assert scared_spec.action == ActionKind.Flee
-
-    let sleepy_spec: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.Idle,
-        reply_parse("[sleepy:low] zzz"),
-        true,
-    )
-    assert sleepy_spec.action == ActionKind.None
-
-    let sting_soft: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.FlowerOffered,
-        reply_parse("[angry:high] *stings you* BZZZZ"),
-        true,
-    )
-    assert sting_soft.action == ActionKind.None
-    assert !sting_soft.trigger_anger
-
-    let sting_hard_action: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.HiveBroken,
-        reply_parse("[happy:high] *stings you* BZZZZ"),
-        true,
-    )
-    assert sting_hard_action.action == ActionKind.Sting
-    assert sting_hard_action.trigger_anger
-
-    let no_action: BeeDirectiveSpec = mind_resolve_directive(
-        BeeEventKind.Idle,
-        reply_parse("*points at herself. scintilla.*"),
-        true,
-    )
-    assert no_action.action == ActionKind.None
+    // A valid action beats the mood, except that hugging needs a friend.
+    assert mind_test_action(.Idle, false, "[happy:low] *circles the dandelion is sunshine*") == ActionKind.Spin
+    assert mind_test_action(.FlowerOffered, true, "[sad:low] *hugs you*") == ActionKind.Hover
+    assert mind_test_action(.Idle, false, "[sad:low] *hugs you*") == ActionKind.ReturnToHive
+    let fly: MindOutcome =
+        mind_resolve(mind_test_player_event(.FlowerOffered), true, .None, "[happy:low] *lands on the poppy* bzz")
+    assert fly.spec.action == ActionKind.FlyToBlock && fly.spec.target_block_name == "poppy"
+    assert fly.spec.fallback == ActionKind.Follow
 }
 
 test "mind_action_lexicon_phrases_and_fuzzy_names" {
-    let hops: BeeReply = reply_parse("[happy:low] *hops onto the dandelion* bzz!")
-    let hops_spec: BeeDirectiveSpec =
-        mind_resolve_directive(BeeEventKind.Idle, hops, true)
-    assert hops_spec.action == ActionKind.FlyToBlock
-    assert hops_spec.target_block_name == "dandelion"
-
-    let zips: BeeReply = reply_parse("*zips around like a tiny comet*")
-    let zips_spec: BeeDirectiveSpec =
-        mind_resolve_directive(BeeEventKind.Idle, zips, true)
-    assert zips_spec.action == ActionKind.Spin
-
-    let points: BeeReply = reply_parse("*points at herself. scintilla.*")
-    assert mind_resolve_directive(BeeEventKind.Idle, points, true).action == ActionKind.None
-
-    let plain: BeeReply = reply_parse("[neutral:low] bzz bzz")
-    assert mind_resolve_directive(BeeEventKind.Idle, plain, true).action == ActionKind.None
+    let hops: MindOutcome = mind_resolve(bee_event(.Idle), false, .None, "[happy:low] *hops onto the dandelion* bzz!")
+    assert hops.spec.action == ActionKind.FlyToBlock
+    assert hops.spec.target_block_name == "dandelion"
+    assert mind_test_action(.Idle, false, "*zips around like a tiny comet*") == ActionKind.Spin
+    assert mind_test_action(.Idle, false, "*points at herself. scintilla.*") == ActionKind.None
+    assert mind_test_action(.Idle, false, "[neutral:low] bzz bzz") == ActionKind.None
 
     let nearby: Vec<str> = Vec.new<str>()
     nearby.push("Dandelion")
@@ -683,45 +523,64 @@ test "mind_action_lexicon_phrases_and_fuzzy_names" {
     assert mind_levenshtein("kitten", "sitting") == 3u64
 }
 
-test "prompts_for_all_event_kinds_and_client_fallback" {
-    assert prompt_for_event(BeeEventKind.Hurt, "") == "*something hurts you*"
-    assert prompt_for_event(BeeEventKind.Hurt, "Zombie") == "*a zombie attacks you*"
-    assert prompt_for_event(BeeEventKind.HiveBroken, "") == "*your hive is destroyed*"
-    assert prompt_for_event(BeeEventKind.HiveBroken, "Zombie") == "*a zombie breaks your hive*"
-    assert prompt_for_event(BeeEventKind.HivePlaced, "") == "*places a flower near you*"
-    assert prompt_for_event(BeeEventKind.HivePlaced, "Beehive") == "*places a beehive near you*"
-    assert prompt_for_event(BeeEventKind.HoneyTaken, "") == "*takes honey from your hive*"
-    assert prompt_for_event(BeeEventKind.HoneyTakenSmoked, "")
-        == "*calms the hive with smoke and takes some honey*"
-    assert prompt_for_event(BeeEventKind.FlowerOffered, "") == "*holds out a flower*"
-    assert prompt_for_event(BeeEventKind.FlowerOffered, "Dandelion")
-        == "*holds out a dandelion*"
-    assert prompt_for_event(BeeEventKind.FlowerOffered, "Orchid")
-        == "*holds out an orchid*"
-    assert prompt_for_event(BeeEventKind.FlowerPlanted, "Dandelion")
-        == "*plants a dandelion next to you*"
-    assert prompt_for_event(BeeEventKind.FlowerBroken, "Dandelion")
-        == "*breaks the dandelion you were on*"
-    assert prompt_for_event(BeeEventKind.CreatureArrived, "") == "*something sits next to you*"
-    assert prompt_for_event(BeeEventKind.CreatureArrived, "Zombie")
-        == "*a zombie sits next to you*"
-    assert prompt_for_event(BeeEventKind.CreatureArrived, "Ant") == "*an ant sits next to you*"
-    assert prompt_for_event(BeeEventKind.BeeCrowd, "")
-        == "*the other bees buzz all around you*"
-    assert prompt_for_event(BeeEventKind.BeeMeeting, "") == "*another bee flies up to you*"
-    assert prompt_for_event(BeeEventKind.Rain, "") == "*it starts to rain*"
-    assert prompt_for_event(BeeEventKind.Night, "") == "*the sun goes down*"
-    assert prompt_for_event(BeeEventKind.Idle, "") == "*buzzes around*"
+test "names_resolve_live_hashes_and_block_states" {
+    // Live stack keys are the plain xxh64 of the item id.
+    assert flower_name_from_hash(prim.id_hash_full("minecraft:poppy")) == "poppy"
+    assert flower_name_from_hash(prim.id_hash_full("minecraft:lily_of_the_valley")) == "lily of the valley"
+    assert flower_name_from_hash(prim.id_hash_full("minecraft:stone")) == ""
+    assert flower_name_from_hash(0u64) == ""
+    assert mob_name_from_hash(prim.id_hash_full("minecraft:iron_golem")) == "iron golem"
+    assert mob_name_from_hash(prim.id_hash_full("minecraft:zombie")) == "zombie"
+    assert mob_is_hostile(prim.id_hash_full("minecraft:zombie"), 0u32)
+    assert !mob_is_hostile(prim.id_hash_full("minecraft:cow"), 0u32)
+    assert mob_is_hostile(prim.id_hash_full("othermod:gremlin"), marrow.ENTITY_FLAG_HOSTILE)
+    assert block_display_name("minecraft:bee_nest[facing=north,honey_level=5]") == "bee nest"
+    assert block_name_is_flower("minecraft:sunflower[half=upper]")
+    assert !block_name_is_flower("minecraft:potted_poppy")
+    assert !block_name_is_flower("minecraft:grass_block[snowy=false]")
+}
 
-    assert prompt_client_fallback(true, true, true, 4u32, 0u64)
-        == "*holds out a flower*"
-    assert prompt_client_fallback(true, true, false, 4u32, 0u64) == "*it starts to rain*"
-    assert prompt_client_fallback(false, true, false, 4u32, 0u64) == "*the sun goes down*"
-    assert prompt_client_fallback(false, false, false, 4u32, 1u64)
-        == "*the other bees buzz all around you*"
-    assert prompt_client_fallback(false, false, false, 0u32, 0u64) == "*buzzes around*"
-    assert prompt_client_fallback(false, false, false, 0u32, 1u64) == ""
-    assert prompt_client_fallback(false, false, false, 3u32, 1u64) == ""
+priv fn mind_test_prompt(kind: BeeEventKind, actor: str, hostile: bool, object: str, pick: u64) -> str {
+    prompt_for_event(bee_event_by(kind, actor, hostile, false, object), pick)
+}
+
+test "prompts_for_all_event_kinds_and_client_fallback" {
+    let steve: BeeEvent = mind_test_player_event(.Hurt)
+    assert prompt_for_event(steve, 0u64) == "*swats at you*"
+    assert prompt_for_event(steve, 1u64) == "*hits you*"
+    assert prompt_for_event(steve, 2u64) == "*smacks you*"
+    assert prompt_for_event(bee_event(.Hurt), 5u64) == "*something hurts you*"
+    assert mind_test_prompt(.Hurt, "Zombie", true, "", 0u64) == "*a zombie attacks you*"
+    assert mind_test_prompt(.Hurt, "Enderman", true, "", 1u64) == "*an enderman hits you*"
+    assert prompt_for_event(mind_test_player_event(.HiveBroken), 1u64) == "*smashes your hive*"
+    assert prompt_for_event(bee_event(.HiveBroken), 0u64) == "*your hive is destroyed*"
+    assert mind_test_prompt(.HiveBroken, "Zombie", true, "", 0u64) == "*a zombie breaks your hive*"
+    assert mind_test_prompt(.HivePlaced, "", false, "Bee Nest", 0u64) == "*places a bee nest near you*"
+    assert mind_test_prompt(.HivePlaced, "", false, "Bee Nest", 1u64) == "*builds you a new home*"
+    assert prompt_for_event(bee_event(.HoneyTaken), 1u64) == "*steals your honey*"
+    assert prompt_for_event(bee_event(.HoneyTakenSmoked), 0u64) == "*calms the hive with smoke and takes some honey*"
+    assert mind_test_prompt(.FlowerOffered, "", false, "Orange Tulip", 0u64) == "*holds out an orange tulip*"
+    assert mind_test_prompt(.FlowerOffered, "", false, "Dandelion", 1u64) == "*offers you a dandelion*"
+    assert mind_test_prompt(.FlowerPlanted, "", false, "Allium", 2u64) == "*plants an allium for you*"
+    assert mind_test_prompt(.FlowerBroken, "", false, "Poppy", 0u64) == "*breaks the poppy you were on*"
+    assert mind_test_prompt(.FlowerBroken, "", false, "Poppy", 2u64) == "*tramples a poppy*"
+    assert prompt_for_event(mind_test_player_event(.CreatureArrived), 0u64) == "*walks up to you*"
+    assert prompt_for_event(mind_test_player_event(.CreatureArrived), 1u64) == "*waves at you*"
+    assert mind_test_prompt(.CreatureArrived, "Zombie", true, "", 1u64) == "*a zombie creeps toward you*"
+    assert mind_test_prompt(.CreatureArrived, "Iron Golem", false, "", 0u64) == "*an iron golem sits next to you*"
+    assert prompt_for_event(bee_event(.Rain), 1u64) == "*rain falls on your wings*"
+    assert prompt_for_event(bee_event(.Night), 0u64) == "*the sun goes down*"
+    assert prompt_for_event(bee_event(.Idle), 1u64) == "*flies over the meadow*"
+    assert prompt_for_event(bee_event(.BeeCrowd), 0u64) == "*the other bees buzz all around you*"
+    assert prompt_for_event(bee_event(.Lonely), 1u64) == "*you can't find any other bees*"
+    assert prompt_for_event(bee_event(.BeeMeeting), 3u64) == "*another bee buzzes hello*"
+
+    assert prompt_client_fallback(true, true, "allium", 4u32, 0u64) == "*holds out an allium*"
+    assert prompt_client_fallback(true, true, "", 4u32, 0u64) == "*it starts to rain*"
+    assert prompt_client_fallback(false, true, "", 4u32, 0u64) == "*the sun goes down*"
+    assert prompt_client_fallback(false, false, "", 4u32, 1u64) == "*the other bees buzz all around you*"
+    assert prompt_client_fallback(false, false, "", 0u32, 0u64) == "*buzzes around*"
+    assert prompt_client_fallback(false, false, "", 3u32, 1u64) == ""
 }
 
 test "stub_brain_canned_variants_priority_and_prefill" {
@@ -774,245 +633,46 @@ test "stub_brain_canned_variants_priority_and_prefill" {
     ) == "[sad:low] My wings are getting soggy…"
 }
 
-test "spatial_grid_cells_radius_dimensions_and_exclusion" {
-    let grid: SpatialGrid = spatial_grid_new(4.0f64)
-    spatial_grid_insert(mut grid, 0i32, 1.0f64, 2.0f64, 3.0f64, 1u64)
-    spatial_grid_insert(mut grid, 0i32, 5.0f64, 2.0f64, 3.0f64, 2u64)
-    spatial_grid_insert(mut grid, 0i32, 1.0f64, 2.0f64, 20.0f64, 3u64)
-    spatial_grid_insert(mut grid, 1i32, 1.0f64, 2.0f64, 3.0f64, 4u64)
-    spatial_grid_insert(mut grid, 0i32, 1.0f64, 2.0f64, 3.0f64, 5u64)
-    spatial_grid_insert(mut grid, 0i32, 3.9f64, 0.0f64, 0.0f64, 6u64)
-    spatial_grid_insert(mut grid, 0i32, 4.1f64, 0.0f64, 0.0f64, 7u64)
-
-    let near3: Vec<u64> = spatial_grid_query(grid, 0i32, 1.0f64, 2.0f64, 3.0f64, 3.0f64)
-    assert near3.len() == 2u64
-    assert near3.contains(1u64)
-    assert near3.contains(5u64)
-    assert !near3.contains(2u64)
-    assert !near3.contains(3u64)
-    assert !near3.contains(4u64)
-
-    let near4: Vec<u64> = spatial_grid_query(grid, 0i32, 1.0f64, 2.0f64, 3.0f64, 4.0f64)
-    assert near4.len() == 3u64
-    assert near4.contains(2u64)
-
-    let excluding: Vec<u64> =
-        spatial_grid_query_excluding(grid, 0i32, 1.0f64, 2.0f64, 3.0f64, 3.0f64, 1u64)
-    assert excluding.len() == 1u64
-    assert excluding.contains(5u64)
-    assert spatial_grid_any_near(grid, 0i32, 1.0f64, 2.0f64, 3.0f64, 3.0f64, 1u64)
-    assert spatial_grid_any_near(grid, 0i32, 1.0f64, 2.0f64, 3.0f64, 3.0f64, 5u64)
-    assert !spatial_grid_any_near(grid, 0i32, 1.0f64, 2.0f64, 20.0f64, 3.0f64, 3u64)
-    assert spatial_grid_any_near(grid, 0i32, 1.0f64, 2.0f64, 20.0f64, 3.0f64, 99u64)
-
-    let across: Vec<u64> = spatial_grid_query(grid, 0i32, 4.0f64, 0.0f64, 0.0f64, 0.2f64)
-    assert across.len() == 2u64
-    assert across.contains(6u64)
-    assert across.contains(7u64)
-
-    spatial_grid_clear(mut grid)
-    assert spatial_grid_query(grid, 0i32, 1.0f64, 2.0f64, 3.0f64, 100.0f64).len() == 0u64
-    assert !spatial_grid_any_near(grid, 0i32, 0.0f64, 0.0f64, 0.0f64, 5.0f64, 0u64)
-}
-
-test "scheduler_cooldowns_jitter_and_can_react" {
+test "scheduler_budget_accrues_and_cooldowns_jitter" {
     let cfg: BeeingsConfig = config_default()
+    cfg.max_replies_per_second = 1.0f64
     let sched: BeeScheduler = scheduler_new()
-    assert scheduler_can_react(sched, 1u64, 0u64, false)
-    assert scheduler_can_react(sched, 1u64, 0u64, true)
+    assert scheduler_ready(sched) == 1u32
+    scheduler_spend(mut sched)
+    assert scheduler_ready(sched) == 0u32
+    scheduler_accrue(mut sched, 19u64, cfg)
+    assert scheduler_ready(sched) == 0u32
+    scheduler_accrue(mut sched, 20u64, cfg)
+    assert scheduler_ready(sched) == 1u32
+    // At most one second worth of replies is saved up.
+    scheduler_accrue(mut sched, 2000u64, cfg)
+    assert scheduler_ready(sched) == 1u32
+    cfg.max_replies_per_second = 5.0f64
+    scheduler_accrue(mut sched, 4000u64, cfg)
+    assert scheduler_ready(sched) == 5u32
+    // A meeting pair may borrow a token.
+    cfg.max_replies_per_second = 1.0f64
+    let pair: BeeScheduler = scheduler_new()
+    scheduler_spend(mut pair)
+    scheduler_spend(mut pair)
+    scheduler_accrue(mut pair, 20u64, cfg)
+    assert scheduler_ready(pair) == 0u32
+    scheduler_accrue(mut pair, 40u64, cfg)
+    assert scheduler_ready(pair) == 1u32
 
-    scheduler_record_reaction(mut sched, 1u64, 100u64, false, cfg, 12345u64)
-    assert !scheduler_can_react(sched, 1u64, 219u64, false)
-    assert scheduler_can_react(sched, 1u64, 250u64, false)
-    assert !scheduler_can_react(sched, 1u64, 250u64, true)
-    assert scheduler_can_react(sched, 1u64, 850u64, true)
-    assert scheduler_can_react(sched, 2u64, 100u64, true)
-
-    let r: u64 = 0u64
-    while r < 32u64 {
-        let s: BeeScheduler = scheduler_new()
-        scheduler_record_reaction(mut s, 9u64, 1000u64, false, cfg, r)
-        assert !scheduler_can_react(s, 9u64, 1119u64, false)
-        assert scheduler_can_react(s, 9u64, 1150u64, false)
-        assert !scheduler_can_react(s, 9u64, 1499u64, true)
-        assert scheduler_can_react(s, 9u64, 1750u64, true)
-        r += 1u64
+    let defaults: BeeingsConfig = config_default()
+    let roll: u64 = 0u64
+    while roll < 2000u64 {
+        let allowed: u64 = scheduler_next_allowed(100u64, defaults, roll)
+        assert allowed >= 220u64 && allowed <= 250u64
+        let ambient: u64 = scheduler_next_ambient(100u64, defaults, roll)
+        assert ambient >= 600u64 && ambient <= 850u64
+        roll += 7u64
     }
-
-    let fast: BeeingsConfig = config_default()
-    fast.cooldown_seconds = 0.0f64
-    fast.ambient_cooldown_seconds = 0.0f64
-    let sfast: BeeScheduler = scheduler_new()
-    scheduler_record_reaction(mut sfast, 5u64, 10u64, false, fast, 99u64)
-    assert scheduler_can_react(sfast, 5u64, 10u64, false)
-    assert scheduler_can_react(sfast, 5u64, 10u64, true)
-
-    let ambient_sched: BeeScheduler = scheduler_new()
-    scheduler_record_reaction(mut ambient_sched, 3u64, 0u64, true, cfg, 77u64)
-    assert !scheduler_can_react(ambient_sched, 3u64, 119u64, false)
-    assert scheduler_can_react(ambient_sched, 3u64, 150u64, false)
-    assert !scheduler_can_react(ambient_sched, 3u64, 150u64, true)
-}
-
-test "scheduler_queue_bounded_urgent_priority_and_rate_budget" {
-    let cfg: BeeingsConfig = config_default()
-    cfg.max_queued_jobs = 2u32
-    let sched: BeeScheduler = scheduler_new()
-
-    assert scheduler_enqueue(
-        mut sched,
-        move mind_test_reaction(1u64, BeeEventKind.Idle, false, 0u64),
-        cfg,
-    )
-    assert scheduler_enqueue(
-        mut sched,
-        move mind_test_reaction(2u64, BeeEventKind.Idle, false, 1u64),
-        cfg,
-    )
-    assert !scheduler_enqueue(
-        mut sched,
-        move mind_test_reaction(3u64, BeeEventKind.Idle, false, 2u64),
-        cfg,
-    )
-    assert scheduler_enqueue(
-        mut sched,
-        move mind_test_reaction(4u64, BeeEventKind.Hurt, true, 3u64),
-        cfg,
-    )
-    assert scheduler_enqueue(
-        mut sched,
-        move mind_test_reaction(5u64, BeeEventKind.HiveBroken, false, 4u64),
-        cfg,
-    )
-    assert !scheduler_enqueue(
-        mut sched,
-        move mind_test_reaction(6u64, BeeEventKind.HoneyTaken, true, 5u64),
-        cfg,
-    )
-
-    let pop_sched: BeeScheduler = scheduler_new()
-    assert scheduler_enqueue(
-        mut pop_sched,
-        move mind_test_reaction(10u64, BeeEventKind.Idle, false, 0u64),
-        cfg,
-    )
-    assert scheduler_enqueue(
-        mut pop_sched,
-        move mind_test_reaction(11u64, BeeEventKind.Hurt, false, 0u64),
-        cfg,
-    )
-    let first: Option<QueuedReaction> = scheduler_pop_ready(mut pop_sched, 20u64, cfg)
-    assert first is .Some(req1) && req1.bee_id == 11u64
-    let second: Option<QueuedReaction> = scheduler_pop_ready(mut pop_sched, 20u64, cfg)
-    assert second is .Some(req2) && req2.bee_id == 10u64
-    assert scheduler_pop_ready(mut pop_sched, 20u64, cfg) is .None
-
-    let rate_cfg: BeeingsConfig = config_default()
-    rate_cfg.max_replies_per_second = 1.0f64
-    rate_cfg.max_queued_jobs = 2u32
-    let budget: BeeScheduler = scheduler_new()
-    assert scheduler_enqueue(
-        mut budget,
-        move mind_test_reaction(20u64, BeeEventKind.Idle, false, 0u64),
-        rate_cfg,
-    )
-    assert scheduler_enqueue(
-        mut budget,
-        move mind_test_reaction(21u64, BeeEventKind.Idle, false, 0u64),
-        rate_cfg,
-    )
-    let b1: Option<QueuedReaction> = scheduler_pop_ready(mut budget, 0u64, rate_cfg)
-    assert b1 is .Some(br1) && br1.bee_id == 20u64
-    assert scheduler_pop_ready(mut budget, 0u64, rate_cfg) is .None
-    assert scheduler_pop_ready(mut budget, 19u64, rate_cfg) is .None
-    let b2: Option<QueuedReaction> = scheduler_pop_ready(mut budget, 20u64, rate_cfg)
-    assert b2 is .Some(br2) && br2.bee_id == 21u64
-    assert scheduler_pop_ready(mut budget, 20u64, rate_cfg) is .None
-
-    let future_sched: BeeScheduler = scheduler_new()
-    assert scheduler_enqueue(
-        mut future_sched,
-        move mind_test_reaction(30u64, BeeEventKind.Idle, false, 100u64),
-        cfg,
-    )
-    assert scheduler_pop_ready(mut future_sched, 0u64, cfg) is .None
-    assert scheduler_pop_ready(mut future_sched, 99u64, cfg) is .None
-    let future_item: Option<QueuedReaction> =
-        scheduler_pop_ready(mut future_sched, 100u64, cfg)
-    assert future_item is .Some(freq) && freq.bee_id == 30u64
-}
-
-test "scheduler_mood_spread_chance_radius_dimension_and_expiry" {
-    let cfg: BeeingsConfig = config_default()
-    let sched: BeeScheduler = scheduler_new()
-    scheduler_record_mood(mut sched, 0i32, 0.0f64, 0.0f64, 0.0f64, Mood.Happy, 0u64)
-    scheduler_record_mood(mut sched, 0i32, 0.0f64, 0.0f64, 0.0f64, Mood.Angry, 0u64)
-    scheduler_record_mood(mut sched, 0i32, 0.0f64, 0.0f64, 0.0f64, Mood.Neutral, 0u64)
-    scheduler_record_mood(mut sched, 0i32, 10.0f64, 0.0f64, 0.0f64, Mood.Sad, 0u64)
-    scheduler_record_mood(mut sched, 1i32, 0.0f64, 0.0f64, 0.0f64, Mood.Confused, 0u64)
-
-    let s1: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 0.0f64, 0.0f64, 0.0f64, 10u64, cfg, 0.0f64)
-    assert s1 is .Some(Mood.Happy)
-    let s2: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 0.0f64, 0.0f64, 0.0f64, 10u64, cfg, 0.19f64)
-    assert s2 is .Some(Mood.Happy)
-    let s3: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 0.0f64, 0.0f64, 0.0f64, 10u64, cfg, 0.2f64)
-    assert s3 is .None
-    let s4: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 0.0f64, 0.0f64, 0.0f64, 10u64, cfg, 0.5f64)
-    assert s4 is .None
-
-    let zero_cfg: BeeingsConfig = config_default()
-    zero_cfg.mood_spread_chance = 0.0f64
-    let s5: Option<Mood> = scheduler_sample_spread_mood(
-        sched,
-        0i32,
-        0.0f64,
-        0.0f64,
-        0.0f64,
-        10u64,
-        zero_cfg,
-        0.0f64,
-    )
-    assert s5 is .None
-
-    let full_cfg: BeeingsConfig = config_default()
-    full_cfg.mood_spread_chance = 1.0f64
-    let s6: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 0.0f64, 0.0f64, 0.0f64, 10u64, full_cfg, 0.9f64)
-    assert s6 is .Some(Mood.Happy)
-
-    let dim1: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 1i32, 0.0f64, 0.0f64, 0.0f64, 10u64, full_cfg, 0.1f64)
-    assert dim1 is .Some(Mood.Confused)
-    let sad_spot: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 6.0f64, 0.0f64, 0.0f64, 10u64, full_cfg, 0.1f64)
-    assert sad_spot is .Some(Mood.Sad)
-    let gap: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 4.1f64, 0.0f64, 0.0f64, 10u64, full_cfg, 0.1f64)
-    assert gap is .None
-    let expired: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 0.0f64, 0.0f64, 0.0f64, 600u64, full_cfg, 0.1f64)
-    assert expired is .None
-    let alive: Option<Mood> =
-        scheduler_sample_spread_mood(sched, 0i32, 0.0f64, 0.0f64, 0.0f64, 599u64, full_cfg, 0.1f64)
-    assert alive is .Some(Mood.Happy)
-
-    let angry_only: BeeScheduler = scheduler_new()
-    scheduler_record_mood(mut angry_only, 0i32, 0.0f64, 0.0f64, 0.0f64, Mood.Angry, 0u64)
-    let angry_sample: Option<Mood> = scheduler_sample_spread_mood(
-        angry_only,
-        0i32,
-        0.0f64,
-        0.0f64,
-        0.0f64,
-        0u64,
-        full_cfg,
-        0.0f64,
-    )
-    assert angry_sample is .None
+    defaults.max_queued_jobs = 0u32
+    assert scheduler_job_limit(defaults) == 1u32
+    defaults.max_queued_jobs = 99u32
+    assert scheduler_job_limit(defaults) == 16u32
 }
 
 test "scheduler_bubble_budget_helpers" {

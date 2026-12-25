@@ -16,64 +16,82 @@ priv fn prompt_article(noun: str) -> str {
     out
 }
 
-/// Returns the canonical prompt string for an event kind with the subject substituted.
-pub fn prompt_for_event(kind: BeeEventKind, subject_name: str) -> str {
-    let subject: str = std.text.ascii_lower_str(subject_name)
-    let a: str = if subject.is_empty() {
-        "something"
-    } else {
-        prompt_article(subject)
-    }
-    let o: str = if subject.is_empty() {
-        "flower"
-    } else {
-        subject
-    }
-    match kind {
-        .Hurt => {
-            if subject.is_empty() {
-                "*something hurts you*"
-            } else {
-                "*${a} attacks you*"
-            }
+priv fn prompt_pick(options: [str], pick: u64) -> str {
+    options[pick % options.len()].clone()
+}
+
+/// Returns the prompt for an event, choosing among the wordings of `BeeMind.java` with `pick`.
+pub fn prompt_for_event(event: BeeEvent, pick: u64) -> str {
+    let actor: str = std.text.ascii_lower_str(event.actor)
+    let player: bool = event.actor_player
+    let mob: bool = !actor.is_empty() && !player
+    let a: str = if actor.is_empty() { "something" } else { prompt_article(actor) }
+    let o: str = if event.object.is_empty() { "flower" } else { std.text.ascii_lower_str(event.object) }
+    let an_o: str = prompt_article(o)
+    match event.kind {
+        .Hurt => if player {
+            prompt_pick(["*swats at you*", "*hits you*", "*smacks you*"], pick)
+        } else if mob {
+            prompt_pick(["*${a} attacks you*", "*${a} hits you*"], pick)
+        } else {
+            "*something hurts you*"
         },
-        .HiveBroken => {
-            if subject.is_empty() {
-                "*your hive is destroyed*"
-            } else {
-                "*${a} breaks your hive*"
-            }
+        .HiveBroken => if player {
+            prompt_pick(["*breaks your beehive*", "*smashes your hive*"], pick)
+        } else if mob {
+            "*${a} breaks your hive*"
+        } else {
+            "*your hive is destroyed*"
         },
-        .HivePlaced => {
-            if subject.is_empty() {
-                "*places a flower near you*"
-            } else {
-                "*places ${prompt_article(o)} near you*"
-            }
+        .HoneyTaken => prompt_pick(["*takes honey from your hive*", "*steals your honey*"], pick),
+        .HoneyTakenSmoked => prompt_pick(
+            ["*calms the hive with smoke and takes some honey*", "*gently takes honey from your smoky hive*"],
+            pick,
+        ),
+        .FlowerPlanted => prompt_pick(
+            ["*plants ${an_o} next to you*", "*places ${an_o} near you*", "*plants ${an_o} for you*"],
+            pick,
+        ),
+        .HivePlaced => prompt_pick(["*places ${an_o} near you*", "*builds you a new home*"], pick),
+        .FlowerOffered => prompt_pick(
+            ["*holds out ${an_o}*", "*offers you ${an_o}*", "*gives you ${an_o}*"],
+            pick,
+        ),
+        .FlowerBroken => prompt_pick(
+            ["*breaks the ${o} you were on*", "*picks the ${o}*", "*tramples ${an_o}*"],
+            pick,
+        ),
+        .CreatureArrived => if player {
+            prompt_pick(["*walks up to you*", "*waves at you*"], pick)
+        } else if event.actor_hostile {
+            prompt_pick(["*${a} walks past you*", "*${a} creeps toward you*", "*${a} comes near your hive*"], pick)
+        } else {
+            prompt_pick(["*${a} sits next to you*", "*${a} walks past you*"], pick)
         },
-        .HoneyTaken => "*takes honey from your hive*",
-        .HoneyTakenSmoked => "*calms the hive with smoke and takes some honey*",
-        .FlowerOffered => {
-            if subject.is_empty() {
-                "*holds out a flower*"
-            } else {
-                "*holds out ${prompt_article(o)}*"
-            }
-        },
-        .FlowerPlanted => {
-            if subject.is_empty() {
-                "*plants a flower next to you*"
-            } else {
-                "*plants ${prompt_article(o)} next to you*"
-            }
-        },
-        .FlowerBroken => "*breaks the ${o} you were on*",
-        .CreatureArrived => "*${a} sits next to you*",
-        .BeeCrowd => "*the other bees buzz all around you*",
-        .BeeMeeting => "*another bee flies up to you*",
-        .Rain => "*it starts to rain*",
-        .Night => "*the sun goes down*",
-        .Idle => "*buzzes around*",
+        .Rain => prompt_pick(["*it starts to rain*", "*rain falls on your wings*"], pick),
+        .Night => prompt_pick(["*the sun goes down*", "*it gets dark*"], pick),
+        .Idle => prompt_pick(["*buzzes around*", "*flies over the meadow*"], pick),
+        .BeeCrowd => prompt_pick(
+            ["*the other bees buzz all around you*", "*flies with your friends*", "*lots of bees fly next to you*"],
+            pick,
+        ),
+        .Lonely => prompt_pick(
+            [
+                "*flies alone, no other bees around*",
+                "*you can't find any other bees*",
+                "*the other bees are far away*",
+            ],
+            pick,
+        ),
+        .BeeMeeting => prompt_pick(
+            [
+                "*another bee flies up to you*",
+                "*a bee lands next to you*",
+                "*a bee bumps into you*",
+                "*another bee buzzes hello*",
+            ],
+            pick,
+        ),
     }
 }
 
@@ -81,12 +99,12 @@ pub fn prompt_for_event(kind: BeeEventKind, subject_name: str) -> str {
 pub fn prompt_client_fallback(
     is_rain: bool,
     is_night: bool,
-    near_flower: bool,
+    held_flower: str,
     near_bees: u32,
     rng_u64: u64,
 ) -> str {
-    if near_flower {
-        return "*holds out a flower*"
+    if !held_flower.is_empty() {
+        return "*holds out ${prompt_article(held_flower)}*"
     }
     if is_rain {
         return "*it starts to rain*"

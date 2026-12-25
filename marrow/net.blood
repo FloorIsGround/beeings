@@ -18,6 +18,9 @@ pub const ANNOUNCE_WIRE_BYTES: u64 = 3u64
 /// Wire size of a hello packet in bytes.
 pub const HELLO_WIRE_BYTES: u64 = 2u64
 
+/// Wire size of a cosmetic spin packet in bytes.
+pub const SPIN_WIRE_BYTES: u64 = 12u64
+
 /// Wire header size of a bubble packet in bytes.
 pub const BUBBLE_WIRE_HEADER_BYTES: u64 = 17u64
 
@@ -51,6 +54,14 @@ pub struct HelloPacket {
     pub protocol_version: u16
 }
 
+/// Server to client cosmetic root-pose spin packet for one bee.
+pub struct SpinPacket {
+    /// Raw packed bits of the target bee `ai.EntityId`.
+    pub bee_entity_bits: u64
+    /// Spin duration in milliseconds (`500..=15000`).
+    pub duration_ms: u32
+}
+
 /// Returns the hashed `beeings:announce` channel identifier.
 pub fn channel_announce() -> u64 {
     marrow.channel_hash("beeings:announce")
@@ -64,6 +75,11 @@ pub fn channel_bubble() -> u64 {
 /// Returns the hashed `beeings:hello` channel identifier.
 pub fn channel_hello() -> u64 {
     marrow.channel_hash("beeings:hello")
+}
+
+/// Returns the hashed `beeings:spin` channel identifier.
+pub fn channel_spin() -> u64 {
+    marrow.channel_hash("beeings:spin")
 }
 
 priv fn net_clip_utf8(s: str, max_bytes: u64) -> str {
@@ -277,6 +293,52 @@ pub fn recv_bubble() -> Option<(u32, BubblePacket)> needs { marrow.Net } {
 /// Returns true when a decoded hello packet version matches this build.
 pub fn hello_protocol_ok(p: HelloPacket) -> bool {
     net_protocol_supported(p.protocol_version)
+}
+
+/// Encodes a spin packet into its 12-byte little-endian wire form.
+pub fn encode_spin(p: SpinPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SPIN_WIRE_BYTES)
+    b.push_u64_le(p.bee_entity_bits)
+    b.push_u32_le(p.duration_ms)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a spin packet from wire bytes, clamping duration to `500..=15000` ms.
+pub fn decode_spin(src: [u8]) -> Option<SpinPacket> {
+    if src.len() != SPIN_WIRE_BYTES {
+        return .None
+    }
+    let bits: u64 = net_read_u64_le(src, 0u64)
+    if bits == 0u64 {
+        return .None
+    }
+    let raw_ms: u32 = net_read_u32_le(src, 8u64)
+    let duration_ms: u32 = if raw_ms < 500u32 {
+        500u32
+    } else if raw_ms > 15_000u32 {
+        15_000u32
+    } else {
+        raw_ms
+    }
+    .Some(SpinPacket { bee_entity_bits: bits, duration_ms })
+}
+
+/// Sends a cosmetic spin packet to clients tracking `(dim, cx, cz)` over `beeings:spin`.
+pub fn send_spin_tracking(dim: i32, cx: i32, cz: i32, packet: SpinPacket) -> bool needs { marrow.Net } {
+    let bytes: Vec<u8> = encode_spin(packet)
+    marrow.Net.send_tracking(dim, cx, cz, channel_spin(), bytes.view_of())
+}
+
+/// Receives and decodes the next cosmetic spin packet from the server to client channel.
+pub fn recv_spin() -> Option<(u32, SpinPacket)> needs { marrow.Net } {
+    let buf: [u8; 32] = [0u8; 32]
+    let got: Option<(u32, u32)> = marrow.Net.recv(channel_spin(), mut buf)
+    let .Some((sender, len)) = got else { return .None }
+    if len.to_u64() != SPIN_WIRE_BYTES {
+        return .None
+    }
+    let .Some(packet) = decode_spin(buf[0u64..SPIN_WIRE_BYTES]) else { return .None }
+    .Some((sender, packet))
 }
 
 /// Returns true when a decoded announce packet version matches this build and Beeings is enabled.

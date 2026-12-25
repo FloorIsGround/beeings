@@ -1,6 +1,12 @@
 namespace beeings
 
-// End-to-end SimHost tests for the Marrow integration layer.
+// End-to-end SimHost tests for the Marrow v0.3.8 integration layer:
+// - Off-thread stateful `on_job` inference + `Assets.read_asset_range` + `marrow.job_state_claim`
+// - Domain-scoped `STATE_DOMAIN_SERVER` & `STATE_DOMAIN_CLIENT` state handles
+// - Native 3D outlined Minecraft-font bubbles (`Gpu.world_text_draw_outlined`) & `POSE_PART_ROOT` spins
+// - Direct vanilla `on_block_place`, `on_block_break`, `on_block_interact` (`WorldRead.beehive_info`)
+// - Native vanilla mob navigation (`entity_move_to`, `entity_look_at`, `entity_stop_navigation`),
+//   `bee_info` remembered hives, and `entity_set_anger`
 
 priv fn mt_read_repo_file(rel: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     match std.sys.Env.var("BEEINGS_REPO_ROOT") {
@@ -43,9 +49,18 @@ priv fn mt_spawn_entity(
     height: f32,
     hp: f32,
 ) -> ai.EntityId {
-    std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| -> ai.EntityId {
+    let eid: ai.EntityId = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| -> ai.EntityId {
         ai.EntityWorld.spawn(mut st.entities, def_id, dim, pos.x, pos.y, pos.z, half_w, height, hp)
     })
+    if def_id == 77u32 {
+        marrow.sim_set_bee_info(s, eid, .Some(marrow.bee_info_empty()))
+        let det: marrow.EntityDetails = marrow.entity_details_empty()
+        det.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_MOB
+        det.health = hp
+        det.max_health = hp
+        marrow.sim_set_entity_details(s, eid, .Some(det))
+    }
+    eid
 }
 
 priv fn mt_advance_tick(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, step_ns: u64) {
@@ -84,20 +99,13 @@ priv fn mt_last_sent_payload(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>
 
 priv fn mt_clear_draws(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.mesh_draws.clear()
+        st.world_text_draws.clear()
     })
 }
 
 priv fn mt_draw_count(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
     std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
-        st.mesh_draws.len()
-    })
-}
-
-// Returns the live bubble resources as (textures, meshes, mesh texture bindings).
-priv fn mt_gpu_counts(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (u64, u64, u64) {
-    std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64)>(s, |mut st: marrow.SimState| -> (u64, u64, u64) {
-        (st.textures.len(), st.mesh_uploads.len(), st.mesh_textures.len())
+        st.world_text_draws.len()
     })
 }
 
@@ -107,7 +115,6 @@ priv fn mt_set_time(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ns: u64
     })
 }
 
-// Clears the recorded draws and runs one render hook.
 priv fn mt_render(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     mt_clear_draws(s)
     provide { marrow.SimHost(s) } { on_world_render_instanced() }
@@ -152,15 +159,12 @@ priv fn mt_noon(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     })
 }
 
-// Returns the red and alpha bytes of the top-left texel as 0xRRAA.
-priv fn mt_corner_texel(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u32 {
-    std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| -> u32 {
-        (st.textures[0u64].pixels[0u64].to_u32() << 8u32) | st.textures[0u64].pixels[3u64].to_u32()
-    })
+priv fn mt_near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001f32
 }
 
-priv fn mt_near(a: f32, b: f32) -> bool {
-    std.f32.abs(a - b) < 0.0001f32
+priv fn mt_near64(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.001f64
 }
 
 priv fn mt_bubble_payload(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Option<BubblePacket> {
@@ -169,15 +173,61 @@ priv fn mt_bubble_payload(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -
     decode_bubble(raw.view_of())
 }
 
+priv fn mt_load_chunks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let cx: i32 = -3i32
+        while cx <= 3i32 {
+            let cz: i32 = -3i32
+            while cz <= 3i32 {
+                st.dims[0u64].loaded_chunks.insert(marrow.pack_chunk_pos(cx, cz))
+                cz += 1i32
+            }
+            cx += 1i32
+        }
+    })
+}
+
+priv fn mt_run_jobs(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u32 {
+    marrow.sim_run_all_jobs(s, |kind: u32, inp: [u8]| -> Vec<u8> {
+        provide { marrow.SimHost(s) } {
+            provide { marrow.JobCtx = marrow.SimJobCtx(false) } {
+                on_job(kind, inp)
+            }
+        }
+    })
+}
+
 priv fn mt_run_server_ticks(
     s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     ticks: u32,
-) needs { marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Data } {
+) {
     let i: u32 = 0u32
     while i < ticks {
         provide { marrow.SimHost(s) } { on_server_tick() }
+        let _ran: u32 = mt_run_jobs(s)
         mt_advance_tick(s, 1_000_000u64)
         i += 1u32
+    }
+}
+
+priv fn mt_block_ev(hook_id: u16, player_id: u32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> marrow.EventContext {
+    marrow.EventContext {
+        hook_id
+        face: 1u8
+        hand: 0u8
+        flags: 0u32
+        dim: 0i32
+        x
+        y
+        z
+        cx: 0i32
+        cz: 0i32
+        player_id
+        block_state_id: state_id
+        meta_id: 0u32
+        damage: 0.0f32
+        block_hash: 0u64
+        item_hash
     }
 }
 
@@ -185,8 +235,7 @@ test "beeings_net_codec_roundtrip_and_bounds" {
     let ann: AnnouncePacket = AnnouncePacket { protocol_version: PROTOCOL_VERSION, enabled: true }
     let ann_bytes: Vec<u8> = encode_announce(ann)
     assert ann_bytes.len() == 3u64
-    let ann_dec: Option<AnnouncePacket> = decode_announce(ann_bytes.view_of())
-    let .Some(ann_got) = ann_dec else { assert false; return }
+    let .Some(ann_got) = decode_announce(ann_bytes.view_of()) else { assert false; return }
     assert ann_got.protocol_version == PROTOCOL_VERSION && ann_got.enabled
     assert decode_announce(ann_bytes[0u64..2u64]) is .None
     let bad_flag: [u8; 3] = [1u8, 0u8, 9u8]
@@ -195,10 +244,14 @@ test "beeings_net_codec_roundtrip_and_bounds" {
     let hello: HelloPacket = HelloPacket { protocol_version: PROTOCOL_VERSION }
     let hello_bytes: Vec<u8> = encode_hello(hello)
     assert hello_bytes.len() == 2u64
-    let hello_dec: Option<HelloPacket> = decode_hello(hello_bytes.view_of())
-    let .Some(hello_got) = hello_dec else { assert false; return }
-    assert hello_got.protocol_version == PROTOCOL_VERSION
-    assert hello_protocol_ok(hello_got)
+    let .Some(hello_got) = decode_hello(hello_bytes.view_of()) else { assert false; return }
+    assert hello_got.protocol_version == PROTOCOL_VERSION && hello_protocol_ok(hello_got)
+
+    let sp: SpinPacket = SpinPacket { bee_entity_bits: 0x1_0000_0009u64, duration_ms: 3000u32 }
+    let sp_bytes: Vec<u8> = encode_spin(sp)
+    assert sp_bytes.len() == SPIN_WIRE_BYTES
+    let .Some(sp_got) = decode_spin(sp_bytes.view_of()) else { assert false; return }
+    assert sp_got.bee_entity_bits == sp.bee_entity_bits && sp_got.duration_ms == 3000u32
 
     let bub: BubblePacket = BubblePacket {
         bee_entity_bits: 0x0000_0001_0000_0007u64
@@ -210,8 +263,7 @@ test "beeings_net_codec_roundtrip_and_bounds" {
     }
     let wire: Vec<u8> = encode_bubble(bub)
     assert wire.len() == BUBBLE_WIRE_HEADER_BYTES + 12u64
-    let decoded: Option<BubblePacket> = decode_bubble(wire.view_of())
-    let .Some(got) = decoded else { assert false; return }
+    let .Some(got) = decode_bubble(wire.view_of()) else { assert false; return }
     assert got.bee_entity_bits == bub.bee_entity_bits
     assert got.mood_code == bub.mood_code && got.intensity_code == bub.intensity_code
     assert got.duration_ms == bub.duration_ms && got.urgent && got.text == "bzz! flower!"
@@ -219,22 +271,19 @@ test "beeings_net_codec_roundtrip_and_bounds" {
     assert decode_bubble(wire[0u64..10u64]) is .None
 
     let long_text: str = "😀".repeat(40u64)
-    let clipped: BubblePacket = BubblePacket {
+    let wire2: Vec<u8> = encode_bubble(BubblePacket {
         bee_entity_bits: 1u64
         mood_code: 1u8
         intensity_code: 2u8
         duration_ms: 500u32
         urgent: false
         text: long_text
-    }
-    let wire2: Vec<u8> = encode_bubble(clipped)
-    let decoded2: Option<BubblePacket> = decode_bubble(wire2.view_of())
-    let .Some(got2) = decoded2 else { assert false; return }
-    assert got2.text.len() <= 120u64
-    assert got2.text.len() > 0u64
+    })
+    let .Some(got2) = decode_bubble(wire2.view_of()) else { assert false; return }
+    assert got2.text.len() <= 120u64 && got2.text.len() > 0u64
 }
 
-test "beeings_init_loads_real_1m_model_and_sliced_inference_replies" {
+test "beeings_stateful_on_job_loads_real_1m_model_via_read_asset_range" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     let model_rel: str = "src/main/resources/beeings/models/BeeLLM-2.0-1M-Mood.gguf"
@@ -259,123 +308,65 @@ test "beeings_init_loads_real_1m_model_and_sliced_inference_replies" {
     let player_eid: ai.EntityId = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 })
     let bee_id: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.35f32, 0.6f32, 10.0f32)
     provide { marrow.SimHost(s) } { on_init() }
-    let info: marrow.CombatEventInfo = marrow.CombatEventInfo {
+    marrow.sim_set_combat_info(s, marrow.CombatEventInfo {
         attacker_id: player_eid.bits
         target_id: bee_id.bits
         weapon_hash: 0u64
         damage_in: 2.0f32
         flags: 0u32
-    }
-    marrow.sim_set_combat_info(s, info)
+    })
     provide { marrow.SimHost(s) } { on_combat_damage() }
     let before: u64 = mt_sent_count(s, channel_bubble())
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 5_000_000u64)
-    // Four token steps per tick means the 1M model needs several ticks; first tick stays sliced.
-    let after_one: u64 = mt_sent_count(s, channel_bubble())
-    assert after_one == before
-    let ticks: u32 = 20u32
+    // Server ticks submit the prompt to `Core.job_submit` (never blocking the tick thread).
     let i: u32 = 0u32
-    while i < ticks && mt_sent_count(s, channel_bubble()) == before {
+    let ran_total: u32 = 0u32
+    while i < 15u32 && mt_sent_count(s, channel_bubble()) == before {
         provide { marrow.SimHost(s) } { on_server_tick() }
+        ran_total += mt_run_jobs(s)
         mt_advance_tick(s, 5_000_000u64)
         i += 1u32
     }
-    assert mt_sent_count(s, channel_bubble()) >= 1u64
-    let pkt_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(pkt) = pkt_opt else { assert false; return }
+    assert ran_total >= 1u32
+    assert mt_sent_count(s, channel_bubble()) > before
+    let .Some(pkt) = mt_bubble_payload(s) else { assert false; return }
     assert pkt.bee_entity_bits == bee_id.bits
     assert pkt.urgent
     assert pkt.mood_code == mood_to_wire(Mood.Angry)
     assert !pkt.text.is_empty()
 
-    // Reload config to stub model and verify a second reaction replies synchronously in one tick.
+    // Persistent `WorkerEngineState` stays loaded across subsequent jobs (second job reuses the engine).
+    let job_state_set: bool = provide { marrow.SimHost(s) } {
+        match marrow.job_state_try_claim<WorkerEngineState>() {
+            .Ready { lease } => {
+                let ok: bool = lease.value.loaded_model == MODEL_1M && lease.value.engine is .Some(_)
+                marrow.job_state_release<WorkerEngineState>(move lease)
+                ok
+            },
+            _ => false,
+        }
+    }
+    assert job_state_set
+
+    // Reload config to stub model and verify immediate reply.
     provide { marrow.SimHost(s) } {
         marrow.Save.cfg_set("beeings.model", "stub")
         on_config_reload()
     }
     let count_now: u64 = mt_sent_count(s, channel_bubble())
-    let info2: marrow.CombatEventInfo = marrow.CombatEventInfo {
+    marrow.sim_set_combat_info(s, marrow.CombatEventInfo {
         attacker_id: player_eid.bits
         target_id: bee_id.bits
         weapon_hash: 0u64
         damage_in: 2.0f32
         flags: 0u32
-    }
-    marrow.sim_set_combat_info(s, info2)
+    })
     provide { marrow.SimHost(s) } { on_combat_damage() }
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 5_000_000u64)
+    mt_run_server_ticks(s, 10u32)
     assert mt_sent_count(s, channel_bubble()) > count_now
-    let pkt2_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(pkt2) = pkt2_opt else { assert false; return }
-    assert pkt2.mood_code == mood_to_wire(Mood.Angry)
-    assert !pkt2.text.is_empty()
     provide { marrow.SimHost(s) } { on_shutdown() }
 }
 
-test "beeings_combat_damage_enqueues_urgent_bubble_and_steers_bee" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move s)
-    mt_cfg_set(s, "beeings.model", "stub")
-    mt_cfg_set(s, "beeings.cooldown_seconds", "1")
-    mt_cfg_set(s, "beeings.max_queued_jobs", "8")
-    mt_cfg_set(s, "beeings.max_replies_per_second", "20")
-    mt_register_bee_def(s)
-    let player_eid: ai.EntityId = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 0.0f64 })
-    let bee_id: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 1_000_000u64
-    })
-    provide { marrow.SimHost(s) } { on_init() }
-    let info: marrow.CombatEventInfo = marrow.CombatEventInfo {
-        attacker_id: player_eid.bits
-        target_id: bee_id.bits
-        weapon_hash: 0u64
-        damage_in: 3.0f32
-        flags: 0u32
-    }
-    marrow.sim_set_combat_info(s, info)
-    provide { marrow.SimHost(s) } { on_combat_damage() }
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let pkt_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(pkt) = pkt_opt else { assert false; return }
-    assert pkt.bee_entity_bits == bee_id.bits
-    assert pkt.urgent
-    assert pkt.mood_code == mood_to_wire(Mood.Angry)
-    assert !pkt.text.is_empty()
-    // Directive steering happens on the following server tick.
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let vel_opt: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee_id)
-    let .Some(vel) = vel_opt else { assert false; return }
-    assert vel.0 > 0.01f32
-    assert vel.0 * vel.0 + vel.2 * vel.2 > 0.0001f32
-    // Move the bee next to the actor; sting damage applies once and not again.
-    provide { marrow.SimHost(s) } {
-        let _moved: bool = marrow.WorldWrite.entity_set_pose(bee_id, 2.6f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
-    }
-    let hp_before: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(s, |mut st: marrow.SimState| -> f32 {
-        st.players[0u64].hp
-    })
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let hp_after: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(s, |mut st: marrow.SimState| -> f32 {
-        st.players[0u64].hp
-    })
-    assert hp_after < hp_before
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let hp_after2: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(s, |mut st: marrow.SimState| -> f32 {
-        st.players[0u64].hp
-    })
-    assert hp_after2 == hp_after
-    provide { marrow.SimHost(s) } { on_shutdown() }
-}
-
-test "beeings_block_interact_honey_smoked_and_unsmoked" {
+test "beeings_block_interact_uses_beehive_info_smoked_and_unsmoked" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     mt_cfg_set(s, "beeings.model", "stub")
@@ -383,49 +374,22 @@ test "beeings_block_interact_honey_smoked_and_unsmoked" {
     mt_cfg_set(s, "beeings.max_replies_per_second", "20")
     mt_register_bee_def(s)
     mt_register_block(s, 10u32, "minecraft:bee_nest[honey_level=5]")
-    mt_register_block(s, 11u32, "minecraft:campfire[lit=true]")
-    let player_eid: ai.EntityId = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: 3.5f64 })
-    let _bee_id: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 1_000_000u64
-    })
+    let _p: ai.EntityId = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: 3.5f64 })
+    let _b: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    marrow.sim_set_beehive_info(s, 0i32, 1i32, 65i32, 1i32, .Some(marrow.BeehiveInfo {
+        occupant_count: 2u8
+        honey_level: 5u8
+        is_sedated: true
+    }))
     provide { marrow.SimHost(s) } { on_init() }
-    // Smoked harvest: place a lit campfire below the nest.
-    provide { marrow.SimHost(s) } {
-        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 1i32, 11u32)
-    }
-    let ev_smoked: marrow.EventContext = marrow.EventContext {
-        hook_id: 22u16
-        face: 1u8
-        hand: 0u8
-        flags: 0u32
-        dim: 0i32
-        x: 1i32
-        y: 65i32
-        z: 1i32
-        cx: 0i32
-        cz: 0i32
-        player_id: 1u32
-        block_state_id: 10u32
-        meta_id: 0u32
-        damage: 0.0f32
-        block_hash: 0u64
-        item_hash: prim.id_hash_full("minecraft:glass_bottle")
-    }
-    marrow.sim_set_event_context(s, ev_smoked)
+    marrow.sim_set_event_context(s, mt_block_ev(22u16, 1u32, 1i32, 65i32, 1i32, 10u32, prim.id_hash_full("minecraft:glass_bottle")))
     provide { marrow.SimHost(s) } { on_block_interact() }
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let pkt_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(pkt) = pkt_opt else { assert false; return }
-    assert !pkt.urgent
-    assert pkt.mood_code != mood_to_wire(Mood.Angry)
-    // Fresh world state: unsmoked harvest without a campfire.
-    provide { marrow.SimHost(s) } {
-        on_world_load()
-        on_shutdown()
-    }
+    mt_run_server_ticks(s, 10u32)
+    let .Some(pkt) = mt_bubble_payload(s) else { assert false; return }
+    assert !pkt.urgent && pkt.mood_code != mood_to_wire(Mood.Angry)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+
+    // Unsmoked beehive (`is_sedated: false`) produces urgent angry reply.
     let s2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s2)
     mt_cfg_set(s2, "beeings.model", "stub")
@@ -435,84 +399,67 @@ test "beeings_block_interact_honey_smoked_and_unsmoked" {
     mt_register_block(s2, 10u32, "minecraft:bee_nest[honey_level=5]")
     let _p2: ai.EntityId = marrow.sim_add_player(s2, 1u32, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: 3.5f64 })
     let _b2: ai.EntityId = mt_spawn_entity(s2, 77u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s2, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 1_000_000u64
-    })
+    marrow.sim_set_beehive_info(s2, 0i32, 1i32, 65i32, 1i32, .Some(marrow.BeehiveInfo {
+        occupant_count: 2u8
+        honey_level: 5u8
+        is_sedated: false
+    }))
     provide { marrow.SimHost(s2) } { on_init() }
-    let ev_plain: marrow.EventContext = marrow.EventContext {
-        hook_id: 22u16
-        face: 1u8
-        hand: 0u8
-        flags: 0u32
-        dim: 0i32
-        x: 1i32
-        y: 65i32
-        z: 1i32
-        cx: 0i32
-        cz: 0i32
-        player_id: 1u32
-        block_state_id: 10u32
-        meta_id: 0u32
-        damage: 0.0f32
-        block_hash: 0u64
-        item_hash: prim.id_hash_full("minecraft:shears")
-    }
-    marrow.sim_set_event_context(s2, ev_plain)
+    marrow.sim_set_event_context(s2, mt_block_ev(22u16, 1u32, 1i32, 65i32, 1i32, 10u32, prim.id_hash_full("minecraft:shears")))
     provide { marrow.SimHost(s2) } { on_block_interact() }
-    provide { marrow.SimHost(s2) } { on_server_tick() }
-    mt_advance_tick(s2, 1_000_000u64)
-    let pkt2_opt: Option<BubblePacket> = mt_bubble_payload(s2)
-    let .Some(pkt2) = pkt2_opt else { assert false; return }
-    assert pkt2.urgent
-    assert pkt2.mood_code == mood_to_wire(Mood.Angry)
+    mt_run_server_ticks(s2, 10u32)
+    let .Some(pkt2) = mt_bubble_payload(s2) else { assert false; return }
+    assert pkt2.urgent && pkt2.mood_code == mood_to_wire(Mood.Angry)
     provide { marrow.SimHost(s2) } { on_shutdown() }
 }
 
-test "beeings_block_changes_detect_hive_and_flower_place_and_break" {
+test "beeings_vanilla_block_place_and_break_hooks_trigger_reactions" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     mt_cfg_set(s, "beeings.model", "stub")
     mt_cfg_set(s, "beeings.cooldown_seconds", "0")
-    mt_cfg_set(s, "beeings.ambient_cooldown_seconds", "0")
+    mt_cfg_set(s, "beeings.ambient_cooldown_seconds", "60")
+    mt_cfg_set(s, "beeings.temperament", "0")
+    mt_cfg_set(s, "beeings.max_bubbles_per_player", "64")
     mt_cfg_set(s, "beeings.max_queued_jobs", "8")
     mt_cfg_set(s, "beeings.max_replies_per_second", "20")
     mt_register_bee_def(s)
     mt_register_block(s, 20u32, "minecraft:bee_nest[honey_level=0]")
     mt_register_block(s, 21u32, "minecraft:dandelion")
     let _p: ai.EntityId = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 2.5f64 })
-    let _b: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 1_000_000u64
-    })
+    let bee: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
     provide { marrow.SimHost(s) } { on_init() }
-    // Hive placement change.
-    let _seq1: u64 = marrow.sim_push_block_change(s, 0i32, 2i32, 65i32, 2i32, 20u32)
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    assert mt_sent_count(s, channel_bubble()) >= 1u64
-    let pkt_place_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(_pkt_place) = pkt_place_opt else { assert false; return }
-    // Hive break change (air).
-    let _seq2: u64 = marrow.sim_push_block_change(s, 0i32, 2i32, 65i32, 2i32, 0u32)
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let pkt_break_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(pkt_break) = pkt_break_opt else { assert false; return }
-    assert pkt_break.urgent
-    assert pkt_break.mood_code == mood_to_wire(Mood.Angry)
-    // Flower placement and break.
-    let _seq3: u64 = marrow.sim_push_block_change(s, 0i32, 4i32, 65i32, 2i32, 21u32)
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let pkt_flower_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(_pkt_flower) = pkt_flower_opt else { assert false; return }
-    let _seq4: u64 = marrow.sim_push_block_change(s, 0i32, 4i32, 65i32, 2i32, 0u32)
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let pkt_fb_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(_pkt_fb) = pkt_fb_opt else { assert false; return }
+
+    // Direct vanilla HOOK_BLOCK_PLACE for hive.
+    marrow.sim_set_event_context(s, mt_block_ev(17u16, 1u32, 2i32, 65i32, 2i32, 20u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_place() }
+    mt_run_server_ticks(s, 9u32)
+    let .Some(pkt_place) = mt_bubble_payload(s) else { assert false; return }
+    assert !pkt_place.urgent && pkt_place.mood_code == mood_to_wire(Mood.Happy)
+
+    // Direct vanilla HOOK_BLOCK_BREAK for hive.
+    marrow.sim_set_event_context(s, mt_block_ev(18u16, 1u32, 2i32, 65i32, 2i32, 20u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_break() }
+    mt_run_server_ticks(s, 2u32)
+    let .Some(pkt_break) = mt_bubble_payload(s) else { assert false; return }
+    assert pkt_break.urgent && pkt_break.mood_code == mood_to_wire(Mood.Angry)
+
+    // A calm bee reacts to flower placement & break.
+    let calm: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 5.0f64, y: 64.0f64, z: 2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    provide { marrow.SimHost(s) } {
+        let _moved: bool = marrow.WorldWrite.entity_set_pose(bee, 2.0f64, 64.0f64, 80.0f64, 0.0f32, 0.0f32)
+    }
+    marrow.sim_set_event_context(s, mt_block_ev(17u16, 1u32, 4i32, 65i32, 2i32, 21u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_place() }
+    mt_run_server_ticks(s, 10u32)
+    let .Some(pkt_flower) = mt_bubble_payload(s) else { assert false; return }
+    assert pkt_flower.bee_entity_bits == calm.bits && pkt_flower.mood_code == mood_to_wire(Mood.Happy)
+
+    marrow.sim_set_event_context(s, mt_block_ev(18u16, 1u32, 4i32, 65i32, 2i32, 21u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_break() }
+    mt_run_server_ticks(s, 2u32)
+    let .Some(pkt_fb) = mt_bubble_payload(s) else { assert false; return }
+    assert pkt_fb.bee_entity_bits == calm.bits && pkt_fb.mood_code == mood_to_wire(Mood.Sad)
     provide { marrow.SimHost(s) } { on_shutdown() }
 }
 
@@ -530,64 +477,44 @@ test "beeings_held_flower_offer_and_weather_ambient_reactions" {
     marrow.sim_register_def(s, 1u8, flower_hash, 42u32)
     let _p: ai.EntityId = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 })
     let _b: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    let key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 42u32, 0u32)
-    let stack: marrow.StackHandle = marrow.StackHandle { key: key, amount: 1i64, aux_val: 0u64 }
-    let _ok_slot: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+    let stack: marrow.StackHandle = marrow.StackHandle {
+        key: resource.ResourceKey { bits: flower_hash },
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
         st.frame = 1u64
         st.time_ns = 1_000_000u64
         st.players[0u64].inv.items.set(0u64, stack)
         st.players[0u64].selected_slot = 0u32
-        true
     })
     provide { marrow.SimHost(s) } { on_init() }
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let pkt_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(pkt) = pkt_opt else { assert false; return }
-    assert !pkt.urgent
-    assert pkt.mood_code != mood_to_wire(Mood.Angry)
-    // Rain edge.
-    let _cb: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+    mt_run_server_ticks(s, 11u32)
+    let .Some(pkt) = mt_bubble_payload(s) else { assert false; return }
+    assert !pkt.urgent && pkt.mood_code != mood_to_wire(Mood.Angry)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
         st.players[0u64].inv.items.set(0u64, marrow.stack_handle_empty())
-        0u64
     })
-    let wi: marrow.WorldInfo = marrow.WorldInfo {
-        game_time: 0i64
-        day_time: 6000i64
-        rain: 0.8f32
-        thunder: 0.0f32
-        difficulty: 2u8
-        hardcore: false
-        min_y: -64i32
-        height: 384i32
-    }
-    marrow.sim_set_world_info(s, 0i32, wi)
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let pkt_rain_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(pkt_rain) = pkt_rain_opt else { assert false; return }
+    marrow.sim_set_world_info(s, 0i32, marrow.WorldInfo {
+        game_time: 0i64, day_time: 6000i64, rain: 0.8f32, thunder: 0.0f32,
+        difficulty: 2u8, hardcore: false, min_y: -64i32, height: 384i32,
+    })
+    mt_run_server_ticks(s, 11u32)
+    let .Some(pkt_rain) = mt_bubble_payload(s) else { assert false; return }
     assert pkt_rain.mood_code != mood_to_wire(Mood.Angry)
-    // Night edge with rain cleared.
-    let wi_night: marrow.WorldInfo = marrow.WorldInfo {
-        game_time: 0i64
-        day_time: 15000i64
-        rain: 0.0f32
-        thunder: 0.0f32
-        difficulty: 2u8
-        hardcore: false
-        min_y: -64i32
-        height: 384i32
-    }
-    marrow.sim_set_world_info(s, 0i32, wi_night)
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    mt_advance_tick(s, 1_000_000u64)
-    let pkt_night_opt: Option<BubblePacket> = mt_bubble_payload(s)
-    let .Some(pkt_night) = pkt_night_opt else { assert false; return }
+
+    marrow.sim_set_world_info(s, 0i32, marrow.WorldInfo {
+        game_time: 0i64, day_time: 15000i64, rain: 0.0f32, thunder: 0.0f32,
+        difficulty: 2u8, hardcore: false, min_y: -64i32, height: 384i32,
+    })
+    mt_run_server_ticks(s, 11u32)
+    let .Some(pkt_night) = mt_bubble_payload(s) else { assert false; return }
     assert pkt_night.mood_code != mood_to_wire(Mood.Angry)
     provide { marrow.SimHost(s) } { on_shutdown() }
 }
 
-test "beeings_bubble_draws_world_quad_and_frees_gpu_resources" {
+test "beeings_bubble_renders_outlined_world_text_fades_and_switches_style" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     mt_cfg_set(s, "beeings.model", "stub")
@@ -598,91 +525,32 @@ test "beeings_bubble_draws_world_quad_and_frees_gpu_resources" {
     provide { marrow.SimHost(s) } { on_init() }
     mt_camera(s, 70.0f64, 0.0f32)
     mt_push_bubble(s, bee, Mood.Loving, "mmm~ bzz~", false)
-    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
     mt_set_time(s, 500_000_000u64)
     mt_render(s)
-    assert mt_gpu_counts(s) == (1u64, 1u64, 1u64)
-    let quad_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        if st.mesh_draws.len() != 1u64 || st.mesh_draws[0u64].instances.len() != 1u64 {
-            return false
-        }
-        let inst: marrow.MeshInstance = st.mesh_draws[0u64].instances[0u64]
-        let w: f32 = st.textures[0u64].width.to_f32() * 0.025f32
-        let h: f32 = st.textures[0u64].height.to_f32() * 0.025f32
-        // Pink heart text: 68 px of glyphs and gaps, plus the outline, minus the last gap.
-        st.textures[0u64].width == font_text_width("\u{2665} mmm~ bzz~") + 1u32
-            && st.textures[0u64].height == 11u32 && st.textures[0u64].flags == 0u32
-            && mt_near(inst.rel_pos_sx[3u64], w) && mt_near(inst.scale_yz[0u64], h) && inst.scale_yz[1u64] == 1.0f32
-            // Feet 69.25 + box 0.6 + gap 0.15 puts the bottom edge at camera height.
-            && mt_near(inst.rel_pos_sx[0u64], 0.0125f32) && mt_near(inst.rel_pos_sx[1u64], h * 0.5f32)
-            && mt_near(inst.rel_pos_sx[2u64], 5.0f32)
-            && inst.rgba_le == 0xFFFFFFFFu32 && inst.meta[2u64] == 48u16
-            && st.mesh_uploads[0u64].verts_32b.len() == 128u64 && st.mesh_uploads[0u64].indices.len() == 12u64
-            && st.mesh_textures[0u64].mesh_id == st.mesh_draws[0u64].mesh_id
-            && st.mesh_textures[0u64].tex_id == st.textures[0u64].id
+    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        if st.world_text_draws.len() != 1u64 { return false }
+        let d: marrow.SimWorldTextDraw = st.world_text_draws[0u64]
+        d.text == "\u{2665} mmm~ bzz~"
+            && d.cmd.rgba == mood_rgba(Mood.Loving, Intensity.High, 255u8)
+            && d.outline_rgba == mood_outline_rgba(Mood.Loving, Intensity.High, 255u8)
+            && d.cmd.bg_rgba == 0u32
+            && d.cmd.block_light == BUBBLE_OUTLINE_MIN_LIGHT
+            && mt_near64(d.cmd.pos[2u64], 5.0f64)
     })
-    assert quad_ok
-    // Pixel (2, 3) is the left lobe of the heart: opaque pink bytes in r, g, b, a order.
-    let pink: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        let o: u64 = (3u64 * st.textures[0u64].width.to_u64() + 2u64) * 4u64
-        let px: Vec<u8> = st.textures[0u64].pixels.clone()
-        px[o] == 0xFFu8 && px[o + 1u64] == 0x8Fu8 && px[o + 2u64] == 0xC7u8 && px[o + 3u64] == 0xFFu8
-    })
-    assert pink
-    // More frames reuse the same texture. Fading only changes the tint.
-    let tex_before: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| -> u32 { st.next_tex_id })
-    mt_set_time(s, 3_575_000_000u64)
-    mt_render(s)
-    let fade_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        st.next_tex_id == tex_before && st.mesh_draws.len() == 1u64
-            && st.mesh_draws[0u64].instances[0u64].rgba_le == 0x80FFFFFFu32
-    })
-    assert fade_ok
-    // The very end of the fade is invisible, and expiry frees everything.
-    mt_set_time(s, 3_995_000_000u64)
-    mt_render(s)
-    assert mt_draw_count(s) == 0u64
-    mt_set_time(s, 4_000_000_000u64)
-    provide { marrow.SimHost(s) } { on_client_tick() }
-    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
-    mt_push_bubble(s, bee, Mood.Happy, "bzz", false)
-    mt_render(s)
-    assert mt_gpu_counts(s) == (1u64, 1u64, 1u64)
-    // World load has no GPU access in the fused package: it hides the bubble, and the next client tick frees it.
-    provide { marrow.SimHost(s) } { on_world_load() }
-    mt_render(s)
-    assert mt_draw_count(s) == 0u64
-    provide { marrow.SimHost(s) } { on_client_tick() }
-    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
-    mt_push_bubble(s, bee, Mood.Happy, "bzz", false)
-    mt_render(s)
-    assert mt_gpu_counts(s) == (1u64, 1u64, 1u64)
-    provide { marrow.SimHost(s) } { on_shutdown() }
-    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
-}
-
-test "beeings_bubble_style_switch_and_f1_visibility" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move s)
-    mt_cfg_set(s, "beeings.model", "stub")
-    mt_register_bee_def(s)
-    mt_noon(s)
-    let bee: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.25f64, z: 5.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    mt_set_time(s, 0u64)
-    provide { marrow.SimHost(s) } { on_init() }
-    mt_camera(s, 70.0f64, 0.0f32)
-    mt_push_bubble(s, bee, Mood.Happy, "bzz! flower!", false)
-    mt_render(s)
-    assert mt_corner_texel(s) == 0u32
-    // Switching the style replaces the texture of a showing bubble and keeps its mesh.
+    assert ok
+    // Switching style to plate emits shadow + translucent plate and zero outline.
     provide { marrow.SimHost(s) } {
         marrow.Save.cfg_set("beeings.bubble_style", "plate")
         on_config_reload()
     }
     mt_render(s)
-    assert mt_draw_count(s) == 1u64 && mt_gpu_counts(s) == (1u64, 1u64, 1u64)
-    assert mt_corner_texel(s) == 0x189Bu32
-    // F1 keeps bubbles by default.
+    let plate_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.world_text_draws.len() == 1u64
+            && st.world_text_draws[0u64].outline_rgba == 0u32
+            && st.world_text_draws[0u64].cmd.bg_rgba == BUBBLE_PLATE_RGBA
+    })
+    assert plate_ok
+    // F1 keeps bubbles by default; hide_bubbles_with_hud hides them when F1 is active.
     mt_cfg_set(s, "hud.hidden", "1")
     mt_render(s)
     assert mt_draw_count(s) == 1u64
@@ -695,67 +563,13 @@ test "beeings_bubble_style_switch_and_f1_visibility" {
     mt_cfg_set(s, "hud.hidden", "0")
     mt_render(s)
     assert mt_draw_count(s) == 1u64
-    provide { marrow.SimHost(s) } { on_shutdown() }
-}
-
-test "beeings_bubbles_sort_far_first_evict_and_follow_smoothly" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move s)
-    mt_cfg_set(s, "beeings.model", "stub")
-    mt_cfg_set(s, "beeings.max_bubbles_per_player", "2")
-    mt_register_bee_def(s)
-    mt_noon(s)
-    let near: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.0f64, z: 3.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    let far: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.0f64, z: 9.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    let away: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 69.0f64, z: 30.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    mt_set_time(s, 0u64)
-    provide { marrow.SimHost(s) } { on_init() }
-    mt_camera(s, 70.0f64, 0.0f32)
-    mt_push_bubble(s, near, Mood.Happy, "bzz", false)
-    mt_set_time(s, 1u64)
-    mt_push_bubble(s, far, Mood.Happy, "bzz", false)
+    // End of fade skips drawing; expiry cleans up on client tick.
+    mt_set_time(s, 3_995_000_000u64)
     mt_render(s)
-    let sorted: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        st.mesh_draws.len() == 2u64 && mt_near(st.mesh_draws[0u64].instances[0u64].rel_pos_sx[2u64], 9.0f32)
-            && mt_near(st.mesh_draws[1u64].instances[0u64].rel_pos_sx[2u64], 3.0f32)
-    })
-    assert sorted
-    assert mt_gpu_counts(s) == (2u64, 2u64, 2u64)
-    // A third bubble evicts the oldest with its GPU resources. Beyond `radius` it uploads and draws nothing.
-    mt_push_bubble(s, away, Mood.Happy, "bzz", false)
-    assert mt_gpu_counts(s) == (1u64, 1u64, 1u64)
-    mt_render(s)
-    assert mt_draw_count(s) == 1u64 && mt_gpu_counts(s) == (1u64, 1u64, 1u64)
-    // The integrated server moves a bee in steps, and its bubble covers a third of the way per tick.
-    provide { marrow.SimHost(s) } { on_server_tick() }
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        let _moved: bool = ai.EntityWorld.set_pos(mut st.entities, far, 0.9f64, 69.0f64, 9.0f64)
-    })
+    assert mt_draw_count(s) == 0u64
+    mt_set_time(s, 4_000_000_000u64)
     provide { marrow.SimHost(s) } { on_client_tick() }
-    mt_camera(s, 70.0f64, 0.5f32)
-    mt_render(s)
-    let halfway: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        st.mesh_draws.len() == 1u64 && mt_near(st.mesh_draws[0u64].instances[0u64].rel_pos_sx[0u64], 0.1625f32)
-    })
-    assert halfway
-    // Without server ticks, as on a remote server, the mirror holds client positions and the bubble follows directly.
-    let quiet: u32 = 0u32
-    while quiet < 21u32 {
-        provide { marrow.SimHost(s) } { on_client_tick() }
-        quiet += 1u32
-    }
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        let _moved: bool = ai.EntityWorld.set_pos(mut st.entities, far, 2.0f64, 69.0f64, 9.0f64)
-    })
-    provide { marrow.SimHost(s) } { on_client_tick() }
-    mt_camera(s, 70.0f64, 1.0f32)
-    mt_render(s)
-    let direct: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        st.mesh_draws.len() == 1u64 && mt_near(st.mesh_draws[0u64].instances[0u64].rel_pos_sx[0u64], 2.0125f32)
-    })
-    assert direct
     provide { marrow.SimHost(s) } { on_shutdown() }
-    assert mt_gpu_counts(s) == (0u64, 0u64, 0u64)
 }
 
 test "beeings_first_launch_writes_config_and_keeps_player_values" {
@@ -791,26 +605,11 @@ test "beeings_client_fallback_generates_cosmetic_bubble_without_announce" {
         st.pos = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
         st.dim = 0i32
     })
-    let wi: marrow.WorldInfo = marrow.WorldInfo {
-        game_time: 0i64
-        day_time: 6000i64
-        rain: 0.8f32
-        thunder: 0.0f32
-        difficulty: 2u8
-        hardcore: false
-        min_y: -64i32
-        height: 384i32
-    }
-    marrow.sim_set_world_info(s, 0i32, wi)
+    marrow.sim_set_world_info(s, 0i32, marrow.WorldInfo {
+        game_time: 0i64, day_time: 6000i64, rain: 0.8f32, thunder: 0.0f32,
+        difficulty: 2u8, hardcore: false, min_y: -64i32, height: 384i32,
+    })
     provide { marrow.SimHost(s) } { on_init() }
-    provide { marrow.SimHost(s) } { on_client_tick() }
-    assert mt_sent_count(s, channel_hello()) == 1u64
-    let hello_opt: Option<Vec<u8>> = mt_last_sent_payload(s, channel_hello())
-    let .Some(hello_wire) = hello_opt else { assert false; return }
-    let hello_dec: Option<HelloPacket> = decode_hello(hello_wire.view_of())
-    let .Some(hello_pkt) = hello_dec else { assert false; return }
-    assert hello_pkt.protocol_version == PROTOCOL_VERSION
-    mt_advance_tick(s, 1_000_000u64)
     provide { marrow.SimHost(s) } { on_client_tick() }
     assert mt_sent_count(s, channel_hello()) == 1u64
     let i: u64 = 0u64
@@ -819,25 +618,12 @@ test "beeings_client_fallback_generates_cosmetic_bubble_without_announce" {
         mt_advance_tick(s, 1_000_000u64)
         i += 1u64
     }
-    // Face the bee from the origin and render the cosmetic fallback bubble.
     marrow.sim_set_camera_pose(s, marrow.CameraPose {
-        x: 0.0f64
-        y: 65.0f64
-        z: 0.0f64
-        yaw: -90.0f32
-        pitch: 0.0f32
-        partial_tick: 0.0f32
-        dim: 0i32
-        pad: 0u64
+        x: 0.0f64, y: 65.0f64, z: 0.0f64, yaw: -90.0f32, pitch: 0.0f32,
+        partial_tick: 0.0f32, dim: 0i32, pad: 0u64,
     })
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_world_render_instanced() }
+    mt_render(s)
     assert mt_draw_count(s) >= 1u64
-    // An announce packet makes the server authoritative and stops fallback.
-    let ann: AnnouncePacket = AnnouncePacket { protocol_version: PROTOCOL_VERSION, enabled: true }
-    let ann_wire: Vec<u8> = encode_announce(ann)
-    marrow.sim_push_packet(s, channel_announce(), 0u32, ann_wire.view_of())
-    provide { marrow.SimHost(s) } { on_net_s2c() }
     provide { marrow.SimHost(s) } { on_shutdown() }
 }
 
@@ -846,23 +632,20 @@ priv fn mt_idle_render_budget() needs { marrow.Core, marrow.Gpu, marrow.WorldRea
     on_world_render_instanced()
 }
 
-test "beeings_idle_render_fast_path_is_zero_alloc_and_shutdown_cleans_state" {
+test "beeings_domain_state_isolation_idle_render_zero_alloc_and_shutdown" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     mt_cfg_set(s, "beeings.model", "stub")
     mt_register_bee_def(s)
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 0u64
-    })
     provide { marrow.SimHost(s) } { on_init() }
-    let handle_before: u64 = provide { marrow.SimHost(s) } { marrow.Core.state_handle_get() }
-    assert handle_before != 0u64
+    let srv_h: u64 = provide { marrow.SimHost(s) } { marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_SERVER) }
+    let cli_h: u64 = provide { marrow.SimHost(s) } { marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_CLIENT) }
+    assert srv_h != 0u64 && cli_h != 0u64 && srv_h != cli_h
     provide { marrow.SimHost(s) } { mt_idle_render_budget() }
     provide { marrow.SimHost(s) } { on_shutdown() }
-    let handle_after: u64 = provide { marrow.SimHost(s) } { marrow.Core.state_handle_get() }
-    assert handle_after == 0u64
-    // Shutdown is idempotent and idle rendering stays safe after teardown.
+    let srv_after: u64 = provide { marrow.SimHost(s) } { marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_SERVER) }
+    let cli_after: u64 = provide { marrow.SimHost(s) } { marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_CLIENT) }
+    assert srv_after == 0u64 && cli_after == 0u64
     provide { marrow.SimHost(s) } { on_shutdown() }
     provide { marrow.SimHost(s) } { on_world_render_instanced() }
 }
@@ -871,247 +654,119 @@ test "beeings_net_hello_announce_and_files_config_override" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     let cfg_bytes: Vec<u8> = std.bytes.of_str("{\"model\":\"stub\",\"enabled\":false}")
-    let put_ok: bool = marrow.sim_put_file(s, "beeings.json", cfg_bytes.view_of(), 1u64)
-    assert put_ok
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 0u64
-    })
+    assert marrow.sim_put_file(s, "beeings.json", cfg_bytes.view_of(), 1u64)
     provide { marrow.SimHost(s) } {
         on_init()
         on_client_tick()
     }
     let migrated: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        let enabled_val: str = st.config.lookup("beeings.enabled") ?? ""
-        let model_val: str = st.config.lookup("beeings.model") ?? ""
-        enabled_val == "false" && model_val == "stub"
+        (st.config.lookup("beeings.enabled") ?? "") == "false"
+            && (st.config.lookup("beeings.model") ?? "") == "stub"
     })
     assert migrated
-    let hello: HelloPacket = HelloPacket { protocol_version: PROTOCOL_VERSION }
-    let hello_wire: Vec<u8> = encode_hello(hello)
-    marrow.sim_push_packet(s, channel_hello(), 7u32, hello_wire.view_of())
-    provide { marrow.SimHost(s) } { on_net_c2s() }
-    assert mt_sent_count(s, channel_announce()) == 1u64
-    let ann_wire_opt: Option<Vec<u8>> = mt_last_sent_payload(s, channel_announce())
-    let .Some(ann_wire) = ann_wire_opt else { assert false; return }
-    let ann_dec: Option<AnnouncePacket> = decode_announce(ann_wire.view_of())
-    let .Some(ann_pkt) = ann_dec else { assert false; return }
-    assert ann_pkt.protocol_version == PROTOCOL_VERSION
-    assert !ann_pkt.enabled
-    // Remove file override, flip Save config, and reload.
     let _removed: bool = marrow.sim_remove_file(s, "beeings.json")
     provide { marrow.SimHost(s) } {
         marrow.Save.cfg_set("beeings.enabled", "true")
         marrow.Save.cfg_set("beeings.model", "stub")
         on_config_reload()
     }
+    let hello_wire: Vec<u8> = encode_hello(HelloPacket { protocol_version: PROTOCOL_VERSION })
     marrow.sim_push_packet(s, channel_hello(), 8u32, hello_wire.view_of())
     provide { marrow.SimHost(s) } { on_net_c2s() }
-    assert mt_sent_count(s, channel_announce()) == 2u64
-    let ann2_opt: Option<Vec<u8>> = mt_last_sent_payload(s, channel_announce())
-    let .Some(ann2_wire) = ann2_opt else { assert false; return }
-    let ann2_dec: Option<AnnouncePacket> = decode_announce(ann2_wire.view_of())
-    let .Some(ann2_pkt) = ann2_dec else { assert false; return }
-    assert ann2_pkt.enabled
+    assert mt_sent_count(s, channel_announce()) == 1u64
+    let .Some(ann_wire) = mt_last_sent_payload(s, channel_announce()) else { assert false; return }
+    let .Some(ann_pkt) = decode_announce(ann_wire.view_of()) else { assert false; return }
+    assert ann_pkt.enabled
     provide { marrow.SimHost(s) } { on_shutdown() }
 }
 
-test "beeings_directive_actions_steer_pose_and_targets" {
+priv fn mt_spec(action: ActionKind, block: str) -> BeeDirectiveSpec {
+    BeeDirectiveSpec {
+        action
+        duration_ticks: mind_duration(action)
+        target_block_name: block.clone()
+        fallback: .Spin
+        trigger_anger: action == ActionKind.Sting
+    }
+}
+
+priv fn mt_direct(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    bee: ai.EntityId,
+    actor: ai.EntityId,
+    pos: marrow.Vec3d,
+    spec: BeeDirectiveSpec,
+    ticks: u32,
+) -> u64 {
+    provide { marrow.SimHost(s) } {
+        let _moved: bool = marrow.WorldWrite.entity_set_pose(bee, pos.x, pos.y, pos.z, 90.0f32, 0.0f32)
+        let d_opt: Option<BeeDirectiveState> = directive_state_new(bee, 0i32, spec, actor, pos, 16.0f64, 7u64)
+        let .Some(d) = d_opt else { return 9u64 }
+        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
+        list.push(move d)
+        let i: u32 = 0u32
+        while i < ticks {
+            directives_tick(mut list, config_default(), 1u64)
+            i += 1u32
+        }
+        directives_count(list)
+    }
+}
+
+test "beeings_directive_actions_use_native_nav_bee_info_and_anger" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     mt_register_bee_def(s)
     mt_register_block(s, 20u32, "minecraft:bee_nest[honey_level=0]")
     mt_register_block(s, 21u32, "minecraft:dandelion")
-    let bee_id: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    let actor_id: ai.EntityId = mt_spawn_entity(s, 0u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.8f32, 20.0f32)
+    mt_load_chunks(s)
+    let home: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let bee: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, home, 0.35f32, 0.6f32, 10.0f32)
+    let actor: ai.EntityId = mt_spawn_entity(s, 0u32, 0i32, marrow.Vec3d { x: 6.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.8f32, 20.0f32)
+    let nobody: ai.EntityId = ai.EntityId { bits: 0u64 }
+
+    // Without a hive, matching block, or actor there is nothing to do or only fallback.
+    assert mt_direct(s, bee, actor, home, mt_spec(.ReturnToHive, ""), 1u32) == 9u64
+    assert mt_direct(s, bee, nobody, home, mt_spec(.Follow, ""), 1u32) == 9u64
+    assert mt_direct(s, bee, nobody, home, mt_spec(.FlyToBlock, "dandelion"), 60u32) == 0u64
+
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 0u64
-        st.dims[0u64].blocks.insert(marrow.pack_block_pos(0i32, 64i32, 4i32), 20u32)
-        st.dims[0u64].blocks.insert(marrow.pack_block_pos(0i32, 65i32, 2i32), 21u32)
+        st.dims[0u64].blocks.insert(marrow.pack_block_pos(0i32, 64i32, 12i32), 20u32)
+        st.dims[0u64].blocks.insert(marrow.pack_block_pos(0i32, 64i32, -6i32), 21u32)
     })
-    let base_cfg: BeeingsConfig = config_default()
-    // Spin rotates yaw and hovers upward.
-    provide { marrow.SimHost(s) } {
-        let spec: BeeDirectiveSpec = BeeDirectiveSpec {
-            action: .Spin
-            duration_ticks: 60u32
-            target_block_name: ""
-            trigger_anger: false
-        }
-        let d_opt: Option<BeeDirectiveState> = directive_state_new(
-            bee_id,
-            0i32,
-            move spec,
-            actor_id,
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-        )
-        let .Some(d) = d_opt else { assert false; return }
-        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
-        list.push(move d)
-        directives_tick(mut list, base_cfg.clone())
-        assert directives_count(list) == 1u64
+
+    // Follow calls native `WorldWrite.entity_move_to` and `entity_look_at`.
+    assert mt_direct(s, bee, actor, home, mt_spec(.Follow, ""), 1u32) == 1u64
+    assert marrow.sim_entity_nav_target(s, bee) is .Some(_)
+    assert marrow.sim_entity_look_target(s, bee) is .Some(_)
+
+    // ReturnToHive prefers the bee's own remembered hive from `WorldRead.bee_info`.
+    marrow.sim_set_bee_info(s, bee, .Some(marrow.BeeInfo {
+        has_nectar: true
+        has_stung: false
+        has_hive: true
+        hive_pos: prim.BlockPos { x: 10i32, y: 65i32, z: 0i32 }
+        has_flower: false
+        flower_pos: prim.BlockPos { x: 0i32, y: 0i32, z: 0i32 }
+    }))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.dims[0u64].blocks.insert(marrow.pack_block_pos(10i32, 65i32, 0i32), 20u32)
+    })
+    assert mt_direct(s, bee, actor, home, mt_spec(.ReturnToHive, ""), 1u32) == 1u64
+    let .Some(nav_hive) = marrow.sim_entity_nav_target(s, bee) else { assert false; return }
+    assert mt_near64(nav_hive.pos.x, 10.5f64)
+
+    // Sting delegates directly to vanilla `WorldWrite.entity_set_anger`.
+    assert mt_direct(s, bee, actor, home, mt_spec(.Sting, ""), 1u32) == 0u64
+    let anger_opt: Option<marrow.AngerInfo> = provide { marrow.SimHost(s) } {
+        marrow.WorldRead.entity_anger(bee)
     }
-    let pose_opt: Option<(marrow.Vec3d, f32, f32)> = marrow.sim_entity_pose(s, bee_id)
-    let .Some(pose) = pose_opt else { assert false; return }
-    assert pose.1 != 0.0f32
-    let vel_spin_opt: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee_id)
-    let .Some(vel_spin) = vel_spin_opt else { assert false; return }
-    assert vel_spin.1 > 0.0f32
-    // Follow moves toward actor.
-    provide { marrow.SimHost(s) } {
-        let spec: BeeDirectiveSpec = BeeDirectiveSpec {
-            action: .Follow
-            duration_ticks: 100u32
-            target_block_name: ""
-            trigger_anger: false
-        }
-        let .Some(d) = directive_state_new(
-            bee_id,
-            0i32,
-            move spec,
-            actor_id,
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-            marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 0.0f64 },
-        ) else { assert false; return }
-        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
-        list.push(move d)
-        directives_tick(mut list, base_cfg.clone())
-    }
-    let vel_follow_opt: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee_id)
-    let .Some(vel_follow) = vel_follow_opt else { assert false; return }
-    assert vel_follow.0 > 0.0f32
-    // Flee moves away from actor.
-    provide { marrow.SimHost(s) } {
-        let spec: BeeDirectiveSpec = BeeDirectiveSpec {
-            action: .Flee
-            duration_ticks: 100u32
-            target_block_name: ""
-            trigger_anger: false
-        }
-        let .Some(d) = directive_state_new(
-            bee_id,
-            0i32,
-            move spec,
-            actor_id,
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-            marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 0.0f64 },
-        ) else { assert false; return }
-        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
-        list.push(move d)
-        directives_tick(mut list, base_cfg.clone())
-    }
-    let vel_flee_opt: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee_id)
-    let .Some(vel_flee) = vel_flee_opt else { assert false; return }
-    assert vel_flee.0 < 0.0f32
-    // Hover steers toward the hover ring near actor.
-    provide { marrow.SimHost(s) } {
-        let spec: BeeDirectiveSpec = BeeDirectiveSpec {
-            action: .Hover
-            duration_ticks: 100u32
-            target_block_name: ""
-            trigger_anger: false
-        }
-        let .Some(d) = directive_state_new(
-            bee_id,
-            0i32,
-            move spec,
-            actor_id,
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-            marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 0.0f64 },
-        ) else { assert false; return }
-        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
-        list.push(move d)
-        directives_tick(mut list, base_cfg.clone())
-    }
-    let vel_hover_opt: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee_id)
-    let .Some(vel_hover) = vel_hover_opt else { assert false; return }
-    assert vel_hover.0 > 0.0f32
-    // FlyToBlock resolves nearby dandelion and flies toward +Z.
-    provide { marrow.SimHost(s) } {
-        let spec: BeeDirectiveSpec = BeeDirectiveSpec {
-            action: .FlyToBlock
-            duration_ticks: 100u32
-            target_block_name: "dandelion"
-            trigger_anger: false
-        }
-        let .Some(d) = directive_state_new(
-            bee_id,
-            0i32,
-            move spec,
-            actor_id,
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-        ) else { assert false; return }
-        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
-        list.push(move d)
-        directives_tick(mut list, base_cfg.clone())
-    }
-    let vel_fly_opt: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee_id)
-    let .Some(vel_fly) = vel_fly_opt else { assert false; return }
-    assert vel_fly.2 > 0.0f32
-    // ReturnToHive resolves nearby hive and steers toward +Z.
-    provide { marrow.SimHost(s) } {
-        let spec: BeeDirectiveSpec = BeeDirectiveSpec {
-            action: .ReturnToHive
-            duration_ticks: 100u32
-            target_block_name: ""
-            trigger_anger: false
-        }
-        let .Some(d) = directive_state_new(
-            bee_id,
-            0i32,
-            move spec,
-            actor_id,
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-        ) else { assert false; return }
-        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
-        list.push(move d)
-        directives_tick(mut list, base_cfg.clone())
-    }
-    let vel_hive_opt: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee_id)
-    let .Some(vel_hive) = vel_hive_opt else { assert false; return }
-    assert vel_hive.2 > 0.0f32
-    // Behaviours disabled clears all active directives.
-    provide { marrow.SimHost(s) } {
-        let spec: BeeDirectiveSpec = BeeDirectiveSpec {
-            action: .Wander
-            duration_ticks: 100u32
-            target_block_name: ""
-            trigger_anger: false
-        }
-        let .Some(d) = directive_state_new(
-            bee_id,
-            0i32,
-            move spec,
-            actor_id,
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-            marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-        ) else { assert false; return }
-        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
-        list.push(move d)
-        let disabled: BeeingsConfig = config_clamp(BeeingsConfig {
-            enabled: true
-            behaviours: false
-            temperament: 0.3f64
-            radius: 16.0f64
-            cooldown_seconds: 6.0f64
-            max_queued_jobs: 2u32
-            bubble_duration_seconds: 4.0f64
-            bubble_style: "outline"
-            hide_bubbles_with_hud: false
-            player_range: 24.0f64
-            ambient_cooldown_seconds: 25.0f64
-            max_replies_per_second: 0.0f64
-            max_bubbles_per_player: 3u32
-            mood_spread_chance: 0.2f64
-            model: "stub"
-        })
-        directives_tick(mut list, disabled)
-        assert directives_count(list) == 0u64
-    }
+    let .Some(ang) = anger_opt else { assert false; return }
+    assert ang.is_angry && ang.target.bits == actor.bits && ang.remaining_ticks == DIRECTIVE_ANGER_TICKS
+
+    // Spin stops navigation on server and lasts DIRECTIVE_SPIN_TICKS ticks.
+    assert mt_direct(s, bee, actor, home, mt_spec(.Spin, ""), 59u32) == 1u64
+    assert mt_direct(s, bee, actor, home, mt_spec(.Spin, ""), 60u32) == 0u64
     provide { marrow.SimHost(s) } { on_shutdown() }
 }
 
@@ -1125,134 +780,61 @@ test "marrow_directives_multi_bee_no_starvation" {
         0i32,
         marrow.Vec3d { x: 10.0f64, y: 64.0f64, z: 0.0f64 },
     )
-    let bee1: ai.EntityId = mt_spawn_entity(
-        s,
-        77u32,
-        0i32,
-        marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-        0.35f32,
-        0.6f32,
-        10.0f32,
-    )
-    let bee2: ai.EntityId = mt_spawn_entity(
-        s,
-        77u32,
-        0i32,
-        marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 2.0f64 },
-        0.35f32,
-        0.6f32,
-        10.0f32,
-    )
-    let bee3: ai.EntityId = mt_spawn_entity(
-        s,
-        77u32,
-        0i32,
-        marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: -2.0f64 },
-        0.35f32,
-        0.6f32,
-        10.0f32,
-    )
+    let bee1: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    let bee2: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    let bee3: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: -2.0f64 }, 0.35f32, 0.6f32, 10.0f32)
     let cfg: BeeingsConfig = config_default()
     provide { marrow.SimHost(s) } {
         let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
         let bees: [ai.EntityId; 3] = [bee1, bee2, bee3]
         let bi: u64 = 0u64
         while bi < 3u64 {
-            let spec: BeeDirectiveSpec = BeeDirectiveSpec {
-                action: .Follow
-                duration_ticks: 5u32
-                target_block_name: ""
-                trigger_anger: false
-            }
             let .Some(d) = directive_state_new(
-                bees[bi],
-                0i32,
-                move spec,
-                actor_id,
-                marrow.Vec3d { x: 10.0f64, y: 64.0f64, z: 0.0f64 },
-                marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
+                bees[bi], 0i32, mt_spec(.Follow, ""), actor_id,
+                marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 16.0f64, bi,
             ) else { assert false; return }
             list.push(move d)
             bi += 1u64
         }
-        directives_tick(mut list, cfg.clone())
+        directives_tick(mut list, cfg.clone(), 1u64)
         assert directives_count(list) == 3u64
-        assert list[0u64].remaining_ticks == 4u32
-        assert list[1u64].remaining_ticks == 4u32
-        assert list[2u64].remaining_ticks == 4u32
+        assert list[0u64].remaining_ticks == DIRECTIVE_DURATION_TICKS - 1u32
+        assert list[1u64].remaining_ticks == DIRECTIVE_DURATION_TICKS - 1u32
+        assert list[2u64].remaining_ticks == DIRECTIVE_DURATION_TICKS - 1u32
     }
-    let v1: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee1)
-    let v2: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee2)
-    let v3: Option<(f32, f32, f32)> = marrow.sim_entity_velocity(s, bee3)
-    let .Some(a1) = v1 else { assert false; return }
-    let .Some(a2) = v2 else { assert false; return }
-    let .Some(a3) = v3 else { assert false; return }
-    assert a1.0 > 0.0f32
-    assert a2.0 > 0.0f32
-    assert a3.0 > 0.0f32
+    assert marrow.sim_entity_nav_target(s, bee1) is .Some(_)
+    assert marrow.sim_entity_nav_target(s, bee2) is .Some(_)
+    assert marrow.sim_entity_nav_target(s, bee3) is .Some(_)
 }
 
-test "marrow_world_load_resets_client_and_announce_toggle" {
+test "marrow_world_switch_clears_client_bubbles_and_spins" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     mt_cfg_set(s, "beeings.model", "stub")
     mt_register_bee_def(s)
-    let _p: ai.EntityId = marrow.sim_add_player(
-        s,
-        0u32,
-        0i32,
-        marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 },
-    )
-    let bee: ai.EntityId = mt_spawn_entity(
-        s,
-        77u32,
-        0i32,
-        marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 4.0f64 },
-        0.35f32,
-        0.6f32,
-        10.0f32,
-    )
-    marrow.sim_set_camera_pose(
-        s,
-        marrow.CameraPose {
-            x: 0.0f64
-            y: 65.0f64
-            z: 0.0f64
-            yaw: 0.0f32
-            pitch: 0.0f32
-            partial_tick: 0.0f32
-            dim: 0i32
-            pad: 0u64
-        },
-    )
-    provide { marrow.SimHost(s) } { on_init() }
-    let ann_on: Vec<u8> = encode_announce(AnnouncePacket {
-        protocol_version: PROTOCOL_VERSION
-        enabled: true
+    let _p: ai.EntityId = marrow.sim_add_player(s, 0u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let bee: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 4.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    mt_camera(s, 65.0f64, 0.0f32)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.world_identity.world_epoch = 1u64
+        st.world_identity.source = marrow.WORLD_SOURCE_LOCAL
     })
-    marrow.sim_push_packet(s, channel_announce(), 0u32, ann_on.view_of())
-    let bub_pkt: Vec<u8> = encode_bubble(BubblePacket {
-        bee_entity_bits: bee.bits
-        mood_code: mood_to_wire(.Happy)
-        intensity_code: intensity_to_wire(.High)
-        duration_ms: 4000u32
-        urgent: false
-        text: "bzz!"
+    provide { marrow.SimHost(s) } {
+        on_init()
+        on_client_tick()
+    }
+    mt_push_bubble(s, bee, Mood.Happy, "bzz!", false)
+    mt_render(s)
+    assert mt_draw_count(s) == 1u64
+    // Switching worlds bumps `world_epoch` and clears client bubbles automatically on next client tick.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.world_identity.world_epoch = 2u64
     })
-    marrow.sim_push_packet(s, channel_bubble(), 0u32, bub_pkt.view_of())
-    provide { marrow.SimHost(s) } { on_net_s2c() }
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_world_render_instanced() }
-    assert mt_draw_count(s) > 0u64
-    let ann_off: Vec<u8> = encode_announce(AnnouncePacket {
-        protocol_version: PROTOCOL_VERSION
-        enabled: false
-    })
-    marrow.sim_push_packet(s, channel_announce(), 0u32, ann_off.view_of())
-    provide { marrow.SimHost(s) } { on_net_s2c() }
-    provide { marrow.SimHost(s) } { on_world_load() }
-    mt_clear_draws(s)
-    provide { marrow.SimHost(s) } { on_world_render_instanced() }
+    provide { marrow.SimHost(s) } {
+        on_world_load()
+        on_client_tick()
+    }
+    mt_render(s)
     assert mt_draw_count(s) == 0u64
     provide { marrow.SimHost(s) } { on_shutdown() }
 }

@@ -155,6 +155,25 @@ pub fn config_clamp(cfg: BeeingsConfig) -> BeeingsConfig {
     }
 }
 
+/// Returns true when two configs hold the same settings.
+pub fn config_equals(a: BeeingsConfig, b: BeeingsConfig) -> bool {
+    a.enabled == b.enabled
+        && a.behaviours == b.behaviours
+        && a.temperament == b.temperament
+        && a.radius == b.radius
+        && a.cooldown_seconds == b.cooldown_seconds
+        && a.max_queued_jobs == b.max_queued_jobs
+        && a.bubble_duration_seconds == b.bubble_duration_seconds
+        && a.bubble_style == b.bubble_style
+        && a.hide_bubbles_with_hud == b.hide_bubbles_with_hud
+        && a.player_range == b.player_range
+        && a.ambient_cooldown_seconds == b.ambient_cooldown_seconds
+        && a.max_replies_per_second == b.max_replies_per_second
+        && a.max_bubbles_per_player == b.max_bubbles_per_player
+        && a.mood_spread_chance == b.mood_spread_chance
+        && a.model == b.model
+}
+
 /// Computes the effective server-wide reply budget per second.
 pub fn config_effective_rate(cfg: BeeingsConfig) -> f64 {
     if cfg.max_replies_per_second > 0.0f64 {

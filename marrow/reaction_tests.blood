@@ -1,0 +1,570 @@
+namespace beeings
+
+priv const RT_ZOMBIE_DEF: u32 = 78u32
+priv const RT_COW_DEF: u32 = 79u32
+priv const RT_PLAYER: u32 = 1u32
+
+priv fn rt_at(x: f64, z: f64) -> marrow.Vec3d {
+    marrow.Vec3d { x, y: 64.0f64, z }
+}
+
+priv fn rt_set_mode(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mode: u8) {
+    let vitals: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vitals.health = 20.0f32
+    vitals.max_health = 20.0f32
+    vitals.game_mode = mode
+    marrow.sim_set_player_vitals(s, RT_PLAYER, .Some(vitals))
+}
+
+// A world at noon with one survival player at the origin and the stub brain.
+priv fn rt_world(replies_per_second: str) -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    mt_cfg_set(s, "beeings.model", "stub")
+    mt_cfg_set(s, "beeings.max_replies_per_second", replies_per_second)
+    mt_cfg_set(s, "beeings.max_queued_jobs", "8")
+    mt_cfg_set(s, "beeings.temperament", "0")
+    mt_register_bee_def(s)
+    marrow.sim_register_def(s, 4u8, prim.id_hash_full("minecraft:player"), 0u32)
+    marrow.sim_register_def(s, 4u8, prim.id_hash_full("minecraft:zombie"), RT_ZOMBIE_DEF)
+    marrow.sim_register_def(s, 4u8, prim.id_hash_full("minecraft:cow"), RT_COW_DEF)
+    mt_noon(s)
+    mt_load_chunks(s)
+    let _p: ai.EntityId = marrow.sim_add_player(s, RT_PLAYER, 0i32, rt_at(0.0f64, 0.0f64))
+    rt_set_mode(s, marrow.GAME_MODE_SURVIVAL)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.frame = 1u64
+        st.time_ns = 1_000_000u64
+    })
+    provide { marrow.SimHost(s) } { on_init() }
+    s
+}
+
+priv fn rt_bee(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f64, z: f64) -> ai.EntityId {
+    mt_spawn_entity(s, 77u32, 0i32, rt_at(x, z), 0.35f32, 0.6f32, 10.0f32)
+}
+
+priv fn rt_move(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: ai.EntityId, x: f64, z: f64) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let _moved: bool = ai.EntityWorld.set_pos(mut st.entities, id, x, 64.0f64, z)
+    })
+}
+
+priv fn rt_ticks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ticks: u32) {
+    let i: u32 = 0u32
+    while i < ticks {
+        provide { marrow.SimHost(s) } { on_server_tick() }
+        mt_advance_tick(s, 50_000_000u64)
+        i += 1u32
+    }
+}
+
+// Runs `f` on the resident server state of the mod.
+priv fn rt_with<T>(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, f: (mut ServerState) -> T) -> Option<T> {
+    provide { marrow.SimHost(s) } {
+        let .Ready { lease } = marrow.state_try_claim_server<ServerState>() else { return .None }
+        let marrow.StateLease { handle, value } = move lease
+        let live: ServerState = move value
+        let out: T = f(mut live)
+        release_server(handle, move live)
+        .Some(move out)
+    }
+}
+
+priv fn rt_with_client<T>(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, f: (mut ClientState) -> T) -> Option<T> {
+    provide { marrow.SimHost(s) } {
+        let .Ready { lease } = marrow.state_try_claim_client<ClientState>() else { return .None }
+        let marrow.StateLease { handle, value } = move lease
+        let live: ClientState = move value
+        let out: T = f(mut live)
+        release_client(handle, move live)
+        .Some(move out)
+    }
+}
+
+// Uses up the reply budget, so observations stay pending where a test can read them.
+priv fn rt_hold_replies(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _done: Option<bool> = rt_with<bool>(s, |mut st: ServerState| -> bool {
+        st.reactions.budget.tokens = -1_000_000.0f64
+        true
+    })
+}
+
+priv fn rt_forget_pending(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _done: Option<bool> = rt_with<bool>(s, |mut st: ServerState| -> bool {
+        let i: u64 = 0u64
+        while i < st.reactions.bees.len() {
+            st.reactions.bees[i].pending = .None
+            i += 1u64
+        }
+        true
+    })
+}
+
+// Returns what a bee is about to answer as "Kind|actor|object", or empty.
+priv fn rt_pending(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, bee: ai.EntityId) -> str {
+    let got: Option<str> = rt_with<str>(s, |mut st: ServerState| -> str {
+        let .Some(at) = st.reactions.index.lookup(bee.bits) else { return "" }
+        match st.reactions.bees[at].pending {
+            .Some(obs) => "${event_name(obs.event.kind)}|${obs.event.actor}|${obs.event.object}",
+            .None => "",
+        }
+    })
+    got ?? ""
+}
+
+priv fn rt_arrivals(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, bee: ai.EntityId) -> u64 {
+    let got: Option<u64> = rt_with<u64>(s, |mut st: ServerState| -> u64 {
+        let .Some(at) = st.reactions.index.lookup(bee.bits) else { return 0u64 }
+        st.reactions.bees[at].arrivals.len()
+    })
+    got ?? 0u64
+}
+
+priv fn rt_directives(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    let got: Option<u64> = rt_with<u64>(s, |mut st: ServerState| -> u64 { directives_count(st.directives) })
+    got ?? 0u64
+}
+
+priv fn rt_hurt(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, bee: ai.EntityId, attacker: u64) {
+    marrow.sim_set_combat_info(s, marrow.CombatEventInfo {
+        attacker_id: attacker
+        target_id: bee.bits
+        weapon_hash: 0u64
+        damage_in: 1.0f32
+        flags: 0u32
+    })
+    provide { marrow.SimHost(s) } { on_combat_damage() }
+}
+
+priv fn rt_player_entity(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> ai.EntityId {
+    std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| -> ai.EntityId {
+        st.players[0u64].entity_id
+    })
+}
+
+// Puts an item into the selected slot the way live hosts report it: the key is the full hash of the item id.
+priv fn rt_hold(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str) {
+    let stack: marrow.StackHandle = if item.is_empty() {
+        marrow.stack_handle_empty()
+    } else {
+        marrow.StackHandle { key: resource.ResourceKey { bits: prim.id_hash_full(item) }, amount: 1i64, aux_val: 0u64 }
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.players[0u64].inv.items.set(0u64, stack)
+        st.players[0u64].selected_slot = 0u32
+    })
+}
+
+priv fn rt_close(move s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    marrow.sim_close(move s)
+}
+
+test "reactions_live_item_hashes_offer_the_real_flower" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    let bee: ai.EntityId = rt_bee(s, 3.0f64, 0.0f64)
+    rt_hold_replies(s)
+    rt_hold(s, "minecraft:stone")
+    rt_ticks(s, 10u32)
+    assert !rt_pending(s, bee).starts_with("FlowerOffered")
+    rt_hold(s, "minecraft:blue_orchid")
+    let holds: bool = provide { marrow.SimHost(s) } {
+        player_holds_hash(RT_PLAYER, prim.id_hash_full("minecraft:blue_orchid"))
+            && !player_holds_hash(RT_PLAYER, prim.id_hash_full("minecraft:glass_bottle"))
+    }
+    assert holds
+    rt_ticks(s, 10u32)
+    let pending: str = rt_pending(s, bee)
+    assert pending.starts_with("FlowerOffered|") && pending.ends_with("|blue orchid")
+    // Out of reach it is no offer.
+    rt_forget_pending(s)
+    rt_move(s, bee, 5.5f64, 0.0f64)
+    rt_ticks(s, 10u32)
+    assert !rt_pending(s, bee).starts_with("FlowerOffered")
+    rt_close(move s)
+}
+
+test "reactions_creatures_arrive_once_with_real_names" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    marrow.sim_set_player_name(s, RT_PLAYER, "Steve")
+    let bee: ai.EntityId = rt_bee(s, 10.0f64, 0.0f64)
+    let zombie: ai.EntityId = mt_spawn_entity(s, RT_ZOMBIE_DEF, 0i32, rt_at(20.0f64, 0.0f64), 0.3f32, 1.95f32, 20.0f32)
+    let _cow: ai.EntityId = mt_spawn_entity(s, RT_COW_DEF, 0i32, rt_at(30.0f64, 0.0f64), 0.45f32, 1.4f32, 10.0f32)
+    rt_hold_replies(s)
+    rt_ticks(s, 10u32)
+    assert rt_arrivals(s, bee) == 0u64
+    rt_move(s, zombie, 12.0f64, 0.0f64)
+    rt_ticks(s, 10u32)
+    assert rt_arrivals(s, bee) == 1u64
+    // Leaving before the bee found time to comment is not worth a comment.
+    rt_move(s, zombie, 20.0f64, 0.0f64)
+    rt_ticks(s, 10u32)
+    assert rt_arrivals(s, bee) == 0u64
+    let mob: BeeEvent = provide { marrow.SimHost(s) } { react_describe(.CreatureArrived, zombie.bits, "") }
+    assert mob.actor == "zombie" && mob.actor_hostile && !mob.actor_player
+    let steve: BeeEvent = provide { marrow.SimHost(s) } { react_describe(.CreatureArrived, player_actor(RT_PLAYER), "") }
+    assert steve.actor == "Steve" && steve.actor_player && !steve.actor_hostile
+
+    // With budget, the player's arrival gets exactly one reply however long they stay.
+    rt_close(move s)
+    let t: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    mt_cfg_set(t, "beeings.cooldown_seconds", "0")
+    mt_cfg_set(t, "beeings.ambient_cooldown_seconds", "0")
+    provide { marrow.SimHost(t) } { on_config_reload() }
+    let visited: ai.EntityId = rt_bee(t, 3.0f64, 0.0f64)
+    rt_ticks(t, 11u32)
+    assert mt_sent_count(t, channel_bubble()) == 1u64
+    assert rt_arrivals(t, visited) == 0u64
+    let i: u32 = 0u32
+    while i < 10u32 {
+        rt_ticks(t, 10u32)
+        assert rt_arrivals(t, visited) == 0u64
+        i += 1u32
+    }
+    rt_close(move t)
+}
+
+test "reactions_meeting_bees_answer_together_once" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("1")
+    let a: ai.EntityId = rt_bee(s, 10.0f64, 0.0f64)
+    let b: ai.EntityId = rt_bee(s, 11.0f64, 0.0f64)
+    rt_ticks(s, 10u32)
+    // Bees that are seen for the first time have not met just now.
+    assert mt_sent_count(s, channel_bubble()) == 0u64
+    rt_ticks(s, 12u32)
+    // One token, two answers: the partner goes out with the first.
+    assert mt_sent_count(s, channel_bubble()) == 2u64
+    rt_forget_pending(s)
+    rt_hold_replies(s)
+    let i: u32 = 0u32
+    while i < 110u32 {
+        rt_ticks(s, 10u32)
+        assert !rt_pending(s, a).starts_with("BeeMeeting") && !rt_pending(s, b).starts_with("BeeMeeting")
+        i += 1u32
+    }
+    // After the cooldown the same two may meet again.
+    rt_forget_pending(s)
+    rt_ticks(s, 120u32)
+    assert rt_pending(s, a) == "BeeMeeting|bee|" && rt_pending(s, b) == "BeeMeeting|bee|"
+    rt_close(move s)
+}
+
+// Runs until a bee has an idle remark and returns it.
+priv fn rt_next_remark(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, bee: ai.EntityId) -> str {
+    rt_forget_pending(s)
+    let i: u32 = 0u32
+    while i < 600u32 && rt_pending(s, bee).is_empty() {
+        rt_ticks(s, 10u32)
+        i += 1u32
+    }
+    rt_pending(s, bee)
+}
+
+test "reactions_idle_lonely_and_crowd_remarks" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    let bee: ai.EntityId = rt_bee(s, 10.0f64, 0.0f64)
+    rt_hold_replies(s)
+    rt_ticks(s, 380u32)
+    let early: str = rt_pending(s, bee)
+    assert early.is_empty() || early == "Idle||"
+    rt_ticks(s, 40u32)
+    assert rt_next_remark(s, bee) == "Lonely||"
+    // Company within 8 blocks ends the loneliness.
+    let _friend: ai.EntityId = rt_bee(s, 17.0f64, 0.0f64)
+    rt_ticks(s, 10u32)
+    assert rt_next_remark(s, bee) == "Idle||"
+    // Four neighbours within 4 blocks are a crowd, and nobody meets anybody in one.
+    let i: u32 = 0u32
+    while i < 4u32 {
+        let _c: ai.EntityId = rt_bee(s, 10.5f64 + i.to_f64() * 0.3f64, 1.0f64)
+        i += 1u32
+    }
+    assert rt_next_remark(s, bee) == "BeeCrowd||"
+    rt_close(move s)
+}
+
+test "reactions_angry_bees_stay_angry_until_calm" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    let bee: ai.EntityId = rt_bee(s, 3.0f64, 0.0f64)
+    let friend: ai.EntityId = rt_bee(s, 3.0f64, 3.0f64)
+    rt_hurt(s, bee, rt_player_entity(s).bits)
+    assert rt_pending(s, bee).starts_with("Hurt|")
+    assert rt_pending(s, friend).starts_with("Hurt|")
+    rt_ticks(s, 12u32)
+    assert mt_sent_count(s, channel_bubble()) == 2u64
+    let hurt_opt: Option<BubblePacket> = mt_bubble_payload(s)
+    let .Some(hurt) = hurt_opt else { assert false; return }
+    assert hurt.urgent && hurt.mood_code == mood_to_wire(Mood.Angry)
+    // Vanilla owns the revenge. Beeings adds no sting of its own.
+    assert rt_directives(s) == 0u64
+    // No small talk while angry, and a flower gets a grumpy answer.
+    rt_hold(s, "minecraft:poppy")
+    let i: u32 = 0u32
+    let seen: u64 = 2u64
+    while i < 480u32 {
+        rt_ticks(s, 1u32)
+        if mt_sent_count(s, channel_bubble()) > seen {
+            seen = mt_sent_count(s, channel_bubble())
+            let reply_opt: Option<BubblePacket> = mt_bubble_payload(s)
+            let .Some(reply) = reply_opt else { assert false; return }
+            assert reply.mood_code == mood_to_wire(Mood.Angry)
+        }
+        i += 1u32
+    }
+    assert seen > 2u64
+    assert rt_directives(s) == 0u64
+    // Calm again after 25 seconds, the same flower makes it happy and it follows.
+    rt_ticks(s, 200u32)
+    let calm_opt: Option<BubblePacket> = mt_bubble_payload(s)
+    let .Some(calm) = calm_opt else { assert false; return }
+    assert calm.mood_code == mood_to_wire(Mood.Happy)
+    assert rt_directives(s) >= 1u64
+    // Pain without a culprit is no reason for anger.
+    rt_hold(s, "")
+    rt_hurt(s, bee, 0u64)
+    let angry: Option<bool> = rt_with<bool>(s, |mut st: ServerState| -> bool {
+        reactions_is_angry(st.reactions, bee.bits)
+    })
+    assert angry is .Some(false)
+    rt_close(move s)
+}
+
+test "reactions_vanilla_block_place_and_break_events_have_exact_actors" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    mt_register_block(s, 20u32, "minecraft:bee_nest[facing=north,honey_level=3]")
+    mt_register_block(s, 21u32, "minecraft:poppy")
+    mt_register_block(s, 22u32, "minecraft:stone")
+    let bee: ai.EntityId = rt_bee(s, 3.0f64, 0.0f64)
+    rt_hold_replies(s)
+
+    // Breaking stone is ignored; breaking a poppy triggers FlowerBroken with exact player actor.
+    marrow.sim_set_event_context(s, mt_block_ev(18u16, RT_PLAYER, 3i32, 63i32, 1i32, 22u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_break() }
+    assert rt_pending(s, bee) == ""
+
+    marrow.sim_set_event_context(s, mt_block_ev(18u16, RT_PLAYER, 3i32, 64i32, 1i32, 21u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_break() }
+    let flower: str = rt_pending(s, bee)
+    assert flower.starts_with("FlowerBroken|") && flower.ends_with("|poppy")
+
+    marrow.sim_set_event_context(s, mt_block_ev(18u16, RT_PLAYER, 4i32, 66i32, 0i32, 20u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_break() }
+    let hive: str = rt_pending(s, bee)
+    assert hive.starts_with("HiveBroken|") && hive.ends_with("|bee nest")
+
+    // Planting a flower via HOOK_BLOCK_PLACE triggers FlowerPlanted.
+    rt_forget_pending(s)
+    marrow.sim_set_event_context(s, mt_block_ev(17u16, RT_PLAYER, 2i32, 64i32, 2i32, 21u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_place() }
+    let planted: str = rt_pending(s, bee)
+    assert planted.starts_with("FlowerPlanted|") && planted.ends_with("|poppy")
+
+    // Non-player placement (player_id == 0) is ignored.
+    rt_forget_pending(s)
+    marrow.sim_set_event_context(s, mt_block_ev(17u16, 0u32, 2i32, 64i32, 2i32, 21u32, 0u64))
+    provide { marrow.SimHost(s) } { on_block_place() }
+    assert rt_pending(s, bee) == ""
+    rt_close(move s)
+}
+
+test "reactions_flower_on_grass_is_planted_not_offered" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    mt_register_block(s, 30u32, "minecraft:grass_block[snowy=false]")
+    let bee: ai.EntityId = rt_bee(s, 7.0f64, 0.0f64)
+    rt_hold_replies(s)
+    rt_hold(s, "minecraft:poppy")
+    let ev: marrow.EventContext = marrow.EventContext {
+        hook_id: 22u16
+        face: 1u8
+        hand: 0u8
+        flags: 0u32
+        dim: 0i32
+        x: 5i32
+        y: 63i32
+        z: 0i32
+        cx: 0i32
+        cz: 0i32
+        player_id: RT_PLAYER
+        block_state_id: 30u32
+        meta_id: 0u32
+        damage: 0.0f32
+        block_hash: 0u64
+        item_hash: prim.id_hash_full("minecraft:poppy")
+    }
+    marrow.sim_set_event_context(s, ev)
+    provide { marrow.SimHost(s) } { on_block_interact() }
+    assert rt_pending(s, bee) == ""
+    rt_close(move s)
+}
+
+test "reactions_never_sting_creative_players" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    let bee: ai.EntityId = rt_bee(s, 3.0f64, 0.0f64)
+    let zombie: ai.EntityId = mt_spawn_entity(s, RT_ZOMBIE_DEF, 0i32, rt_at(4.0f64, 0.0f64), 0.3f32, 1.95f32, 20.0f32)
+    let cfg: BeeingsConfig = config_default()
+    let modes: [u8; 3] = [marrow.GAME_MODE_SURVIVAL, marrow.GAME_MODE_CREATIVE, marrow.GAME_MODE_SPECTATOR]
+    for mode in modes {
+        rt_set_mode(s, mode)
+        let stung: bool = provide { marrow.SimHost(s) } {
+            directive_state_new(
+                bee,
+                0i32,
+                mt_spec(.Sting, ""),
+                ai.EntityId { bits: player_actor(RT_PLAYER) },
+                rt_at(3.0f64, 0.0f64),
+                6.0f64,
+                1u64,
+            ) is .Some(_)
+        }
+        assert stung == (mode == marrow.GAME_MODE_SURVIVAL)
+    }
+    // Sting delegates directly to vanilla `entity_set_anger` for survival players and hostile mobs.
+    rt_set_mode(s, marrow.GAME_MODE_SURVIVAL)
+    provide { marrow.SimHost(s) } {
+        let list: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
+        let .Some(z) = directive_state_new(bee, 0i32, mt_spec(.Sting, ""), zombie, rt_at(3.0f64, 0.0f64), 6.0f64, 1u64) else {
+            assert false
+            return
+        }
+        list.push(move z)
+        directives_tick(mut list, cfg, 1u64)
+        assert directives_count(list) == 0u64
+        let ang_opt: Option<marrow.AngerInfo> = marrow.WorldRead.entity_anger(bee)
+        assert ang_opt is .Some(a) && a.is_angry && a.target.bits == zombie.bits
+    }
+    rt_close(move s)
+}
+
+test "reactions_player_bubble_cap_yields_to_pain" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    mt_cfg_set(s, "beeings.max_bubbles_per_player", "1")
+    provide { marrow.SimHost(s) } { on_config_reload() }
+    let i: u32 = 0u32
+    while i < 6u32 {
+        let _b: ai.EntityId = rt_bee(s, 3.0f64, i.to_f64() * 0.5f64)
+        i += 1u32
+    }
+    let hurt: ai.EntityId = rt_bee(s, -5.0f64, 0.0f64)
+    rt_ticks(s, 30u32)
+    assert mt_sent_count(s, channel_bubble()) == 1u64
+    rt_hurt(s, hurt, rt_player_entity(s).bits)
+    rt_ticks(s, 6u32)
+    // The hurt bee and the three next to it all answer, unless one of them spoke a moment ago.
+    assert mt_sent_count(s, channel_bubble()) >= 4u64
+    rt_close(move s)
+}
+
+test "reactions_config_reload_without_changes_is_silent" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    rt_ticks(s, 1u32)
+    let announced: u64 = mt_sent_count(s, channel_announce())
+    let logs: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 { st.logs.len() })
+    let i: u32 = 0u32
+    while i < 5u32 {
+        mt_cfg_set(s, "host.window_width", "${i}")
+        provide { marrow.SimHost(s) } { on_config_reload() }
+        rt_ticks(s, 1u32)
+        i += 1u32
+    }
+    assert mt_sent_count(s, channel_announce()) == announced
+    let after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 { st.logs.len() })
+    assert after == logs
+    mt_cfg_set(s, "beeings.enabled", "false")
+    provide { marrow.SimHost(s) } { on_config_reload() }
+    rt_ticks(s, 1u32)
+    assert mt_sent_count(s, channel_announce()) == announced + 1u64
+    rt_close(move s)
+}
+
+test "ticks_drain_packets_when_net_hooks_were_missed" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("20")
+    let bee: ai.EntityId = rt_bee(s, 3.0f64, 0.0f64)
+    let ann: Vec<u8> = encode_announce(AnnouncePacket { protocol_version: PROTOCOL_VERSION, enabled: true })
+    marrow.sim_push_packet(s, channel_announce(), 0u32, ann.view_of())
+    let bubble: Vec<u8> = encode_bubble(BubblePacket {
+        bee_entity_bits: bee.bits
+        mood_code: mood_to_wire(Mood.Happy)
+        intensity_code: intensity_to_wire(Intensity.Low)
+        duration_ms: 4000u32
+        urgent: false
+        text: "bzz"
+    })
+    marrow.sim_push_packet(s, channel_bubble(), 0u32, bubble.view_of())
+    provide { marrow.SimHost(s) } { on_client_tick() }
+    let got: Option<bool> = rt_with_client<bool>(s, |mut st: ClientState| -> bool {
+        st.server_authoritative && bubbles_count(st.bubbles) == 1u64
+    })
+    assert got is .Some(true)
+    let hello: Vec<u8> = encode_hello(HelloPacket { protocol_version: PROTOCOL_VERSION })
+    marrow.sim_push_packet(s, channel_hello(), 9u32, hello.view_of())
+    let before: u64 = mt_sent_count(s, channel_announce())
+    rt_ticks(s, 1u32)
+    // One answer to the hello and one greeting for the player who joined.
+    assert mt_sent_count(s, channel_announce()) == before + 2u64
+    rt_close(move s)
+}
+
+test "background_job_runs_without_blocking_client_render_or_world_unload" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let raw_opt: Option<Vec<u8>> = provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        try {
+            .Some(mt_read_repo_file("src/main/resources/beeings/models/BeeLLM-2.0-1M-Mood.gguf")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+    let .Some(raw) = raw_opt else { assert false; return }
+    mt_cfg_set(s, "beeings.model", "1m")
+    mt_register_bee_def(s)
+    mt_noon(s)
+    mt_load_chunks(s)
+    let _p: ai.EntityId = marrow.sim_add_player(s, RT_PLAYER, 0i32, rt_at(0.0f64, 0.0f64))
+    rt_set_mode(s, marrow.GAME_MODE_SURVIVAL)
+    let asset: u64 = prim.id_hash_full("assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.frame = 1u64
+        st.time_ns = 1_000_000u64
+        st.assets.insert(asset, raw.clone())
+    })
+    let bee: ai.EntityId = rt_bee(s, 0.0f64, 5.0f64)
+    provide { marrow.SimHost(s) } { on_init() }
+    mt_camera(s, 65.0f64, 0.0f32)
+    mt_push_bubble(s, bee, Mood.Happy, "bzz", false)
+    rt_hurt(s, bee, rt_player_entity(s).bits)
+    let i: u32 = 0u32
+    while i < 12u32 {
+        provide { marrow.SimHost(s) } { on_server_tick() }
+        mt_advance_tick(s, 1_000_000u64)
+        i += 1u32
+    }
+    // Client renders bubbles freely while server inference job is queued in background pool.
+    mt_render(s)
+    assert mt_draw_count(s) == 1u64
+    let stats: marrow.JobStats = provide { marrow.SimHost(s) } { marrow.Core.job_stats() }
+    assert stats.mod_queued >= 1u32
+    // World unload cancels queued server jobs cleanly.
+    provide { marrow.SimHost(s) } { on_world_load() }
+    let after_load: Option<u64> = rt_with<u64>(s, |mut st: ServerState| -> u64 {
+        reactions_in_flight(st.reactions)
+    })
+    assert after_load is .Some(0u64)
+    rt_close(move s)
+}
+
+test "reactions_flower_offered_supersedes_ambient_bee_meeting" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rt_world("600")
+    mt_cfg_set(s, "beeings.cooldown_seconds", "0")
+    provide { marrow.SimHost(s) } { on_config_reload() }
+    let bee_a: ai.EntityId = rt_bee(s, 0.0f64, 3.0f64)
+    let _bee_b: ai.EntityId = rt_bee(s, 0.5f64, 3.0f64)
+    // First sweep observes both bees (and triggers initial CreatureArrived, starting the 600s ambient cooldown);
+    // second sweep triggers ambient BeeMeeting, which sits pending behind the 600s ambient cooldown.
+    rt_ticks(s, 25u32)
+    assert rt_pending(s, bee_a).starts_with("BeeMeeting|")
+    // Offering a dandelion must supersede the pending ambient BeeMeeting and fire immediately.
+    rt_hold(s, "minecraft:dandelion")
+    rt_ticks(s, 15u32)
+    let .Some(pkt) = mt_bubble_payload(s) else { assert false; return }
+    assert pkt.mood_code == mood_to_wire(Mood.Happy) || pkt.mood_code == mood_to_wire(Mood.Loving)
+    rt_close(move s)
+}

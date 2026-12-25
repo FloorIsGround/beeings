@@ -1,253 +1,40 @@
 namespace beeings
 
-@derive(Copy, Eq, Hash)
-priv struct GridKey {
-    priv dim: i32
-    priv cx: i32
-    priv cy: i32
-    priv cz: i32
-}
-
-@derive(Copy)
-priv struct GridEntry {
-    priv id: u64
-    priv x: f64
-    priv y: f64
-    priv z: f64
-}
-
-/// Cell-hashed spatial index mirroring `SpatialGrid.java` for fast nearby entity and mood lookups.
-pub struct SpatialGrid {
-    priv cell_size: f64
-    priv cells: Map<GridKey, Vec<GridEntry>>
-}
-
-priv fn sched_cell_of(coord: f64, cell: f64) -> i32 {
-    if !std.f64.is_finite(coord) {
-        return 0i32
-    }
-    (coord / cell).floor().to_i32()
-}
-
-priv fn sched_grid_key(dim: i32, x: f64, y: f64, z: f64, cell: f64) -> GridKey {
-    GridKey {
-        dim
-        cx: sched_cell_of(x, cell)
-        cy: sched_cell_of(y, cell)
-        cz: sched_cell_of(z, cell)
-    }
-}
-
-/// Creates an empty spatial grid with the requested cell size (falling back to 4.0 when invalid).
-pub fn spatial_grid_new(cell_size: f64) -> SpatialGrid {
-    let cell: f64 = if std.f64.is_finite(cell_size) && cell_size > 0.0f64 {
-        cell_size
-    } else {
-        4.0f64
-    }
-    let cells: Map<GridKey, Vec<GridEntry>> = Map.new()
-    SpatialGrid { cell_size: cell, cells }
-}
-
-/// Removes all entries from the spatial grid.
-pub fn spatial_grid_clear(mut grid: SpatialGrid) {
-    grid.cells.clear()
-}
-
-/// Inserts an entry identified by `id` at the given dimension and position.
-pub fn spatial_grid_insert(
-    mut grid: SpatialGrid,
-    dim: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    id: u64,
-) {
-    let key: GridKey = sched_grid_key(dim, x, y, z, grid.cell_size)
-    let entry: GridEntry = GridEntry { id, x, y, z }
-    grid.cells.push_entry(key, entry)
-}
-
-priv fn sched_grid_query_impl(
-    grid: SpatialGrid,
-    dim: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    radius: f64,
-    exclude: bool,
-    exclude_id: u64,
-) -> Vec<u64> {
-    let out: Vec<u64> = Vec.new<u64>()
-    if !std.f64.is_finite(radius) || radius < 0.0f64 {
-        return out
-    }
-    let cell: f64 = grid.cell_size
-    let min_x: i64 = sched_cell_of(x - radius, cell).to_i64()
-    let max_x: i64 = sched_cell_of(x + radius, cell).to_i64()
-    let min_y: i64 = sched_cell_of(y - radius, cell).to_i64()
-    let max_y: i64 = sched_cell_of(y + radius, cell).to_i64()
-    let min_z: i64 = sched_cell_of(z - radius, cell).to_i64()
-    let max_z: i64 = sched_cell_of(z + radius, cell).to_i64()
-    let radius_sq: f64 = radius * radius
-    let ix: i64 = min_x
-    while ix <= max_x {
-        let iy: i64 = min_y
-        while iy <= max_y {
-            let iz: i64 = min_z
-            while iz <= max_z {
-                let key: GridKey = GridKey {
-                    dim
-                    cx: ix.to_i32()
-                    cy: iy.to_i32()
-                    cz: iz.to_i32()
-                }
-                if grid.cells.get_view(key) is .Some(bucket) {
-                    let bi: u64 = 0u64
-                    while bi < bucket.len() {
-                        let e: GridEntry = bucket[bi]
-                        if !exclude || e.id != exclude_id {
-                            let dx: f64 = e.x - x
-                            let dy: f64 = e.y - y
-                            let dz: f64 = e.z - z
-                            let d2: f64 = dx * dx + dy * dy + dz * dz
-                            if d2 <= radius_sq {
-                                out.push(e.id)
-                            }
-                        }
-                        bi += 1u64
-                    }
-                }
-                iz += 1i64
-            }
-            iy += 1i64
-        }
-        ix += 1i64
-    }
-    out
-}
-
-/// Returns all entry ids within `radius` in cell traversal order.
-pub fn spatial_grid_query(
-    grid: SpatialGrid,
-    dim: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    radius: f64,
-) -> Vec<u64> {
-    sched_grid_query_impl(grid, dim, x, y, z, radius, false, 0u64)
-}
-
-/// Returns all entry ids within `radius` in cell traversal order, excluding `self_id`.
-pub fn spatial_grid_query_excluding(
-    grid: SpatialGrid,
-    dim: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    radius: f64,
-    self_id: u64,
-) -> Vec<u64> {
-    sched_grid_query_impl(grid, dim, x, y, z, radius, true, self_id)
-}
-
-/// Returns true when any entry other than `self_id` is within `radius` of the center.
-pub fn spatial_grid_any_near(
-    grid: SpatialGrid,
-    dim: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    radius: f64,
-    self_id: u64,
-) -> bool {
-    let ids: Vec<u64> =
-        sched_grid_query_impl(grid, dim, x, y, z, radius, true, self_id)
-    ids.len() > 0u64
-}
-
-/// A queued reaction waiting for the scheduler rate budget.
-pub struct QueuedReaction {
-    /// Bee requesting the reply.
-    pub bee_id: u64
-    /// Dimension of the bee.
-    pub dim: i32
-    /// Bee X position.
-    pub x: f64
-    /// Bee Y position.
-    pub y: f64
-    /// Bee Z position.
-    pub z: f64
-    /// Actor entity id, or zero.
-    pub actor_id: u64
-    /// Event kind.
-    pub kind: BeeEventKind
-    /// Prepared prompt.
-    pub prompt: str
-    /// Prepared forced prefill.
-    pub prefill: str
-    /// Urgent priority flag.
-    pub urgent: bool
-    /// Tick when the request was enqueued.
-    pub enqueued_tick: u64
-}
-
-@derive(Copy)
-priv struct MoodSample {
-    priv mood: Mood
-    priv until_tick: u64
-}
-
-/// Scheduler state holding per-bee cooldowns, rate tokens, bounded queue, mood grid, and bubble budgets.
+/// Server-wide reply budget (a token bucket) and the bubbles recently started around each player.
 pub struct BeeScheduler {
-    priv next_allowed: Map<u64, u64>
-    priv next_ambient: Map<u64, u64>
     priv tokens: f64
     priv last_accrual_tick: u64
-    priv queue: Vec<QueuedReaction>
-    priv moods: Vec<MoodSample>
-    priv mood_grid: SpatialGrid
     priv bubble_expiries: Map<u64, Vec<u64>>
 }
 
-/// Creates an empty scheduler initialized with one token and zero cooldowns.
+/// Creates a scheduler with one token to spend.
 pub fn scheduler_new() -> BeeScheduler {
-    let next_allowed: Map<u64, u64> = Map.new()
-    let next_ambient: Map<u64, u64> = Map.new()
-    let queue: Vec<QueuedReaction> = Vec.new()
-    let moods: Vec<MoodSample> = Vec.new()
-    let bubble_expiries: Map<u64, Vec<u64>> = Map.new()
     BeeScheduler {
-        next_allowed
-        next_ambient
         tokens: 1.0f64
         last_accrual_tick: 0u64
-        queue
-        moods
-        mood_grid: spatial_grid_new(4.0f64)
-        bubble_expiries
+        bubble_expiries: Map.new<u64, Vec<u64>>()
     }
 }
 
-/// Returns true when the bee's reaction and (for ambient remarks) ambient cooldowns have elapsed.
-pub fn scheduler_can_react(
-    sched: BeeScheduler,
-    bee_id: u64,
-    now_tick: u64,
-    is_ambient: bool,
-) -> bool {
-    let allowed_at: u64 = sched.next_allowed.lookup(bee_id) ?? 0u64
-    if now_tick < allowed_at {
-        return false
+/// Adds the reply tokens earned since the last call, up to one second worth of them.
+pub fn scheduler_accrue(mut sched: BeeScheduler, now_tick: u64, cfg: BeeingsConfig) {
+    let rate: f64 = config_effective_rate(cfg)
+    let capacity: f64 = if std.f64.is_finite(rate) && rate > 1.0f64 { rate } else { 1.0f64 }
+    if now_tick > sched.last_accrual_tick {
+        let elapsed: u64 = now_tick - sched.last_accrual_tick
+        sched.tokens = std.f64.min(capacity, sched.tokens + elapsed.to_f64() * (rate / 20.0f64))
+        sched.last_accrual_tick = now_tick
     }
-    if is_ambient {
-        let ambient_at: u64 = sched.next_ambient.lookup(bee_id) ?? 0u64
-        if now_tick < ambient_at {
-            return false
-        }
-    }
-    true
+}
+
+/// Returns how many replies the budget allows right now.
+pub fn scheduler_ready(sched: BeeScheduler) -> u32 {
+    if sched.tokens < 1.0f64 { 0u32 } else { sched.tokens.floor().to_u32() }
+}
+
+/// Spends one reply token. A pair of meeting bees may push the budget below zero.
+pub fn scheduler_spend(mut sched: BeeScheduler) {
+    sched.tokens -= 1.0f64
 }
 
 @overflow(wrap)
@@ -256,6 +43,17 @@ priv fn sched_mix_u64(x: u64) -> u64 {
     z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
     z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
     z ^ (z >> 31u64)
+}
+
+// Advances a random state and returns the next value.
+priv fn sched_next(mut rng: u64) -> u64 {
+    rng = sched_mix_u64(rng)
+    rng
+}
+
+// Next random number in [0, 1).
+priv fn sched_next_f64(mut rng: u64) -> f64 {
+    (sched_next(mut rng) >> 11u64).to_f64() * (1.0f64 / 9007199254740992.0f64)
 }
 
 priv fn sched_seconds_to_ticks(seconds: f64) -> u64 {
@@ -269,267 +67,62 @@ priv fn sched_seconds_to_ticks(seconds: f64) -> u64 {
     scaled.floor().to_u64()
 }
 
-/// Records a reaction for a bee, applying cooldown plus up to 25% jitter and ambient cooldown plus up to 50% jitter.
-pub fn scheduler_record_reaction(
-    mut sched: BeeScheduler,
-    bee_id: u64,
-    now_tick: u64,
-    is_ambient: bool,
-    cfg: BeeingsConfig,
-    rng_u64: u64,
-) {
-    let cooldown_ticks: u64 = sched_seconds_to_ticks(cfg.cooldown_seconds)
-    let ambient_ticks: u64 = sched_seconds_to_ticks(cfg.ambient_cooldown_seconds)
-    let seed: u64 = if is_ambient {
-        rng_u64 ^ 0x9E3779B97F4A7C15u64
-    } else {
-        rng_u64
-    }
-    let r1: u64 = sched_mix_u64(seed)
-    let r2: u64 = sched_mix_u64(r1 ^ 0xD1B54A32D192ED03u64)
-    let cooldown_jitter_max: u64 = cooldown_ticks / 4u64 + 1u64
-    let ambient_jitter_max: u64 = ambient_ticks / 2u64 + 1u64
-    let jitter1: u64 = r1 % cooldown_jitter_max
-    let jitter2: u64 = r2 % ambient_jitter_max
-    let next_allowed: u64 = std.u64.saturating_add(
-        std.u64.saturating_add(now_tick, cooldown_ticks),
-        jitter1,
-    )
-    if sched.next_allowed.len() >= 2048u64 {
-        sched.next_allowed.clear()
-    }
-    sched.next_allowed.insert(bee_id, next_allowed)
-    let ambient_candidate: u64 = std.u64.saturating_add(
-        std.u64.saturating_add(now_tick, ambient_ticks),
-        jitter2,
-    )
-    let existing_ambient: u64 = sched.next_ambient.lookup(bee_id) ?? 0u64
-    let next_ambient: u64 = if existing_ambient > ambient_candidate {
-        existing_ambient
-    } else {
-        ambient_candidate
-    }
-    if sched.next_ambient.len() >= 2048u64 {
-        sched.next_ambient.clear()
-    }
-    sched.next_ambient.insert(bee_id, next_ambient)
+/// Returns the tick at which a bee may speak again: the cooldown plus up to 25% jitter.
+pub fn scheduler_next_allowed(now_tick: u64, cfg: BeeingsConfig, roll: u64) -> u64 {
+    let cooldown: u64 = sched_seconds_to_ticks(cfg.cooldown_seconds)
+    now_tick + cooldown + roll % (cooldown / 4u64 + 1u64)
 }
 
-priv fn sched_job_limit(stored: u32) -> u32 {
-    if stored < 1u32 {
-        1u32
-    } else if stored > 16u32 {
-        16u32
-    } else {
-        stored
-    }
+/// Returns the tick of a bee's next unprompted remark: the ambient cooldown plus up to 50% jitter.
+pub fn scheduler_next_ambient(now_tick: u64, cfg: BeeingsConfig, roll: u64) -> u64 {
+    let cooldown: u64 = sched_seconds_to_ticks(cfg.ambient_cooldown_seconds)
+    now_tick + cooldown + roll % (cooldown / 2u64 + 1u64)
 }
 
-priv fn sched_find_non_urgent(queue: [QueuedReaction]) -> i64 {
-    let i: u64 = 0u64
-    while i < queue.len() {
-        let q_urgent: bool = queue[i].urgent || event_is_urgent(queue[i].kind)
-        if !q_urgent {
-            return i.to_i64()
-        }
-        i += 1u64
-    }
-    -1i64
+/// Returns how many replies may be in the works at once.
+pub fn scheduler_job_limit(cfg: BeeingsConfig) -> u32 {
+    std.num.min(std.num.max(cfg.max_queued_jobs, 1u32), 16u32)
 }
 
-/// Enqueues a reaction if the bounded queue has room; urgent reactions may evict an older non-urgent job.
-pub fn scheduler_enqueue(
-    mut sched: BeeScheduler,
-    move req: QueuedReaction,
-    cfg: BeeingsConfig,
-) -> bool {
-    let limit: u64 = sched_job_limit(cfg.max_queued_jobs).to_u64()
-    let want_urgent: bool = req.urgent || event_is_urgent(req.kind)
-    if sched.queue.len() >= limit {
-        if !want_urgent {
-            return false
-        }
-        let evict: i64 = sched_find_non_urgent(sched.queue.view_of())
-        if evict < 0i64 {
-            return false
-        }
-        let _: QueuedReaction = try {
-            sched.queue.remove(evict.to_u64())?
-        } catch {
-            std.NotFound { .. } => return false,
-        }
-    }
-    sched.queue.push(move req)
-    true
-}
-
-/// Accrues server-wide rate tokens up to the tick and pops the highest-priority ready reaction when a token is available.
-pub fn scheduler_pop_ready(
-    mut sched: BeeScheduler,
-    now_tick: u64,
-    cfg: BeeingsConfig,
-) -> Option<QueuedReaction> {
-    let rate: f64 = config_effective_rate(cfg)
-    let capacity_raw: f64 = if rate > 1.0f64 { rate } else { 1.0f64 }
-    let capacity: f64 = if std.f64.is_finite(capacity_raw) {
-        capacity_raw
-    } else {
-        1.0f64
-    }
-    if now_tick > sched.last_accrual_tick {
-        let elapsed: u64 = now_tick - sched.last_accrual_tick
-        let refill: f64 = elapsed.to_f64() * (rate / 20.0f64)
-        let added: f64 = sched.tokens + refill
-        sched.tokens = if added > capacity { capacity } else { added }
-        sched.last_accrual_tick = now_tick
-    }
-    if sched.tokens < 1.0f64 {
-        return .None
-    }
-    let best_idx: i64 = -1i64
-    let best_urgent: bool = false
-    let best_tick: u64 = 0u64
-    let i: u64 = 0u64
-    let qlen: u64 = sched.queue.len()
-    while i < qlen {
-        let enq_tick: u64 = sched.queue[i].enqueued_tick
-        if enq_tick <= now_tick {
-            let q_urgent: bool =
-                sched.queue[i].urgent || event_is_urgent(sched.queue[i].kind)
-            let better: bool = if best_idx < 0i64 {
-                true
-            } else if q_urgent && !best_urgent {
-                true
-            } else {
-                q_urgent == best_urgent && enq_tick < best_tick
-            }
-            if better {
-                best_idx = i.to_i64()
-                best_urgent = q_urgent
-                best_tick = enq_tick
-            }
-        }
-        i += 1u64
-    }
-    if best_idx < 0i64 {
-        return .None
-    }
-    let popped: QueuedReaction = try {
-        sched.queue.remove(best_idx.to_u64())?
-    } catch {
-        std.NotFound { .. } => return .None,
-    }
-    sched.tokens -= 1.0f64
-    .Some(popped)
-}
-
-/// Records a recent non-angry, non-neutral mood in the spatial mood table with a 600-tick echo lifetime.
-pub fn scheduler_record_mood(
-    mut sched: BeeScheduler,
-    dim: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    mood: Mood,
-    now_tick: u64,
-) {
-    if mood == Mood.Angry || mood == Mood.Neutral {
-        return
-    }
-    if sched.moods.len() >= 512u64 {
-        sched.moods.clear()
-        spatial_grid_clear(mut sched.mood_grid)
-    }
-    let idx: u64 = sched.moods.len()
-    let until_tick: u64 = std.u64.saturating_add(now_tick, 600u64)
-    sched.moods.push(MoodSample { mood, until_tick })
-    spatial_grid_insert(mut sched.mood_grid, dim, x, y, z, idx)
-}
-
-/// Samples whether an ambient remark takes a nearby recent mood, honoring `mood_spread_chance` and never spreading anger.
-pub fn scheduler_sample_spread_mood(
-    sched: BeeScheduler,
-    dim: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    now_tick: u64,
-    cfg: BeeingsConfig,
-    rng_roll: f64,
-) -> Option<Mood> {
-    let chance: f64 = cfg.mood_spread_chance
-    if !std.f64.is_finite(chance) || chance <= 0.0f64 {
-        return .None
-    }
-    let roll: f64 = if std.f64.is_finite(rng_roll) {
-        if rng_roll < 0.0f64 { 0.0f64 } else { rng_roll }
-    } else {
-        1.0f64
-    }
-    if roll >= chance {
-        return .None
-    }
-    let ids: Vec<u64> = spatial_grid_query(sched.mood_grid, dim, x, y, z, 4.0f64)
-    let i: u64 = 0u64
-    while i < ids.len() {
-        let id: u64 = ids[i]
-        if id < sched.moods.len() {
-            let sample: MoodSample = sched.moods[id]
-            if now_tick < sample.until_tick
-                && sample.mood != Mood.Angry
-                && sample.mood != Mood.Neutral
-            {
-                return .Some(sample.mood)
-            }
-        }
-        i += 1u64
-    }
-    .None
-}
-
-/// Records a bubble expiry for a player and prunes expired entries.
+/// Records a bubble shown near a player and forgets expired ones.
 pub fn scheduler_record_bubble(
     mut sched: BeeScheduler,
     player_id: u64,
     now_tick: u64,
     cfg: BeeingsConfig,
 ) {
-    let duration_ticks: u64 = sched_seconds_to_ticks(cfg.bubble_duration_seconds) + 20u64
-    let expiry: u64 = std.u64.saturating_add(now_tick, duration_ticks)
+    let expiry: u64 = now_tick + sched_seconds_to_ticks(cfg.bubble_duration_seconds) + 20u64
     let idx: u64 = sched.bubble_expiries.ensure(player_id, Vec.new<u64>())
     let values: [Vec<u64>] = sched.bubble_expiries.values_view_mut()
-    values[idx].push(expiry)
     let kept: Vec<u64> = Vec.new<u64>()
     let i: u64 = 0u64
-    let n: u64 = values[idx].len()
-    while i < n {
+    while i < values[idx].len() {
         let t: u64 = values[idx][i]
         if t > now_tick {
             kept.push(t)
         }
         i += 1u64
     }
+    kept.push(expiry)
     let _old: Vec<u64> = std.mem.replace<Vec<u64>>(mut values[idx], move kept)
 }
 
-/// Counts active bubbles around a player at `now_tick`.
+/// Counts the bubbles around a player at `now_tick`.
 pub fn scheduler_bubbles_around(sched: BeeScheduler, player_id: u64, now_tick: u64) -> u32 {
+    let count: u32 = 0u32
     if sched.bubble_expiries.get_view(player_id) is .Some(entries) {
-        let count: u32 = 0u32
         let i: u64 = 0u64
         while i < entries.len() {
-            let t: u64 = entries[i]
-            if t > now_tick {
+            if entries[i] > now_tick {
                 count += 1u32
             }
             i += 1u64
         }
-        return count
     }
-    0u32
+    count
 }
 
-/// Returns true when a player may receive another bubble (urgent reactions always bypass the cap).
+/// Returns true when a player may get another bubble. Hard events always bypass the cap.
 pub fn scheduler_can_show_bubble(
     sched: BeeScheduler,
     player_id: u64,
@@ -537,8 +130,5 @@ pub fn scheduler_can_show_bubble(
     urgent: bool,
     cfg: BeeingsConfig,
 ) -> bool {
-    if urgent {
-        return true
-    }
-    scheduler_bubbles_around(sched, player_id, now_tick) < cfg.max_bubbles_per_player
+    urgent || scheduler_bubbles_around(sched, player_id, now_tick) < cfg.max_bubbles_per_player
 }
