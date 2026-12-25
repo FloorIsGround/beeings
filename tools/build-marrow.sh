@@ -22,12 +22,14 @@ if [[ -z "$BLOOD_RESOLVED" && -x "$BLOOD_BIN" ]]; then
     BLOOD_RESOLVED="$BLOOD_BIN"
 fi
 if [[ -n "$BLOOD_RESOLVED" ]]; then
-    if [[ "$(basename -- "$BLOOD_RESOLVED")" != "blood" ]]; then
+    BLOOD_DIR="$(cd "$(dirname -- "$BLOOD_RESOLVED")" && pwd)"
+    BLOOD_ABS="$BLOOD_DIR/$(basename -- "$BLOOD_RESOLVED")"
+    if [[ "$(basename -- "$BLOOD_ABS")" != "blood" ]]; then
         mkdir -p "$STAGING/bin"
-        ln -sf "$BLOOD_RESOLVED" "$STAGING/bin/blood"
+        ln -sf "$BLOOD_ABS" "$STAGING/bin/blood"
         export PATH="$STAGING/bin:$PATH"
     else
-        export PATH="$(dirname -- "$BLOOD_RESOLVED"):$PATH"
+        export PATH="$BLOOD_DIR:$PATH"
     fi
 fi
 

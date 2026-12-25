@@ -28,7 +28,10 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 | --- | --- |
 | [`marrow/package.blood`](../marrow/package.blood) | Blood package descriptor with `caps: []` (zero OS/FFI in mod code) and `unloaded: ["marrow.blood"]` |
 | [`marrow/marrow.blood`](../marrow/marrow.blood) | Declarative Marrow `Mod { ... }` manifest with explicit engine capabilities and hooks |
-| [`marrow/lib.blood`](../marrow/lib.blood) | Mod entrypoint and hook integration for state, assets, networking, steering, and HUD rendering |
+| [`marrow/lib.blood`](../marrow/lib.blood) | Mod entrypoint and hook integration for resident state, assets, server/client ticks, and config |
+| [`marrow/net.blood`](../marrow/net.blood) | Wire codecs and `marrow.Net` channel helpers for `beeings:announce`, `beeings:bubble`, and `beeings:hello` |
+| [`marrow/directives.blood`](../marrow/directives.blood) | Active per-bee directive tracking and server-tick velocity, pose, and sting steering |
+| [`marrow/bubbles.blood`](../marrow/bubbles.blood) | Client speech bubble lifecycle, pinhole projection, raycast occlusion, and `outline`/`plate` HUD drawing |
 | [`marrow/gguf.blood`](../marrow/gguf.blood) | Streaming GGUF v2/v3 reader with F32, F16, and block-32 Q8_0 tensors |
 | [`marrow/tokenizer.blood`](../marrow/tokenizer.blood) | SentencePiece/SPM vocabulary, merge encoding, and decoding |
 | [`marrow/llama.blood`](../marrow/llama.blood) | Llama model loading, RoPE, KV cache, sequential and batched prefill forward passes |
@@ -40,6 +43,7 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 | [`marrow/scheduler.blood`](../marrow/scheduler.blood) | Spatial grid, per-bee cooldowns, bounded reaction queue, rate budget, mood spreading, and bubble budget |
 | [`marrow/engine_tests.blood`](../marrow/engine_tests.blood) | Engine unit tests and 20-prompt golden-parity tests for both bundled models |
 | [`marrow/mind_tests.blood`](../marrow/mind_tests.blood) | Config, reply, mind, prompt, spatial grid, and scheduler tests |
+| [`marrow/mod_tests.blood`](../marrow/mod_tests.blood) | End-to-end `marrow.SimHost` integration, steering, networking, HUD projection, and `@budget` tests |
 | [`marrow/assets/beeings/icon.png`](../marrow/assets/beeings/icon.png) | Mod icon packed into the `.clot` asset VFS |
 
 The bundled model files under `src/main/resources/beeings/models/` are staged into the `.clot` asset VFS under `assets/beeings/` during packaging, together with `icon.png`.
@@ -60,7 +64,6 @@ Package {
         Dep { name: "math", caps: [] },
         Dep { name: "ai", caps: [] },
         Dep { name: "resource", caps: [] },
-        Dep { name: "content", caps: [] },
     ]
 }
 ```
@@ -100,7 +103,7 @@ The inference stack is implemented entirely in Blood with no JVM classes or exte
 
 Both models are loaded at runtime with `marrow.Assets.read_asset` using the `xxh64(full_asset_path, 0)` hash of the packed `assets/beeings/...` path. Both fit below the Marrow v0.3.6 single-asset reply cap of 16,777,204 bytes.
 
-Generation defaults match the Java `BeeEngine`: up to 48 tokens, temperature `0.7`, top-k `40`, top-p `0.9`, and repeat penalty `1.15` for creative chat; greedy decoding uses temperature `0.0`, no top-k/top-p filtering, and no repeat penalty. A reply can be prefilled with a mood tag such as `[angry:high]` so the model continues inside that mood.
+Generation defaults in `gen_options_default` match the Java `BeeEngine` constants (up to 48 tokens, temperature `0.7`, top-k `40`, top-p `0.9`, repeat penalty `1.15`), while live reaction generation in `lib.blood` uses compact 32-token sampling (`temperature: 0.8`, `top_k: 40`, `top_p: 0.95`) for snappy speech bubbles; greedy decoding uses temperature `0.0`, no top-k/top-p filtering, and no repeat penalty. A reply can be prefilled with a mood tag such as `[angry:high]` so the model continues inside that mood.
 
 #### Tick-Sliced Incremental Decoding
 
@@ -109,7 +112,7 @@ Full replies never run to completion inside one Minecraft tick. The integration 
 - `GenStep.InProgress { generated_tokens }` means the prompt prefill or decode loop is still running.
 - `GenStep.Finished { text }` carries the final reply when EOS or `max_tokens` is reached.
 
-The tick loop bounds work per tick with a wall-clock budget from `Core.wall_time_ns()` / `Core.monotonic_ns()`, so vanilla ticks and frames are not stalled by prefill or token decoding. The bounded LRU prefix cache (up to 32 entries, up to 64 prompt tokens per entry, and an 8 MiB byte budget) avoids recomputing shared chat prompt prefixes.
+The tick loop bounds work per tick with a wall-clock budget from `Core.wall_time_ns()`, so vanilla ticks and frames are not stalled by prefill or token decoding. The bounded LRU prefix cache (up to 32 entries, up to 64 prompt tokens per entry, and an 8 MiB byte budget) avoids recomputing shared chat prompt prefixes.
 
 ### Mind, Events, and Actions
 
@@ -123,15 +126,15 @@ The tick loop bounds work per tick with a wall-clock budget from `Core.wall_time
 
 In the Marrow port, event sources are server-authoritative:
 
-- **Damage:** `.CombatDamage` supplies attacker, target, weapon, and outgoing damage fields via `Core.combat_info()` / current combat event; reactions can be recorded, and damage can be adjusted with `WorldWrite.set_damage_out(...)` or cancelled with `Core.cancel_event()`.
-- **Vanilla right-click interactions:** `.BlockInteract` fires for vanilla blocks. Hive and nest honey harvest attempts (glass bottle or shears) are detected from `WorldRead.get_block` plus `WorldRead.block_state_name(...)` (`honey_level=5`), campfire interactions from campfire block states, and flower offering/placement from held items read through `WorldRead.player_slot_get(...)` / `WorldRead.entity_item(...)` with `marrow.stack_is` and `marrow.stack_has_tag`.
-- **Observed block changes:** Because vanilla block place and break are not hooked, the server observes post-vanilla changes on the next `ServerTick` by diffing `WorldRead.get_block(...)` and draining the 4,096-entry `WorldRead.block_changes(after_seq, mut out)` ring (`BlockChange { seq, dim, x, y, z, state }`; sequence gaps indicate missed changes). This covers flowers and hives placed or broken and honey level changes after harvesting.
-- **Weather, time, and actors:** `WorldRead.world_info(dim)` provides `day_time`, `rain`, and `thunder`; `WorldRead.senses(...)` provides ambient day/rain signals; nearby bees, creatures, crowds, and meetings come from `WorldRead.entity_query_box(...)` and `WorldRead.entity_get(...)`, matching bee type hashes against `minecraft:bee`.
+- **Damage:** `.CombatDamage` reads the combat event through `marrow.current_combat_event()` and enqueues urgent `Hurt` reactions for damaged bees and nearby bees.
+- **Vanilla right-click interactions:** `.BlockInteract` fires for vanilla blocks. Hive and nest honey harvest attempts (glass bottle or shears) are detected from `WorldRead.get_block` plus `WorldRead.block_state_name(...)` (`honey_level=5`) with a 5-block vertical lit-campfire check below the hive, and flower offering/interaction is detected from block states and held items read through `WorldRead.player_slot_get(...)` with `Data.tag_has(...)` and canonical item hashes.
+- **Observed block changes:** Because vanilla block place and break are not hooked, the server drains the 4,096-entry `WorldRead.block_changes(after_seq, mut out)` ring (`BlockChange { seq, dim, x, y, z, state }`) against a bounded tracked-block table seeded by observed placements and `.BlockInteract` events. This detects hive and flower placements and breaks of tracked blocks.
+- **Weather, time, and actors:** `WorldRead.world_info(dim)` provides `day_time`, `rain`, and `thunder` tracked per dimension; nearby bees, creatures, crowds, and meetings come from `WorldRead.entity_query_box(...)` and `WorldRead.entity_get(...)`, matching bee type hashes against `minecraft:bee`.
 
 Directive application is also server-side, in `on_server_tick`:
 
 - Steering actions (`Follow`, `Hover`, `ReturnToHive`, `Wander`, `Spin`, `FlyToBlock`, `Flee`) compute a desired motion and call `WorldWrite.entity_set_velocity(...)` each tick, with `WorldWrite.entity_set_pose(...)` for spin and facing updates. Vanilla physics still applies drag, gravity, and collisions.
-- `Sting` resolves through damage outcomes under `.CombatDamage` and the safety policy; passive events never trigger it.
+- `Sting` steers toward the target and applies sting damage once on contact via `WorldWrite.apply_damage(...)` (`minecraft:sting`) only when permitted by `event_allows_sting(kind)` (`Hurt`, `HiveBroken`, `HoneyTaken`); passive events never trigger it.
 - `behaviours: false` disables directive behaviors, including cosmetic spins, while keeping speech reactions.
 
 ### Scheduler, Pacing, and Mood Spread
@@ -142,8 +145,8 @@ Directive application is also server-side, in `on_server_tick`:
 - `BeeScheduler` tracks per-bee cooldowns with jitter (`cooldown_seconds`, `ambient_cooldown_seconds`), urgent versus ambient priority, and a bounded queue (`max_queued_jobs`).
 - `scheduler_enqueue` enforces the queue cap; `scheduler_pop_ready` releases reactions when their cooldown and the server-wide reply budget allow. `config_effective_rate(cfg)` computes the budget: `max_replies_per_second` when non-zero, otherwise `6` for `12m` or `20` for `1m` and `stub`.
 - `scheduler_record_reaction` enforces per-bee cooldowns and records jitter; `scheduler_can_react` checks readiness.
-- Mood spreading is handled by `scheduler_record_mood(...)` and `scheduler_sample_spread_mood(...)`: an unprompted ambient remark can adopt a nearby bee's recent mood within the configured radius and dimension, never anger, with probability `mood_spread_chance`.
-- Bubble budgets use `scheduler_can_show_bubble`, `scheduler_record_bubble`, and `scheduler_bubbles_around` to cap bubbles per player (`max_bubbles_per_player`), while urgent reactions (hurt, hive broken, honey taken) always display.
+- Mood spreading is handled by `scheduler_record_mood(...)` and `scheduler_sample_spread_mood(...)`: an unprompted ambient remark can adopt a nearby bee's recent mood (within 4 blocks in the same dimension, never anger) with probability `mood_spread_chance`.
+- Client bubble budgets are enforced in [`bubbles.blood`](../marrow/bubbles.blood) (`bubbles_add`, capped by `max_bubbles_per_player` with urgent priority and a bounded hard cap), while `scheduler_can_show_bubble` / `scheduler_record_bubble` provide matching server-side spatial budget helpers.
 - A bee farther than `player_range` blocks from every player stays quiet and costs nothing.
 
 `QueuedReaction` stores the bee id, dimension, position, actor id, event kind, prompt, prefill, urgency flag, and enqueue tick so results are applied only after revalidating the entity on the server.
@@ -153,19 +156,18 @@ Directive application is also server-side, in `on_server_tick`:
 The Marrow build is a `.Both` mod:
 
 - **Server authority:** Server hooks detect events, maintain per-bee/scheduler state, run tick-sliced inference, and apply steering. Clients do not choose reactions, cooldowns, or world changes.
-- **S2C sync:** Server hooks send authoritative reaction, mood, and speech bubble events to players on dedicated channels using `marrow.Net` (`send_player`, `send_tracking`, and `recv`). Messages are keyed by channel hashes (`marrow.channel_hash(...)`), with payloads kept well under the 130,800-byte single-packet limit.
-- **C2S sync:** Client hooks send state requests/acknowledgements and, for multiplayer coordination, validated client messages through `Net.send_server(...)`. The server validates sender identity, positions, entities, and rate limits before accepting any client-supplied data.
+- **S2C sync:** Server hooks announce Beeings (`beeings:announce`) via `Net.send_player` and broadcast speech bubbles (`beeings:bubble`) via `Net.send_tracking`, with bounds-checked binary codecs in [`net.blood`](../marrow/net.blood).
+- **C2S sync:** Clients send a single `beeings:hello` handshake packet via `Net.send_server(...)` on join so the server can respond with its current enabled state.
 - **Vanilla clients:** Clients without Beeings can still join a Beeings server and simply see no bubbles; the `.Both` mod runs server-side regardless of client mods.
-- **Client-only fallback on vanilla servers:** When a Beeings client joins a vanilla server (or a server with Beeings disabled), no Beeings server sync is present. The client automatically switches to local cosmetic bubble generation around nearby bees using the bundled model, `prompt_client_fallback(...)`, and `marrow.Ui`, without steering or world writes. This matches the client-only fallback in the Java editions.
+- **Client-only fallback on vanilla servers:** When a Beeings client joins a vanilla server (or a server with Beeings disabled), no enabled `beeings:announce` arrives. After a short grace period the client automatically switches to local cosmetic bubble generation around nearby bees using the bundled model, `prompt_client_fallback(...)`, and `marrow.Ui`, without steering or world writes.
 
 ### HUD Speech Bubbles and World-to-Screen Projection
 
 Speech bubbles are rendered as 2D HUD overlays in `on_hud_2d()` through `marrow.Ui`:
 
-- Bubble text is measured with `Ui.measure_text(...)` and `Ui.line_height(...)` and drawn with `Ui.glyph_run(...)` using mood-tinted colors and a shadow flag.
-- `bubble_style: "outline"` draws outlined text without a background plate; `bubble_style: "plate"` draws a dark plate/border behind the text using `Ui.surface(...)` with `SURF_SOLID_RECT` and `SURF_FLAG_BORDER`.
-- Bubble sizes and positions are snapped to whole logical GUI pixels. `Ui.r#region(...)` publishes exclusions for each bubble rect, and `Ui.push_clip`/`pop_clip` can clip bubbles to the screen.
-- Bubbles sort by camera distance, fade over `bubble_duration_seconds`, and respect `max_bubbles_per_player`; urgent events always show.
+- Bubble text is measured with `Ui.measure_text(...)` and `Ui.line_height(...)` and drawn with `Ui.glyph_run(...)` using mood-tinted colors.
+- `bubble_style: "outline"` draws 4-direction 1px darker mood-tinted outline passes beneath the main text with no background plate; `bubble_style: "plate"` draws a dark translucent plate behind the text via `Ui.surface(...)` (`SURF_SOLID_RECT`, `radius_px: 0`) and publishes a `Ui.r#region(...)` exclusion box.
+- Bubbles fade over `bubble_duration_seconds` and respect `max_bubbles_per_player`; urgent events bypass non-urgent eviction up to a bounded hard cap. When there are no active bubbles, `on_hud_2d()` takes a zero-allocation fast path (verified with `@budget(max_heap_allocs: 0)`).
 - `hideBubblesWithHud` controls F1 behavior. The host publishes the F1 state in the unscoped `hud.hidden` key (`"1"`/`"0"`) and normally skips `on_hud_2d()` when the HUD is hidden; the mod also reads `Core.cfg_get_str("hud.hidden", "0")` (accepting `1`, `true`, `on`, `yes`) as a defensive check. Bubbles stay visible with F1 by default (`hideBubblesWithHud: false`) so screenshots keep them.
 
 Marrow v0.3.6 provides no world-to-screen projection helper and no live `camera_state` FOV query, so projection is computed in mod code from `marrow.Gpu.camera_pose()` and the configurable `camera_fov_deg` fallback (default `70.0`, bounds `30.0` to `110.0`):
@@ -188,9 +190,9 @@ screen_x = (ndc_x * 0.5 + 0.5) * viewport_w
 screen_y = (0.5 - 0.5 * ndc_y) * viewport_h
 ```
 
-- Entities are filtered by `CameraPose.dim`; only entities whose projected anchor lies inside the viewport and in front of the near plane are considered.
-- The speech bubble anchor is near the top of the bee's bounding box, for example `pos.y + (bb_max.y - bb_min.y) * 0.9`.
-- Occlusion uses `WorldRead.raycast_shapes(...)` from the camera to the anchor to suppress bubbles blocked by terrain. This is a gameplay approximation because 2D HUD draws are not depth-tested against the world.
+- Entities are filtered by `CameraPose.dim`, depth in front of the near plane, and configured `radius`.
+- The speech bubble anchor is `last_world_y + 0.75` blocks above the bee's feet position.
+- Occlusion uses `WorldRead.raycast(...)` along the normalized camera-to-anchor vector to suppress bubbles blocked by terrain. This is a gameplay approximation because 2D HUD draws are not depth-tested against the world.
 
 ## Configuration
 
@@ -247,7 +249,7 @@ marrow inspect build/release/beeings-marrow-0.1.0+26.4.1.clot
 ```
 
 - `marrow check marrow` validates the package DAG, manifest schema, capability set, and hooks against the `26.4.1` target, and warns about hooks that are not wired on that target.
-- `marrow test marrow` stages the SDK closure in an isolated temporary workspace, uses a private temporary `--db`, and runs the in-memory `marrow.SimHost` tests. `BEEINGS_REPO_ROOT` lets the engine tests read `src/main/resources/beeings/models/*.gguf`, `src/test/resources/golden/*.tsv`, and the icon from the repository. The suite covers F16/Q8_0 math, synthetic GGUF parsing, 20/20 golden parity on both bundled models, prefix-cache and incremental step equivalence, sampler behavior, reply parsing, config default/clamping/JSON/`Save` roundtrips, mind event classification and directives, action lexicon parsing, prompts and stub replies, spatial grid, scheduler cooldowns/queue/rate/mood spread/bubble budgets.
+- `marrow test marrow` stages the SDK closure in an isolated temporary workspace, uses a private temporary `--db`, and runs the in-memory `marrow.SimHost` tests. `BEEINGS_REPO_ROOT` lets the engine tests read `src/main/resources/beeings/models/*.gguf` and `src/test/resources/golden/*.tsv` from the repository. The suite covers F16/Q8_0 math, synthetic GGUF parsing, 20/20 golden parity on both bundled models, prefix-cache and incremental step equivalence, sampler behavior, reply parsing, config default/clamping/JSON/`Save` roundtrips, mind event classification and directives, action lexicon parsing, prompts and stub replies, spatial grid, scheduler cooldowns/queue/rate/mood spread/bubble budgets, and full `SimHost` end-to-end hook/UI/networking/steering tests.
 - `./tools/build-marrow.sh` runs the release build and `.clot` fusion pipeline, staging the bundled model assets and icon, and writes `build/release/beeings-marrow-0.1.0+26.4.1.clot`. The `.clot` is a single immutable, BLAKE3-256-verified 16-slot Clot image (`CLOTIMG1` header with `MMET` metadata, compiled native mod payload, manifests, and `SECT_ASSET_VFS` assets).
 - `marrow inspect ...` maps the `.clot`, verifies its digest, and prints metadata (`mc`, `marrow_version`, `bmod_abi`, `sdk_schema_hash`), sections (including `ASSET_VFS`), and mods. Add `--json` for machine-readable output.
 
@@ -261,8 +263,8 @@ marrow dev beeings --game-dir /path/to/minecraft-26.4.1-game-dir
 
 ### Assets and `.clot` Packaging Notes
 
-- Every file under `marrow/assets/<namespace>/...` is packed into `SECT_ASSET_VFS` as raw bytes (no extension whitelist), preserving the `assets/<namespace>/...` path. `marrow/assets/beeings/icon.png` becomes `assets/beeings/icon.png` and is also served to Minecraft's resource manager; it is about 146 KiB, well under the 4 MiB lazy UI sprite limit.
-- The two BeeLLM models are staged under `assets/beeings/` and read with `marrow.Assets.read_asset`. The v0.3.6 single-asset reply cap is 16,777,204 bytes; the bundled models are 1,216,872 bytes (1.16 MiB) and 12,779,360 bytes (12.19 MiB).
+- Every file under `marrow/assets/<namespace>/...` is packed into `SECT_ASSET_VFS` as raw bytes (no extension whitelist), preserving the `assets/<namespace>/...` path. `marrow/assets/beeings/icon.png` becomes `assets/beeings/icon.png` and is also served to Minecraft's resource manager; it is 146,267 bytes (~142.8 KiB), well under the 4 MiB lazy UI sprite limit.
+- The two BeeLLM models are staged under `assets/beeings/models/` and read with `marrow.Assets.read_asset`. The v0.3.6 single-asset reply cap is 16,777,204 bytes; the bundled models are 1,213,472 bytes (1.16 MiB) and 12,779,360 bytes (12.19 MiB).
 - `marrow.Assets.read_asset` has no offset/streaming variant in v0.3.6, so any model larger than 16,777,204 bytes cannot be fully loaded without a core SDK change.
 
 ## Installing on Minecraft 26.4.1 (PrismLauncher + Marrow)
@@ -311,7 +313,7 @@ Marrow v0.3.6 is a capability-split native SDK with an explicit surface. Some ho
 
 - `WorldRead.entity_get(...)` exposes `EntityInfo` with `type_hash`, `dim`, `flags`, `pos`, `vel`, bounding box, `yaw`, `pitch`, and `health`, plus item/uuid/name helpers. There is no entity NBT/component access and no per-entity tick callback or AI goal/task API for vanilla mobs.
 - Vanilla bee anger (`remainingAnger`), hive binding, nectar (`hasNectar`), flower memory, and sting cooldown are not exposed in v0.3.6.
-- **Port behavior:** A server tick loop queries nearby bees with `WorldRead.entity_query_box(...)` and `WorldRead.entity_get(...)` (matching the `minecraft:bee` type hash), computes steering, and applies it with `WorldWrite.entity_set_velocity(...)` every tick plus `WorldWrite.entity_set_pose(...)` for spin and facing updates. Combat reactions and sting outcomes use `.CombatDamage` (`Core.combat_info()`, `WorldWrite.set_damage_out(...)`, `Core.cancel_event()`). Vanilla anger is not modified, so unlike the mixin editions, damage and hive disturbances do not directly raise vanilla bee anger; they produce Beeings reactions, steering directives, and damage-policy effects through supported APIs.
+- **Port behavior:** A server tick loop queries nearby bees with `WorldRead.entity_query_box(...)` and `WorldRead.entity_get(...)` (matching the `minecraft:bee` type hash), computes steering, and applies it with `WorldWrite.entity_set_velocity(...)` every tick plus `WorldWrite.entity_set_pose(...)` for spin and facing updates. Combat hurt detection uses `.CombatDamage` (`marrow.current_combat_event()`), and sting actions apply damage via `WorldWrite.apply_damage(...)` (`minecraft:sting`) when permitted by the safety policy. Vanilla anger is not modified, so unlike the mixin editions, damage and hive disturbances do not directly raise vanilla bee anger; they produce Beeings reactions, steering directives, and damage-policy effects through supported APIs.
 
 ### 2. No Vanilla Block-Break or Block-Place Hooks
 
@@ -321,7 +323,7 @@ Marrow v0.3.6 is a capability-split native SDK with an explicit surface. Some ho
 ### 3. No SDK World-to-Screen Helper or Live `camera_state` FOV Query in v0.3.6
 
 - The v0.3.6 surface used by this port exposes `Gpu.camera_pose()` (`CameraPose { x, y, z, yaw, pitch, partial_tick, dim }`) and `Ui.viewport()`, but no projection/unprojection matrix helper and no `camera_state` FOV query.
-- **Port behavior:** Speech bubbles are rendered in 2D with `marrow.Ui` and projected with the manual pinhole formula shown above, using `camera_fov_deg` (default `70.0`, bounds `30.0` to `110.0`) as the vertical FOV fallback. The setting does not modify the game camera. 3D world-text rendering is not available in v0.3.6, and HUD overlays are not depth-tested; terrain occlusion is approximated with a camera-to-bee raycast via `WorldRead.raycast_shapes(...)`.
+- **Port behavior:** Speech bubbles are rendered in 2D with `marrow.Ui` and projected with the manual pinhole formula shown above, using `camera_fov_deg` (default `70.0`, bounds `30.0` to `110.0`) as the vertical FOV fallback. The setting does not modify the game camera. 3D world-text rendering is not available in v0.3.6, and HUD overlays are not depth-tested; terrain occlusion is approximated with a normalized camera-to-bee raycast via `WorldRead.raycast(...)`.
 
 ### 4. No Background Job Pool for Stateful Inference in v0.3.6
 

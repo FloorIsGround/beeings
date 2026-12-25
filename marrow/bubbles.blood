@@ -139,6 +139,7 @@ pub fn bubbles_add(mut bubbles: Vec<BeeBubble>, move b: BeeBubble, max_bubbles: 
         i += 1u64
     }
     let cap: u64 = if max_bubbles < 1u32 { 1u64 } else { max_bubbles.to_u64() }
+    let hard_cap: u64 = cap + 16u64
     if bubbles.len() >= cap {
         let victim: i64 = -1i64
         let oldest: u64 = std.u64.MAX
@@ -156,6 +157,24 @@ pub fn bubbles_add(mut bubbles: Vec<BeeBubble>, move b: BeeBubble, max_bubbles: 
         if victim < 0i64 {
             if !b.urgent {
                 return false
+            }
+            if bubbles.len() >= hard_cap {
+                let any_victim: u64 = 0u64
+                let any_oldest: u64 = bubbles[0u64].created_ns
+                let m: u64 = 1u64
+                while m < bubbles.len() {
+                    if bubbles[m].created_ns < any_oldest {
+                        any_oldest = bubbles[m].created_ns
+                        any_victim = m
+                    }
+                    m += 1u64
+                }
+                let _evicted: bool = try {
+                    let _old: BeeBubble = bubbles.remove(any_victim)?
+                    true
+                } catch {
+                    std.NotFound { .. } => false,
+                }
             }
         } else {
             let removed: bool = try {
@@ -420,8 +439,13 @@ pub fn bubbles_render(
         let dz: f64 = world_pos.z - cam.z
         let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
         if dist > 0.001f64 {
+            let inv_dist: f64 = 1.0f64 / dist
             let origin: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
-            let dir: marrow.Vec3d = marrow.Vec3d { x: dx, y: dy, z: dz }
+            let dir: marrow.Vec3d = marrow.Vec3d {
+                x: dx * inv_dist
+                y: dy * inv_dist
+                z: dz * inv_dist
+            }
             let hit_opt: Option<marrow.BlockHit> = marrow.WorldRead.raycast(
                 cam.dim,
                 origin,

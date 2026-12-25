@@ -49,6 +49,13 @@ priv struct ActiveGen {
     priv urgent: bool
 }
 
+/// Per-dimension weather edge state so multi-dimension servers do not retrigger Rain/Night.
+@derive(Copy, Eq)
+priv struct DimWeatherState {
+    priv was_rain: bool
+    priv was_night: bool
+}
+
 /// Resident Beeings state shared by server and client hooks.
 priv struct BeeingsState {
     priv cfg: BeeingsConfig
@@ -60,10 +67,7 @@ priv struct BeeingsState {
     priv block_cursor: u64
     priv tracked_blocks: Map<BlockCoordKey, u32>
     priv announced_players: Vec<u32>
-    priv weather_checked: bool
-    priv weather_dim: i32
-    priv weather_was_rain: bool
-    priv weather_was_night: bool
+    priv weather_by_dim: Map<i32, DimWeatherState>
     priv client_ticks: u64
     priv client_hello_sent: bool
     priv client_authoritative: bool
@@ -84,10 +88,7 @@ priv fn beeings_state_new() -> BeeingsState {
         block_cursor: 0u64
         tracked_blocks: Map.new<BlockCoordKey, u32>()
         announced_players: Vec.new<u32>()
-        weather_checked: false
-        weather_dim: 0i32
-        weather_was_rain: false
-        weather_was_night: false
+        weather_by_dim: Map.new<i32, DimWeatherState>()
         client_ticks: 0u64
         client_hello_sent: false
         client_authoritative: false
@@ -571,39 +572,61 @@ priv fn enqueue_near_position(
     let _n: u32 = enqueue_from_candidates(mut st, kind, dim, cands.view_of(), now_tick, actor_id, subject)
 }
 
+priv fn block_name_is_fresh_hive(name: str) -> bool {
+    if !block_name_is_hive(name) {
+        return false
+    }
+    let lower: str = std.text.ascii_lower_str(name)
+    !lower.contains("honey_level=") || lower.contains("honey_level=0")
+}
+
 priv fn handle_block_change(mut st: BeeingsState, ch: marrow.BlockChange, now_tick: u64) needs { marrow.Core, marrow.WorldRead } {
     let key: BlockCoordKey = BlockCoordKey { dim: ch.dim, x: ch.x, y: ch.y, z: ch.z }
-    let prev: u32 = st.tracked_blocks.lookup(key) ?? 0u32
+    let prev_opt: Option<u32> = st.tracked_blocks.lookup(key)
     let next: u32 = ch.state
-    st.tracked_blocks.insert(key, next)
-    if prev == next {
-        return
+    if st.tracked_blocks.len() >= 2048u64 {
+        st.tracked_blocks.clear()
     }
-    let prev_name: str = if prev != 0u32 { lib_block_name(prev) } else { "" }
+    st.tracked_blocks.insert(key, next)
     let next_name: str = if next != 0u32 { lib_block_name(next) } else { "" }
     let center: marrow.Vec3d = marrow.Vec3d {
         x: ch.x.to_f64() + 0.5f64
         y: ch.y.to_f64() + 0.5f64
         z: ch.z.to_f64() + 0.5f64
     }
-    let prev_hive: bool = !prev_name.is_empty() && block_name_is_hive(prev_name)
     let next_hive: bool = !next_name.is_empty() && block_name_is_hive(next_name)
-    let prev_flower: bool = !prev_name.is_empty() && block_name_is_flower(prev_name)
     let next_flower: bool = !next_name.is_empty() && block_name_is_flower(next_name)
-    if next_hive && !prev_hive {
-        enqueue_near_position(mut st, .HivePlaced, ch.dim, center, now_tick, 0u64, "beehive")
-        return
-    }
-    if prev_hive && block_name_is_air(next_name) && !next_hive {
-        enqueue_near_position(mut st, .HiveBroken, ch.dim, center, now_tick, 0u64, "")
-        return
-    }
-    if next_flower && !prev_flower {
-        enqueue_near_position(mut st, .FlowerPlanted, ch.dim, center, now_tick, 0u64, "flower")
-        return
-    }
-    if prev_flower && block_name_is_air(next_name) && !next_flower {
-        enqueue_near_position(mut st, .FlowerBroken, ch.dim, center, now_tick, 0u64, "flower")
+    match prev_opt {
+        .None => {
+            if block_name_is_fresh_hive(next_name) {
+                enqueue_near_position(mut st, .HivePlaced, ch.dim, center, now_tick, 0u64, "beehive")
+            } else if next_flower {
+                enqueue_near_position(mut st, .FlowerPlanted, ch.dim, center, now_tick, 0u64, "flower")
+            }
+        },
+        .Some(prev) => {
+            if prev == next {
+                return
+            }
+            let prev_name: str = if prev != 0u32 { lib_block_name(prev) } else { "" }
+            let prev_hive: bool = !prev_name.is_empty() && block_name_is_hive(prev_name)
+            let prev_flower: bool = !prev_name.is_empty() && block_name_is_flower(prev_name)
+            if next_hive && !prev_hive {
+                enqueue_near_position(mut st, .HivePlaced, ch.dim, center, now_tick, 0u64, "beehive")
+                return
+            }
+            if prev_hive && block_name_is_air(next_name) && !next_hive {
+                enqueue_near_position(mut st, .HiveBroken, ch.dim, center, now_tick, 0u64, "")
+                return
+            }
+            if next_flower && !prev_flower {
+                enqueue_near_position(mut st, .FlowerPlanted, ch.dim, center, now_tick, 0u64, "flower")
+                return
+            }
+            if prev_flower && block_name_is_air(next_name) && !next_flower {
+                enqueue_near_position(mut st, .FlowerBroken, ch.dim, center, now_tick, 0u64, "flower")
+            }
+        },
     }
 }
 
@@ -978,6 +1001,9 @@ priv fn finalize_client_bubble(
         1u64
     }
     let next: u64 = now_tick + cooldown_ticks
+    if st.client_next_allowed.len() >= 1024u64 {
+        st.client_next_allowed.clear()
+    }
     st.client_next_allowed.insert(bee_bits, next)
 }
 
@@ -1110,8 +1136,9 @@ priv fn client_try_start(mut st: BeeingsState, now_tick: u64, now_ns: u64) needs
     }
 }
 
-/// `.Init` hook: claims resident state, loads config and bundled model, and applies client file overrides.
-pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.Files } {
+/// `.Init` hook: claims resident state and loads shared config and bundled model.
+/// Client-only JSON overrides (`marrow.Files`) are applied in `.ClientTick` so dedicated servers stay side-safe.
+pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Assets } {
     let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
     let .Some(lease) = opt else { return }
     let marrow.StateLease { handle, value } = move lease
@@ -1119,16 +1146,14 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.Files }
     defer state_release_live(handle, move live)
     live.cfg = config_load_marrow()
     live.client_files_checked = false
-    if has_files_service() {
-        maybe_apply_files_config(mut live)
-    }
+    live.announced_players.clear()
     live.engine_model_loaded = ""
     engine_sync(mut live)
     marrow.Core.log(marrow.LogLevel.Info, "beeings initialized")
 }
 
-/// `.ConfigReload` hook: reloads config from `marrow.Save` (and client JSON override when available).
-pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.Files } {
+/// `.ConfigReload` hook: reloads config from `marrow.Save` and schedules client JSON recheck and re-announce.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets } {
     let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
     let .Some(lease) = opt else { return }
     let marrow.StateLease { handle, value } = move lease
@@ -1137,9 +1162,7 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets, marro
     let old_kind: str = beeings_model_kind(live.cfg.model)
     live.cfg = config_load_marrow()
     live.client_files_checked = false
-    if has_files_service() {
-        maybe_apply_files_config(mut live)
-    }
+    live.announced_players.clear()
     let new_kind: str = beeings_model_kind(live.cfg.model)
     if new_kind != old_kind || live.engine_model_loaded != new_kind {
         live.engine_model_loaded = ""
@@ -1154,7 +1177,7 @@ pub fn on_shutdown() needs { marrow.Core } {
     marrow.Core.log(marrow.LogLevel.Info, "beeings shutdown")
 }
 
-/// `.WorldLoad` hook: resets world-scoped scheduler, directives, and block tracking state.
+/// `.WorldLoad` hook: resets world-scoped server and client state cleanly.
 pub fn on_world_load() needs { marrow.Core, marrow.WorldRead } {
     let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
     let .Some(lease) = opt else { return }
@@ -1169,21 +1192,25 @@ pub fn on_world_load() needs { marrow.Core, marrow.WorldRead } {
     let batches: u32 = 0u32
     while draining && batches < 64u32 {
         let buf: [marrow.BlockChange; 64] = [marrow.block_change_empty(); 64]
-        let n: u32 = marrow.WorldRead.block_changes(live.block_cursor, mut buf)
-        if n == 0u32 {
+        let n_raw: u32 = marrow.WorldRead.block_changes(live.block_cursor, mut buf)
+        let n: u64 = if n_raw.to_u64() > 64u64 { 64u64 } else { n_raw.to_u64() }
+        if n == 0u64 {
             draining = false
         } else {
-            let last: marrow.BlockChange = buf[n.to_u64() - 1u64]
+            let last: marrow.BlockChange = buf[n - 1u64]
             live.block_cursor = last.seq
             batches += 1u32
         }
     }
     live.tracked_blocks.clear()
     live.announced_players.clear()
-    live.weather_checked = false
-    live.weather_dim = 0i32
-    live.weather_was_rain = false
-    live.weather_was_night = false
+    live.weather_by_dim.clear()
+    live.bubbles.clear()
+    live.client_job = .None
+    live.client_authoritative = false
+    live.client_hello_sent = false
+    live.client_ticks = 0u64
+    live.client_next_allowed.clear()
 }
 
 /// `.CombatDamage` hook: enqueues urgent hurt reactions for damaged bees and nearby bees.
@@ -1225,7 +1252,12 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.Data } 
     let ev: marrow.BlockEvent = marrow.current_block_event()
     let raw_ev: marrow.EventContext = marrow.Core.event_context()
     let item_hash: u64 = raw_ev.item_hash
-    let block_name: str = lib_block_name(ev.block_state_id)
+    let state_id: u32 = if ev.block_state_id != 0u32 {
+        ev.block_state_id
+    } else {
+        marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+    }
+    let block_name: str = lib_block_name(state_id)
     let bottle_hash: u64 = prim.id_hash_full("minecraft:glass_bottle")
     let shears_hash: u64 = prim.id_hash_full("minecraft:shears")
     let harvest_item: bool = item_hash == bottle_hash
@@ -1233,12 +1265,12 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.Data } 
         || ((item_hash == 0u64)
             && (player_holds_hash(ev.player_id, bottle_hash) || player_holds_hash(ev.player_id, shears_hash)))
     let lower_name: str = std.text.ascii_lower_str(block_name)
-    let is_honey_hive: bool = (lower_name.contains("bee_nest") || lower_name.contains("beehive"))
-        && lower_name.contains("honey_level=5")
+    let is_hive: bool = lower_name.contains("bee_nest") || lower_name.contains("beehive")
+    let is_honey_hive: bool = is_hive && lower_name.contains("honey_level=5")
     let is_flower: bool = block_name_is_flower(block_name)
         || is_known_flower_hash(item_hash)
         || ((item_hash == 0u64) && player_holds_flower(ev.player_id))
-    if !is_honey_hive && !is_flower {
+    if !is_hive && !is_flower {
         return
     }
     let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
@@ -1246,6 +1278,15 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.Data } 
     let marrow.StateLease { handle, value } = move lease
     let live: BeeingsState = move value
     defer state_release_live(handle, move live)
+    if state_id != 0u32 {
+        if live.tracked_blocks.len() >= 2048u64 {
+            live.tracked_blocks.clear()
+        }
+        live.tracked_blocks.insert(
+            BlockCoordKey { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z },
+            state_id,
+        )
+    }
     if !live.cfg.enabled {
         return
     }
@@ -1290,8 +1331,35 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Assets, marrow.WorldRead, ma
     let marrow.StateLease { handle, value } = move lease
     let live: BeeingsState = move value
     defer state_release_live(handle, move live)
+    let players: [u32; 32] = [0u32; 32]
+    let pcount_raw: u32 = marrow.WorldRead.player_list(mut players)
+    let pcount: u64 = if pcount_raw.to_u64() > 32u64 { 32u64 } else { pcount_raw.to_u64() }
+    let kept_ann: Vec<u32> = Vec.new<u32>()
+    let ai: u64 = 0u64
+    while ai < live.announced_players.len() {
+        let pid: u32 = live.announced_players[ai]
+        if vec_u32_contains(players[0u64..pcount], pid) {
+            kept_ann.push(pid)
+        }
+        ai += 1u64
+    }
+    let _old_ann: Vec<u32> = std.mem.replace<Vec<u32>>(mut live.announced_players, move kept_ann)
+    let pi0: u64 = 0u64
+    while pi0 < pcount {
+        let pid: u32 = players[pi0]
+        if !vec_u32_contains(live.announced_players.view_of(), pid) {
+            let pkt: AnnouncePacket = AnnouncePacket {
+                protocol_version: PROTOCOL_VERSION
+                enabled: live.cfg.enabled
+            }
+            let _sent: bool = send_announce_to_player(pid, pkt)
+            live.announced_players.push(pid)
+        }
+        pi0 += 1u64
+    }
     if !live.cfg.enabled {
         directives_clear(mut live.directives)
+        live.server_job = .None
         return
     }
     let wanted: str = beeings_model_kind(live.cfg.model)
@@ -1304,12 +1372,13 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Assets, marrow.WorldRead, ma
     let draining: bool = true
     while draining && processed < BLOCK_CHANGES_PER_TICK {
         let buf: [marrow.BlockChange; 64] = [marrow.block_change_empty(); 64]
-        let n: u32 = marrow.WorldRead.block_changes(live.block_cursor, mut buf)
-        if n == 0u32 {
+        let n_raw: u32 = marrow.WorldRead.block_changes(live.block_cursor, mut buf)
+        let n: u64 = if n_raw.to_u64() > 64u64 { 64u64 } else { n_raw.to_u64() }
+        if n == 0u64 {
             draining = false
         } else {
             let i: u64 = 0u64
-            while i < n.to_u64() && processed < BLOCK_CHANGES_PER_TICK {
+            while i < n && processed < BLOCK_CHANGES_PER_TICK {
                 let ch: marrow.BlockChange = buf[i]
                 live.block_cursor = ch.seq
                 handle_block_change(mut live, ch, now_tick)
@@ -1318,48 +1387,21 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Assets, marrow.WorldRead, ma
             }
         }
     }
-    let players: [u32; 32] = [0u32; 32]
-    let pcount: u32 = marrow.WorldRead.player_list(mut players)
-    let kept_ann: Vec<u32> = Vec.new<u32>()
-    let ai: u64 = 0u64
-    while ai < live.announced_players.len() {
-        let pid: u32 = live.announced_players[ai]
-        if vec_u32_contains(players[0u64..pcount.to_u64()], pid) {
-            kept_ann.push(pid)
-        }
-        ai += 1u64
-    }
-    let _old_ann: Vec<u32> = std.mem.replace<Vec<u32>>(mut live.announced_players, move kept_ann)
-    let pi0: u64 = 0u64
-    while pi0 < pcount.to_u64() {
-        let pid: u32 = players[pi0]
-        if !vec_u32_contains(live.announced_players.view_of(), pid) {
-            let pkt: AnnouncePacket = AnnouncePacket {
-                protocol_version: PROTOCOL_VERSION
-                enabled: true
-            }
-            let _sent: bool = send_announce_to_player(pid, pkt)
-            live.announced_players.push(pid)
-        }
-        pi0 += 1u64
-    }
     let pi: u64 = 0u64
-    while pi < pcount.to_u64() {
+    while pi < pcount {
         let pid: u32 = players[pi]
         let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
         let pdim: i32 = marrow.WorldRead.player_dim(pid)
         let bees: Vec<BeeCandidate> = collect_bees_in_box(pdim, ppos, live.cfg.player_range)
         if marrow.WorldRead.world_info(pdim) is .Some(winfo) {
-            if live.weather_dim != pdim {
-                live.weather_dim = pdim
-                live.weather_was_rain = false
-                live.weather_was_night = false
-            }
-            live.weather_checked = true
             let raining: bool = winfo.rain > 0.2f32
             let dt: i64 = normalize_day_time(winfo.day_time)
             let night: bool = dt >= 13000i64 && dt < 23000i64
-            if raining && !live.weather_was_rain {
+            let prev_w: DimWeatherState = match live.weather_by_dim.lookup(pdim) {
+                .Some(w) => w,
+                .None => DimWeatherState { was_rain: false, was_night: false },
+            }
+            if raining && !prev_w.was_rain {
                 let _n: u32 = enqueue_from_candidates(
                     mut live,
                     .Rain,
@@ -1370,7 +1412,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Assets, marrow.WorldRead, ma
                     "",
                 )
             }
-            if night && !live.weather_was_night {
+            if night && !prev_w.was_night {
                 let _n: u32 = enqueue_from_candidates(
                     mut live,
                     .Night,
@@ -1381,8 +1423,13 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Assets, marrow.WorldRead, ma
                     "",
                 )
             }
-            live.weather_was_rain = raining
-            live.weather_was_night = night
+            if live.weather_by_dim.len() >= 64u64 {
+                live.weather_by_dim.clear()
+            }
+            live.weather_by_dim.insert(
+                pdim,
+                DimWeatherState { was_rain: raining, was_night: night },
+            )
         }
         let held_flower: bool = player_holds_flower(pid)
         let actor_eid: ai.EntityId = if held_flower {
@@ -1501,9 +1548,11 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
             continue
         }
         let packet: AnnouncePacket = item.1
-        if announce_protocol_ok(packet) {
-            live.client_authoritative = true
-            live.client_job = .None
+        if packet.protocol_version == PROTOCOL_VERSION {
+            live.client_authoritative = packet.enabled
+            if packet.enabled {
+                live.client_job = .None
+            }
         }
         ann_count += 1u32
     }

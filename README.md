@@ -14,7 +14,7 @@ Available for **Fabric**, **NeoForge**, and **Forge** across **Minecraft 1.21.4,
 
 ## Supported Versions & Loaders
 
-Every release ships 12 pre-built JARs covering all Fabric, NeoForge, and Forge versions, plus one native Marrow `.clot` package for Minecraft `26.4.1`:
+Every release ships 12 pre-built JARs covering all Fabric, NeoForge, and Forge versions, and this repository also builds a native Marrow `.clot` package (`beeings-marrow-<ver>+26.4.1.clot`) for Minecraft `26.4.1` via [`./tools/build-marrow.sh`](tools/build-marrow.sh):
 
 | Minecraft | Fabric | NeoForge | Forge | Marrow | Java |
 | --- | --- | --- | --- | --- | --- |
@@ -31,7 +31,7 @@ Every release ships 12 pre-built JARs covering all Fabric, NeoForge, and Forge v
 
 ## Installation
 
-Download the JAR matching your Minecraft version and mod loader, or `beeings-marrow-<ver>+26.4.1.clot` for Marrow, from [GitHub Releases](https://github.com/FloorIsGround/beeings/releases) or [Modrinth](https://modrinth.com/mod/beeings). For Fabric, NeoForge, and Forge, drop the JAR into your `mods/` folder. For Marrow, attach the `.clot` with [`marrow install --prism`](docs/marrow.md#installing-on-minecraft-2641-prismlauncher--marrow).
+Download the JAR matching your Minecraft version and mod loader from [GitHub Releases](https://github.com/FloorIsGround/beeings/releases) or [Modrinth](https://modrinth.com/mod/beeings) and drop it into your `mods/` folder. For Marrow (`26.4.1`), build `build/release/beeings-marrow-<ver>+26.4.1.clot` with [`./tools/build-marrow.sh`](tools/build-marrow.sh) (or grab a `.clot` build when published) and attach it with [`marrow install --prism`](docs/marrow.md#installing-on-minecraft-2641-prismlauncher--marrow).
 
 ### Singleplayer
 Install Beeings (plus Fabric API if you use Fabric) in your client `mods/` folder. The integrated server generates replies, updates bee moods, and drives bee behaviors automatically.

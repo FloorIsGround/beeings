@@ -878,6 +878,7 @@ priv fn cache_store(mut eng: BeeEngine, move entry: KvEntry) {
         let j: u64 = 1u64
         while j < eng.cache.entries.len() {
             if eng.cache.entries[j].last_use < min_use {
+                min_use = eng.cache.entries[j].last_use
                 victim = j
             }
             j += 1u64

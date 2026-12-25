@@ -347,12 +347,14 @@ pub fn directives_tick(
     let tick: u64 = marrow.Core.tick()
     let bee_hash: u64 = prim.id_hash_full("minecraft:bee")
     let sting_hash: u64 = prim.id_hash_full("minecraft:sting")
-    let pending: u64 = list.len()
-    let visited: u64 = 0u64
-    while visited < pending {
-        visited += 1u64
+    let incoming: Vec<BeeDirectiveState> = std.mem.replace<Vec<BeeDirectiveState>>(
+        mut list,
+        Vec.new<BeeDirectiveState>(),
+    )
+    let kept: Vec<BeeDirectiveState> = Vec.new<BeeDirectiveState>()
+    while incoming.len() > 0u64 {
         let pop_opt: Option<BeeDirectiveState> = try {
-            .Some(list.pop()?)
+            .Some(incoming.pop()?)
         } catch {
             std.NotFound { .. } => break,
         }
@@ -570,8 +572,17 @@ pub fn directives_tick(
         }
         d_mut.remaining_ticks -= 1u32
         if d_mut.remaining_ticks > 0u32 {
-            list.push(move d_mut)
+            kept.push(move d_mut)
         }
+    }
+    while kept.len() > 0u64 {
+        let k_opt: Option<BeeDirectiveState> = try {
+            .Some(kept.pop()?)
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let .Some(item) = k_opt else { break }
+        list.push(move item)
     }
 }
 

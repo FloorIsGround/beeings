@@ -295,6 +295,9 @@ pub fn scheduler_record_reaction(
         std.u64.saturating_add(now_tick, cooldown_ticks),
         jitter1,
     )
+    if sched.next_allowed.len() >= 2048u64 {
+        sched.next_allowed.clear()
+    }
     sched.next_allowed.insert(bee_id, next_allowed)
     let ambient_candidate: u64 = std.u64.saturating_add(
         std.u64.saturating_add(now_tick, ambient_ticks),
@@ -305,6 +308,9 @@ pub fn scheduler_record_reaction(
         existing_ambient
     } else {
         ambient_candidate
+    }
+    if sched.next_ambient.len() >= 2048u64 {
+        sched.next_ambient.clear()
     }
     sched.next_ambient.insert(bee_id, next_ambient)
 }

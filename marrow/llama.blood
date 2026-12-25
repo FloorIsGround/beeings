@@ -72,13 +72,13 @@ pub fn llama_model_from_gguf(mut g: Gguf) -> Result<LlamaModel, str> {
     let n_layers = layers_i.to_u64()
     let n_heads = heads_i.to_u64()
     let n_kv_heads = g.get_int("llama.attention.head_count_kv", heads_i).to_u64()
-    if n_kv_heads == 0u64 {
+    if n_kv_heads == 0u64 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0u64 {
         return .Err("invalid head_count_kv")
     }
     let head_dim = g.get_int("llama.attention.key_length", (dim / n_heads).to_i64()).to_u64()
     let hidden_dim = hidden_i.to_u64()
     let rope_dim = g.get_int("llama.rope.dimension_count", head_dim.to_i64()).to_u64()
-    if head_dim == 0u64 || rope_dim == 0u64 || rope_dim > head_dim {
+    if head_dim == 0u64 || head_dim * n_heads != dim || rope_dim == 0u64 || rope_dim > head_dim {
         return .Err("invalid llama head/rope dimensions")
     }
     let eps = g.get_float("llama.attention.layer_norm_rms_epsilon", 1e-5f32)
