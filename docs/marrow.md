@@ -1,6 +1,6 @@
 # Beeings for Marrow (Blood / `.clot`)
 
-Beeings ships a native **Marrow** port for **Minecraft 26.4.1**, written in **Blood 0.0.22** against the **Marrow v0.3.8** SDK. The port lives in [`marrow/`](../marrow) and is packaged as one immutable, BLAKE3-verified `.clot` image: `build/release/beeings-marrow-0.1.0+26.4.1.clot`.
+Beeings ships a native **Marrow** port for **Minecraft 26.4.1**, written in **Blood 0.0.22** against the **Marrow v0.3.9** SDK. The port lives in [`marrow/`](../marrow) and is packaged as one immutable, BLAKE3-verified `.clot` image: `build/release/beeings-marrow-0.1.0+26.4.1.clot`.
 
 It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge editions. Bees have moods and react to damage, hive and flower placement or breaks, honey harvests (smoked or unsmoked), offered flowers, nearby creatures and bees, rain, night, and idle moments with mood-tinted speech bubbles rendered natively with Minecraft's live font. The bundled BeeLLM models run off-thread in pure Blood via Marrow background jobs, with no external server, API keys, or separate model downloads.
 
@@ -9,7 +9,7 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 | Item | Value |
 | --- | --- |
 | Target Minecraft | `26.4.1` |
-| Marrow SDK | `v0.3.8` (`sdk: "^0.3.8"`) |
+| Marrow SDK | `v0.3.9` (`sdk: "^0.3.9"`) |
 | Blood language | `0.0.22` |
 | Runtime | JDK 25 (Marrow FFM host) |
 | Mod id / namespace | `beeings` |
@@ -27,7 +27,7 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 | Path | Role |
 | --- | --- |
 | [`marrow/package.blood`](../marrow/package.blood) | Blood package descriptor with `caps: []` (zero OS/FFI in mod code) and `unloaded: ["marrow.blood"]` |
-| [`marrow/marrow.blood`](../marrow/marrow.blood) | Declarative Marrow `Mod { ... }` manifest (`sdk: "^0.3.8"`, `has_jobs: true`, explicit capabilities and hooks) |
+| [`marrow/marrow.blood`](../marrow/marrow.blood) | Declarative Marrow `Mod { ... }` manifest (`sdk: "^0.3.9"`, `has_jobs: true`, explicit capabilities and hooks) |
 | [`marrow/lib.blood`](../marrow/lib.blood) | Mod entrypoint, domain-scoped `ServerState`/`ClientState`, stateful `on_job` inference worker, hooks, and config |
 | [`marrow/net.blood`](../marrow/net.blood) | Wire codecs and `marrow.Net` channel helpers for `beeings:announce`, `beeings:bubble`, `beeings:spin`, and `beeings:hello` |
 | [`marrow/reactions.blood`](../marrow/reactions.blood) | Per-bee reaction tracking, player sweeps, flower/creature/weather/social observation, anger filtering, and job dispatch |
@@ -76,7 +76,7 @@ Package {
 - `test_caps: [.Fs, .Env]` is used only by the `blood test` harness so the golden-parity and `SimHost` tests can read repository models and golden TSV files.
 - `unloaded: ["marrow.blood"]` excludes the declarative manifest from Blood compilation.
 
-Runtime privileges are separate, explicit engine capabilities declared in `marrow/marrow.blood`: a standalone `.Both` mod for `mc: ["26.4.1"]` with `sdk: "^0.3.8"`, `has_jobs: true`, `deps: []`, and `caps: [.Assets, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]`.
+Runtime privileges are separate, explicit engine capabilities declared in `marrow/marrow.blood`: a standalone `.Both` mod for `mc: ["26.4.1"]` with `sdk: "^0.3.9"`, `has_jobs: true`, `deps: []`, and `caps: [.Assets, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]`.
 
 | Capability | Service | Use in Beeings |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ Runtime privileges are separate, explicit engine capabilities declared in `marro
 | `.WorldWrite` | `marrow.WorldWrite` | Native vanilla mob navigation (`entity_move_to`, `entity_stop_navigation`, `entity_look_at`), vanilla anger (`entity_set_anger`), and gentle flee velocity nudges |
 | `.Files` | `marrow.Files` | Read client-side legacy `config/beeings/beeings.json` compatibility file |
 
-State is split cleanly by Marrow v0.3.8 domain handles (`marrow.state_claim_server<ServerState>` in `STATE_DOMAIN_SERVER` vs `marrow.state_claim_client<ClientState>` in `STATE_DOMAIN_CLIENT`), so singleplayer integrated server ticks and client render/tick hooks never contend on a shared state lock.
+State is split cleanly by Marrow v0.3.9 domain handles (`marrow.state_claim_server<ServerState>` in `STATE_DOMAIN_SERVER` vs `marrow.state_claim_client<ClientState>` in `STATE_DOMAIN_CLIENT`), so singleplayer integrated server ticks and client render/tick hooks never contend on a shared state lock.
 
 ### Pure-Blood Inference Engine and Off-Thread `on_job` Worker
 
@@ -106,7 +106,7 @@ The inference stack is implemented entirely in Blood with no JVM classes or exte
 
 #### Stateful Background Worker (`has_jobs: true`)
 
-On Marrow v0.3.8, LLM inference runs completely off-thread in `on_job(kind, input)`:
+On Marrow v0.3.9, LLM inference runs completely off-thread in `on_job(kind, input)`:
 
 - Server ticks submit prompts via `Core.job_submit` with `JOB_FLAG_SERIAL | JOB_FLAG_CANCEL_ON_WORLD` and poll completions via `Core.job_poll` + `Core.job_take`.
 - Inside `on_job`, `WorkerEngineState` is persisted across jobs via `marrow.job_state_claim<WorkerEngineState>`, keeping the loaded GGUF weights and LRU KV prefix cache hot in worker memory.
@@ -121,7 +121,7 @@ On Marrow v0.3.8, LLM inference runs completely off-thread in `on_job(kind, inpu
 - **Event kinds:** `Hurt`, `HiveBroken`, `HivePlaced`, `HoneyTaken`, `HoneyTakenSmoked`, `FlowerOffered`, `FlowerPlanted`, `FlowerBroken`, `CreatureArrived`, `BeeCrowd`, `BeeMeeting`, `Rain`, `Night`, and `Idle`.
 - **Direct vanilla event hooks:**
   - `.CombatDamage` reads `marrow.current_combat_event()` for urgent `Hurt` reactions.
-  - `.BlockPlace` and `.BlockBreak` fire directly for vanilla blocks in Marrow v0.3.8 with exact player attribution, detecting hive placements/breaks and flower planting/breaking with zero block-polling.
+  - `.BlockPlace` and `.BlockBreak` fire directly for vanilla blocks in Marrow v0.3.9 with exact player attribution, detecting hive placements/breaks and flower planting/breaking with zero block-polling.
   - `.BlockInteract` uses `WorldRead.beehive_info(dim, x, y, z)` (`honey_level >= 5` and `is_sedated`), falling back to `WorldRead.block_state_prop` + lit-campfire check below the hive, paired with `marrow.stack_is` / item hashes for `minecraft:glass_bottle` and `minecraft:shears`.
   - Held flowers use `WorldRead.player_selected_slot` + `WorldRead.player_slot_get` with vanilla flower hashes and `marrow.stack_has_tag` (`minecraft:flowers`, `minecraft:small_flowers`, `beeings:flowers`).
   - Direct non-ambient reactions (`FlowerOffered`) supersede pending equal-priority ambient remarks (`BeeMeeting`) so bees immediately notice an offered flower.
@@ -183,7 +183,7 @@ For compatibility with the Java editions, the client also reads a legacy `<gameD
 ### Prerequisites
 
 - **Blood 0.0.22** available as `blood` on `PATH` (with Clang 16+ or `BLOOD_CC` wrapper).
-- **Marrow v0.3.8** CLI and SDK (`marrow` on `PATH`, or `MARROW_BIN` / `MARROW_SDK`).
+- **Marrow v0.3.9** CLI and SDK (`marrow` on `PATH`, or `MARROW_BIN` / `MARROW_SDK`).
 - **JDK 25** for running Minecraft 26.4.1 with Marrow.
 
 ### Check, Test, Package, and Live Headless E2E
@@ -215,7 +215,7 @@ marrow dev beeings --game-dir /path/to/minecraft-26.4.1-game-dir
 
 ## Installing on Minecraft 26.4.1 (PrismLauncher + Marrow)
 
-Marrow runs on unmodified vanilla Minecraft 26.4.1 with JDK 25 and does not use Fabric, NeoForge, Forge, or Mixin. Always keep `marrow-agent-core.jar`, `marrow-bridge-core.jar`, `libmarrow.so`, and the fused `.clot` from the same Marrow release (`v0.3.8`).
+Marrow runs on unmodified vanilla Minecraft 26.4.1 with JDK 25 and does not use Fabric, NeoForge, Forge, or Mixin. Always keep `marrow-agent-core.jar`, `marrow-bridge-core.jar`, `libmarrow.so`, and the fused `.clot` from the same Marrow release (`v0.3.9`).
 
 ### Client (PrismLauncher)
 
@@ -238,9 +238,9 @@ java -Xss8m --enable-native-access=ALL-UNNAMED \
 
 Use `-Dmarrow.dll=marrow.dll` on Windows or `-Dmarrow.dll=libmarrow.dylib` on macOS, and add `-Dmarrow.gamedir=<dir>` if the server game directory differs from the working directory.
 
-## Remaining Marrow v0.3.8 Notes
+## Remaining Marrow v0.3.9 Notes
 
-All six upstream primitives tracked in [MarrowMC/marrow#592](https://github.com/MarrowMC/marrow/issues/592) shipped in Marrow v0.3.8 and are active in Beeings:
+All six upstream primitives tracked in [MarrowMC/marrow#592](https://github.com/MarrowMC/marrow/issues/592) shipped in Marrow v0.3.8 and are active in Beeings (with v0.3.9 fixing the dedicated-server `Tags not bound` startup crash and flushing mod saves on signal shutdown):
 
 1. `Gpu.world_text_draw_outlined` (live Minecraft `Font`, 8-way outline & plate styles, `AUTO_LIGHT` + `MIN_LIGHT`, zero bundled fonts)
 2. `Gpu.entity_pose_offset(POSE_PART_ROOT)` (smooth client-side cosmetic bee spins)

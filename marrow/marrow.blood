@@ -2,7 +2,7 @@ Mod {
     id: "beeings"
     name: "Beeings"
     version: "0.1.0"
-    sdk: "^0.3.8"
+    sdk: "^0.3.9"
     side: .Both
     mc: ["26.4.1"]
     caps: [.Assets, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]

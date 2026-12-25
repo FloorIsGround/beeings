@@ -1,6 +1,6 @@
 namespace beeings
 
-// End-to-end SimHost tests for the Marrow v0.3.8 integration layer:
+// End-to-end SimHost tests for the Marrow v0.3.9 integration layer:
 // - Off-thread stateful `on_job` inference + `Assets.read_asset_range` + `marrow.job_state_claim`
 // - Domain-scoped `STATE_DOMAIN_SERVER` & `STATE_DOMAIN_CLIENT` state handles
 // - Native 3D outlined Minecraft-font bubbles (`Gpu.world_text_draw_outlined`) & `POSE_PART_ROOT` spins

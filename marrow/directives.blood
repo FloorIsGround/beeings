@@ -1,6 +1,6 @@
 namespace beeings
 
-// Bee steering directives powered by Marrow v0.3.8 native mob primitives:
+// Bee steering directives powered by Marrow v0.3.9 native mob primitives:
 // `WorldWrite.entity_move_to`, `entity_stop_navigation`, `entity_look_at`,
 // `entity_set_anger`, `WorldRead.bee_info`, and `marrow.player_entity`.
 

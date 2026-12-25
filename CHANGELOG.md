@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- **Native Blood/Marrow port (`marrow/`):** Marrow v0.3.8 and Blood 0.0.22 port for **Minecraft 26.4.1**, packaged as `beeings-marrow-0.1.0+26.4.1.clot` via `./tools/build-marrow.sh`.
+- **Native Blood/Marrow port (`marrow/`):** Marrow v0.3.9 and Blood 0.0.22 port for **Minecraft 26.4.1**, packaged as `beeings-marrow-0.1.0+26.4.1.clot` via `./tools/build-marrow.sh`.
 - **Zero-OS Blood package:** `marrow/package.blood` keeps `caps: []` (zero OS/FFI in mod code), with explicit Marrow engine capabilities `.Assets`, `.Net`, `.Render`, `.Save`, `.WorldRead`, `.WorldWrite`, and `.Files`, plus `has_jobs: true`, declared in `marrow/marrow.blood`.
 - **Pure-Blood off-thread inference engine:** GGUF v2/v3 loader, SentencePiece tokenizer, and Llama forward pass (`marrow/gguf.blood`, `tokenizer.blood`, `llama.blood`, `engine.blood`) with **20/20 golden parity** on both bundled `BeeLLM-2.0-1M-Mood.gguf` (1.16 MiB) and `BeeLLM-2.0-12M-Mood.gguf` (12.19 MiB), a bounded LRU KV prefix cache, and stateful off-thread `on_job` inference (`job_state_claim`, `Assets.read_asset_range`, `JobCtx.cancelled()`) with domain-scoped `ServerState`/`ClientState` handles so inference never stalls ticks or frames.
 - **Full Beeings behavior & direct vanilla hooks:** Mind, temperament, action lexicon and directive safety policy, per-bee cooldown and rate-budget scheduler, mood spreading, direct vanilla `.BlockPlace`/`.BlockBreak` hooks, `WorldRead.beehive_info` (`honey_level`, `is_sedated`), and native vanilla mob navigation (`entity_move_to`, `entity_look_at`, `entity_set_anger`, `bee_info`, `entity_anger`).

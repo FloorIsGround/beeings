@@ -27,7 +27,7 @@ Every release ships 12 pre-built JARs covering all Fabric, NeoForge, and Forge v
 - **Fabric**: requires [Fabric API](https://modrinth.com/mod/fabric-api) matching your Minecraft version.
 - **NeoForge**: standalone (no extra library mods required).
 - **Forge**: standalone (no extra library mods required).
-- **Marrow**: standalone native `.clot` for the Marrow v0.3.8 loader on Minecraft `26.4.1` (no Fabric/NeoForge/Forge or Mixin). See [`docs/marrow.md`](docs/marrow.md) for architecture, configuration, build steps, and live E2E verification.
+- **Marrow**: standalone native `.clot` for the Marrow v0.3.9 loader on Minecraft `26.4.1` (no Fabric/NeoForge/Forge or Mixin). See [`docs/marrow.md`](docs/marrow.md) for architecture, configuration, build steps, and live E2E verification.
 
 ## Installation
 
@@ -45,7 +45,7 @@ Install Beeings (plus Fabric API if you use Fabric) in your client `mods/` folde
 A client with Beeings installed can join any vanilla server (or a server where Beeings is disabled). When the server does not announce Beeings, the client automatically falls back to generating cosmetic speech bubbles locally around nearby bees.
 
 ### Marrow (Minecraft 26.4.1)
-The Marrow build is a `.Both` mod packaged as a single native `.clot`. Attach it to a vanilla Minecraft `26.4.1` PrismLauncher instance with `marrow install --prism <instance> --mc 26.4.1 --clot beeings-marrow-<ver>+26.4.1.clot` (requires Marrow v0.3.8 and JDK 25). Install it on the server for shared reactions, moods, and steering, and on clients that should render speech bubbles. Vanilla clients can still join a Beeings Marrow server, and Beeings clients on vanilla servers fall back to local cosmetic bubbles automatically. Marrow uses `config/beeings.bcfg` via `marrow.Save`, with optional client-side `config/beeings/beeings.json` compatibility via `marrow.Files`. See [`docs/marrow.md`](docs/marrow.md) for full client/server instructions, configuration, and architecture.
+The Marrow build is a `.Both` mod packaged as a single native `.clot`. Attach it to a vanilla Minecraft `26.4.1` PrismLauncher instance with `marrow install --prism <instance> --mc 26.4.1 --clot beeings-marrow-<ver>+26.4.1.clot` (requires Marrow v0.3.9 and JDK 25). Install it on the server for shared reactions, moods, and steering, and on clients that should render speech bubbles. Vanilla clients can still join a Beeings Marrow server, and Beeings clients on vanilla servers fall back to local cosmetic bubbles automatically. Marrow uses `config/beeings.bcfg` via `marrow.Save`, with optional client-side `config/beeings/beeings.json` compatibility via `marrow.Files`. See [`docs/marrow.md`](docs/marrow.md) for full client/server instructions, configuration, and architecture.
 
 ## What Bees React To
 
@@ -89,9 +89,9 @@ Run Gradle on a **Java 25 JDK** (required by Stonecutter and for `26.3` targets)
 - `./gradlew :1.21.11-fabric:runClientGameTest`: runs the Fabric in-game client test suite with deterministic replies and the real 12M model; screenshots land in `versions/1.21.11-fabric/build/verification/`.
 - `python3 tools/smoke.py <target>` (e.g. `1.21.11-forge`): starts a dev server + client, checks logs and server announcement, and captures screenshots under `build/smoke/`.
 
-### Marrow (Blood 0.0.22 / Marrow v0.3.8)
+### Marrow (Blood 0.0.22 / Marrow v0.3.9)
 
-The Marrow port lives in [`marrow/`](marrow) and targets Minecraft `26.4.1`. It requires **Blood 0.0.22**, the **Marrow v0.3.8** CLI/SDK, and **JDK 25**.
+The Marrow port lives in [`marrow/`](marrow) and targets Minecraft `26.4.1`. It requires **Blood 0.0.22**, the **Marrow v0.3.9** CLI/SDK, and **JDK 25**.
 
 - `marrow check marrow`: validates the Blood package DAG, manifest capabilities, and hook wiring against `26.4.1`.
 - `BEEINGS_REPO_ROOT="$PWD" marrow test marrow`: runs the pure-Blood `SimHost` unit tests and 20/20 golden-parity inference tests on both bundled models in an isolated temporary DB.

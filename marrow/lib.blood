@@ -1,6 +1,6 @@
 namespace beeings
 
-// Beeings Marrow v0.3.8 entrypoint:
+// Beeings Marrow v0.3.9 entrypoint:
 // - Domain-scoped state handles (`STATE_DOMAIN_SERVER` vs `STATE_DOMAIN_CLIENT`)
 // - Off-thread stateful GGUF LLM inference in `on_job` (`marrow.job_state_claim` + `Assets.read_asset_range`)
 // - Native 3D outlined Minecraft-font bubbles (`Gpu.world_text_draw_outlined`) & `POSE_PART_ROOT` spins
