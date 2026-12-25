@@ -1,0 +1,11 @@
+Mod {
+    id: "beeings"
+    name: "Beeings"
+    version: "0.1.0"
+    sdk: "^0.3.1"
+    side: .Both
+    mc: ["26.4.1"]
+    caps: [.Assets, .Hud, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]
+    hooks: [.Init]
+    deps: []
+}

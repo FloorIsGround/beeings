@@ -1,0 +1,6 @@
+namespace beeings
+
+/// Initial scaffold entrypoint; expanded in the Marrow integration slice.
+pub fn on_init() needs { marrow.Core } {
+    marrow.Core.log(marrow.LogLevel.Info, "beeings marrow scaffold init")
+}
