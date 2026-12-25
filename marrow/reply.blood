@@ -1,0 +1,297 @@
+namespace beeings
+
+/// Mood carried by a bee reply.
+@derive(Copy, Eq)
+pub enum Mood {
+    /// Default neutral mood.
+    Neutral
+    /// Happy mood.
+    Happy
+    /// Loving mood.
+    Loving
+    /// Playful mood.
+    Playful
+    /// Sleepy mood.
+    Sleepy
+    /// Curious mood.
+    Curious
+    /// Confused mood.
+    Confused
+    /// Scared mood.
+    Scared
+    /// Sad mood.
+    Sad
+    /// Angry mood.
+    Angry
+}
+
+/// Intensity level of a bee reply.
+@derive(Copy, Eq)
+pub enum Intensity {
+    /// Low intensity reply.
+    Low
+    /// Medium intensity reply.
+    Medium
+    /// High intensity reply.
+    High
+}
+
+/// Parsed bee reply with mood, intensity, sanitized text, and leading tag presence.
+pub struct BeeReply {
+    /// Parsed mood, defaulting to neutral without a valid tag.
+    pub mood: Mood
+    /// Parsed intensity, defaulting to low without a valid tag.
+    pub intensity: Intensity
+    /// Sanitized reply body without the leading tag.
+    pub text: str
+    /// True when a syntactically valid leading `[mood:intensity]` tag was parsed.
+    pub has_tag: bool
+}
+
+/// Maps a wire mood code to a mood enum value.
+pub fn mood_from_wire(code: u8) -> Mood {
+    if code == 1u8 {
+        Mood.Happy
+    } else if code == 2u8 {
+        Mood.Loving
+    } else if code == 3u8 {
+        Mood.Playful
+    } else if code == 4u8 {
+        Mood.Sleepy
+    } else if code == 5u8 {
+        Mood.Curious
+    } else if code == 6u8 {
+        Mood.Confused
+    } else if code == 7u8 {
+        Mood.Scared
+    } else if code == 8u8 {
+        Mood.Sad
+    } else if code == 9u8 {
+        Mood.Angry
+    } else {
+        Mood.Neutral
+    }
+}
+
+/// Maps a mood enum value to its stable wire code.
+pub fn mood_to_wire(m: Mood) -> u8 {
+    match m {
+        .Neutral => 0u8,
+        .Happy => 1u8,
+        .Loving => 2u8,
+        .Playful => 3u8,
+        .Sleepy => 4u8,
+        .Curious => 5u8,
+        .Confused => 6u8,
+        .Scared => 7u8,
+        .Sad => 8u8,
+        .Angry => 9u8,
+    }
+}
+
+/// Returns the lowercase mood name used in reply tags and prompts.
+pub fn mood_name(m: Mood) -> str {
+    match m {
+        .Neutral => "neutral",
+        .Happy => "happy",
+        .Loving => "loving",
+        .Playful => "playful",
+        .Sleepy => "sleepy",
+        .Curious => "curious",
+        .Confused => "confused",
+        .Scared => "scared",
+        .Sad => "sad",
+        .Angry => "angry",
+    }
+}
+
+/// Returns the primary RGB color for a mood (0xRRGGBB), matching the Java high-intensity bubble palette.
+pub fn mood_rgb(m: Mood) -> u32 {
+    match m {
+        .Happy => 0xFFDB73u32,
+        .Loving => 0xFF8FC7u32,
+        .Sleepy => 0xABB5FFu32,
+        .Curious => 0x8AE3C9u32,
+        .Confused => 0x8AE3C9u32,
+        .Scared => 0xD4A6FFu32,
+        .Sad => 0x8FCBFFu32,
+        .Angry => 0xFF8E80u32,
+        .Neutral => 0xFFFFFFu32,
+        .Playful => 0xFFFFFFu32,
+    }
+}
+
+/// Returns the mood RGB color with the supplied alpha byte (`0xRRGGBBAA` encoding as `(alpha << 24) | rgb`).
+pub fn mood_rgba(m: Mood, alpha: u8) -> u32 {
+    (alpha.to_u32() << 24u32) | mood_rgb(m)
+}
+
+/// Returns the darkened outline color (`30%` channel brightness) with the supplied alpha byte.
+pub fn mood_outline_rgba(m: Mood, alpha: u8) -> u32 {
+    let rgb: u32 = mood_rgb(m)
+    let r: u32 = ((rgb >> 16u32) & 0xFFu32) * 3u32 / 10u32
+    let g: u32 = ((rgb >> 8u32) & 0xFFu32) * 3u32 / 10u32
+    let b: u32 = (rgb & 0xFFu32) * 3u32 / 10u32
+    (alpha.to_u32() << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+/// Maps a wire intensity code to an intensity enum value.
+pub fn intensity_from_wire(code: u8) -> Intensity {
+    if code == 2u8 {
+        Intensity.High
+    } else if code == 1u8 {
+        Intensity.Medium
+    } else {
+        Intensity.Low
+    }
+}
+
+/// Maps an intensity enum value to its stable wire code.
+pub fn intensity_to_wire(i: Intensity) -> u8 {
+    match i {
+        .Low => 0u8,
+        .Medium => 1u8,
+        .High => 2u8,
+    }
+}
+
+/// Returns the lowercase intensity name.
+pub fn intensity_name(i: Intensity) -> str {
+    match i {
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+    }
+}
+
+priv fn mood_from_name(name: str) -> Mood {
+    if name == "happy" {
+        Mood.Happy
+    } else if name == "loving" {
+        Mood.Loving
+    } else if name == "playful" {
+        Mood.Playful
+    } else if name == "sleepy" {
+        Mood.Sleepy
+    } else if name == "curious" {
+        Mood.Curious
+    } else if name == "confused" {
+        Mood.Confused
+    } else if name == "scared" {
+        Mood.Scared
+    } else if name == "sad" {
+        Mood.Sad
+    } else if name == "angry" {
+        Mood.Angry
+    } else {
+        Mood.Neutral
+    }
+}
+
+priv fn is_space_or_control(cp: u32) -> bool {
+    if cp <= 32u32 {
+        return true
+    }
+    if cp >= 0x7Fu32 && cp <= 0x9Fu32 {
+        return true
+    }
+    cp == 0x00A0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+priv fn is_lower_ascii(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+/// Parses a raw model reply, collapses whitespace and control characters, strips a valid leading tag, and truncates text to 60 code points.
+pub fn reply_parse(raw: str) -> BeeReply {
+    let clean: str = ""
+    let pending_space: bool = false
+    for cp in raw.chars() {
+        if is_space_or_control(cp) {
+            if clean.len() > 0u64 {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                clean.push(" ")
+                pending_space = false
+            }
+            std.text.push_scalar(mut clean, cp)
+        }
+    }
+    let mood: Mood = Mood.Neutral
+    let intensity: Intensity = Intensity.Low
+    let has_tag: bool = false
+    let body_start: u64 = 0u64
+    let n: u64 = clean.len()
+    if n >= 4u64 && clean.byte(0u64) == '[' {
+        let j: u64 = 1u64
+        while j < n && is_lower_ascii(clean.byte(j)) {
+            j += 1u64
+        }
+        if j > 1u64 && j + 1u64 < n && clean.byte(j) == ':' {
+            let after_colon: u64 = j + 1u64
+            if after_colon + 4u64 <= n && std.text.matches_at(clean, after_colon, "low]") {
+                mood = mood_from_name(clean[1u64..j])
+                intensity = Intensity.Low
+                has_tag = true
+                body_start = after_colon + 4u64
+            } else if after_colon + 5u64 <= n
+                && std.text.matches_at(clean, after_colon, "high]")
+            {
+                mood = mood_from_name(clean[1u64..j])
+                intensity = Intensity.High
+                has_tag = true
+                body_start = after_colon + 5u64
+            }
+        }
+    }
+    let body: str = if has_tag {
+        clean[body_start..].trim()
+    } else {
+        clean
+    }
+    if std.text.char_count(body) > 60u64 {
+        let limit: u64 = 0u64
+        let count: u64 = 0u64
+        while count < 59u64 && limit < body.len() {
+            let d: std.text.Decoded = std.text.decode_char(body, limit)
+            limit += d.len
+            count += 1u64
+        }
+        let last_space: i64 = -1i64
+        let k: u64 = 0u64
+        while k <= limit && k < body.len() {
+            if body.byte(k) == 32u8 {
+                last_space = k.to_i64()
+            }
+            k += 1u64
+        }
+        let cut: u64 = if last_space > 0i64 {
+            last_space.to_u64()
+        } else {
+            limit
+        }
+        let truncated: str = body[0u64..cut].clone()
+        truncated.push("…")
+        return BeeReply { mood, intensity, text: truncated, has_tag }
+    }
+    BeeReply { mood, intensity, text: body, has_tag }
+}
+
+/// Builds a full leading reply tag prefill (for example `"[angry:high] "`).
+pub fn reply_prefill(mood: Mood, intensity: Intensity) -> str {
+    let out: str = "["
+    out.push(mood_name(mood))
+    out.push(":")
+    out.push(intensity_name(intensity))
+    out.push("] ")
+    out
+}
