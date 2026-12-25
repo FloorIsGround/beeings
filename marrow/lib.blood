@@ -1,6 +1,1581 @@
 namespace beeings
 
-/// Initial scaffold entrypoint; expanded in the Marrow integration slice.
-pub fn on_init() needs { marrow.Core } {
-    marrow.Core.log(marrow.LogLevel.Info, "beeings marrow scaffold init")
+/// Number of client ticks to wait for a server announce before starting local fallback.
+pub const CLIENT_FALLBACK_GRACE_TICKS: u64 = 60u64
+
+/// Per-tick inference wall-clock budget in nanoseconds (4 ms).
+pub const INFERENCE_BUDGET_NS: u64 = 4_000_000u64
+
+/// Maximum incremental engine steps per tick so inference always spans multiple ticks when needed.
+pub const INFERENCE_MAX_STEPS_PER_TICK: u32 = 4u32
+
+/// Capability bit for the client-only `marrow.Files` service on the host service mask.
+priv const SVC_BIT_FILES_MASK: u64 = 1u64 << 15u64
+
+/// Maximum bytes accepted from the client config override JSON file.
+priv const FILES_CONFIG_MAX_BYTES: u64 = 8192u64
+
+/// Maximum nearby bees considered per player sweep.
+priv const SWEEP_MAX_BEES: u64 = 8u64
+
+/// Maximum bees that receive one shared nearby event.
+priv const EVENT_MAX_BEES: u64 = 4u64
+
+/// Maximum block changes drained per server tick.
+priv const BLOCK_CHANGES_PER_TICK: u32 = 64u32
+
+/// Packed block coordinate key including dimension.
+@derive(Copy, Eq, Hash)
+priv struct BlockCoordKey {
+    priv dim: i32
+    priv x: i32
+    priv y: i32
+    priv z: i32
+}
+
+/// Nearby live bee candidate with its cached world position and squared distance.
+@derive(Copy)
+priv struct BeeCandidate {
+    priv id: ai.EntityId
+    priv pos: marrow.Vec3d
+    priv dist2: f64
+}
+
+/// One in-progress tick-sliced reply job.
+priv struct ActiveGen {
+    priv reaction: QueuedReaction
+    priv session: Option<GenSession>
+    priv started_tick: u64
+    priv urgent: bool
+}
+
+/// Resident Beeings state shared by server and client hooks.
+priv struct BeeingsState {
+    priv cfg: BeeingsConfig
+    priv engine: Option<BeeEngine>
+    priv engine_model_loaded: str
+    priv server_scheduler: BeeScheduler
+    priv directives: Vec<BeeDirectiveState>
+    priv server_job: Option<ActiveGen>
+    priv block_cursor: u64
+    priv tracked_blocks: Map<BlockCoordKey, u32>
+    priv announced_players: Vec<u32>
+    priv weather_checked: bool
+    priv weather_dim: i32
+    priv weather_was_rain: bool
+    priv weather_was_night: bool
+    priv client_ticks: u64
+    priv client_hello_sent: bool
+    priv client_authoritative: bool
+    priv client_files_checked: bool
+    priv bubbles: Vec<BeeBubble>
+    priv client_job: Option<ActiveGen>
+    priv client_next_allowed: Map<u64, u64>
+}
+
+priv fn beeings_state_new() -> BeeingsState {
+    BeeingsState {
+        cfg: config_default()
+        engine: .None
+        engine_model_loaded: ""
+        server_scheduler: scheduler_new()
+        directives: Vec.new<BeeDirectiveState>()
+        server_job: .None
+        block_cursor: 0u64
+        tracked_blocks: Map.new<BlockCoordKey, u32>()
+        announced_players: Vec.new<u32>()
+        weather_checked: false
+        weather_dim: 0i32
+        weather_was_rain: false
+        weather_was_night: false
+        client_ticks: 0u64
+        client_hello_sent: false
+        client_authoritative: false
+        client_files_checked: false
+        bubbles: Vec.new<BeeBubble>()
+        client_job: .None
+        client_next_allowed: Map.new<u64, u64>()
+    }
+}
+
+priv fn state_release_live(handle: u64, move live: BeeingsState) {
+    if handle != 0u64 {
+        marrow.state_release<BeeingsState>(marrow.StateLease {
+            handle: handle
+            value: move live
+        })
+    }
+}
+
+priv fn state_claim_or_skip() -> Option<marrow.StateLease<BeeingsState>> needs { marrow.Core } {
+    marrow.state_claim<BeeingsState>(beeings_state_new)
+}
+
+@overflow(wrap)
+priv fn lib_mix_u64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn lib_roll(seed: u64) -> f64 {
+    let h: u64 = lib_mix_u64(seed)
+    (h >> 11u64).to_f64() * (1.0f64 / 9007199254740992.0f64)
+}
+
+priv fn parse_bool_cfg(raw: str) -> bool {
+    if raw.len() == 0u64 {
+        return false
+    }
+    let t: str = raw.trim()
+    t == "1" || std.text.eq_ignore_ascii_case(t, "true") || std.text.eq_ignore_ascii_case(t, "on")
+        || std.text.eq_ignore_ascii_case(t, "yes")
+}
+
+priv fn has_files_service() -> bool needs { marrow.Core } {
+    (marrow.Core.host_caps_mask() & SVC_BIT_FILES_MASK) != 0u64
+}
+
+priv fn beeings_model_kind(model: str) -> str {
+    let lower: str = std.text.ascii_lower_str(model)
+    if lower == MODEL_1M {
+        MODEL_1M
+    } else if lower == MODEL_STUB {
+        MODEL_STUB
+    } else {
+        MODEL_12M
+    }
+}
+
+priv fn load_asset_bytes(path: str) -> Option<Vec<u8>> needs { marrow.Assets } {
+    let h: u64 = prim.id_hash_full(path)
+    if !marrow.Assets.asset_exists(h) {
+        return .None
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.Assets.read_asset(h, mut probe)
+    if total <= 0i64 || total > 67_108_864i64 {
+        return .None
+    }
+    let len: u64 = total.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let got: i64 = marrow.Assets.read_asset(h, mut buf.view_of_mut())
+    if got != total {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn engine_sync(mut st: BeeingsState) needs { marrow.Core, marrow.Assets } {
+    let wanted: str = beeings_model_kind(st.cfg.model)
+    if st.engine_model_loaded == wanted {
+        return
+    }
+    st.engine = .None
+    st.server_job = .None
+    st.client_job = .None
+    if wanted == MODEL_STUB {
+        st.engine_model_loaded = MODEL_STUB.clone()
+        marrow.Core.log(marrow.LogLevel.Info, "beeings using stub brain")
+        return
+    }
+    let raw_opt: Option<Vec<u8>> = if wanted == MODEL_1M {
+        load_asset_bytes("assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf")
+    } else {
+        match load_asset_bytes("assets/beeings/models/BeeLLM-2.0-12M-Mood.gguf") {
+            .Some(raw) => .Some(move raw),
+            .None => load_asset_bytes("assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf"),
+        }
+    }
+    match raw_opt {
+        .Some(raw) => {
+            match bee_engine_load_bytes(raw.view_of()) {
+                .Ok(eng) => {
+                    st.engine = .Some(move eng)
+                    st.engine_model_loaded = wanted.clone()
+                    marrow.Core.log(marrow.LogLevel.Info, "beeings loaded model ${wanted}")
+                },
+                .Err(msg) => {
+                    st.engine_model_loaded = wanted.clone()
+                    marrow.Core.log(marrow.LogLevel.Warn, "beeings model load failed: ${msg}; using stub brain")
+                },
+            }
+        },
+        .None => {
+            st.engine_model_loaded = wanted.clone()
+            marrow.Core.log(marrow.LogLevel.Warn, "beeings bundled model missing; using stub brain")
+        },
+    }
+}
+
+priv fn maybe_apply_files_config(mut st: BeeingsState) needs { marrow.Core, marrow.Files, marrow.Save } {
+    if st.client_files_checked {
+        return
+    }
+    st.client_files_checked = true
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n: i64 = marrow.Files.read("beeings.json", mut buf)
+    if n <= 0i64 || n.to_u64() > FILES_CONFIG_MAX_BYTES {
+        return
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return }
+    let ov: BeeingsConfig = config_from_json(text)
+    let old_kind: str = beeings_model_kind(st.cfg.model)
+    let new_kind: str = beeings_model_kind(ov.model)
+    st.cfg = ov
+    config_save_marrow(st.cfg.clone())
+    if old_kind != new_kind {
+        st.engine_model_loaded = ""
+        st.engine = .None
+        st.server_job = .None
+        st.client_job = .None
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "beeings applied config override from beeings.json")
+}
+
+priv fn lib_entity_null() -> ai.EntityId {
+    ai.EntityId { bits: 0u64 }
+}
+
+priv fn lib_block_name(state: u32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(state, mut buf)
+    if n <= 0i64 {
+        return ""
+    }
+    let take_raw: u64 = n.to_u64()
+    let take: u64 = if take_raw <= 256u64 { take_raw } else { 256u64 }
+    try {
+        std.text.from_utf8_slice(buf[0u64..take])?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn is_known_flower_hash(h: u64) -> bool {
+    let names: [str; 22] = [
+        "minecraft:dandelion",
+        "minecraft:poppy",
+        "minecraft:blue_orchid",
+        "minecraft:allium",
+        "minecraft:azure_bluet",
+        "minecraft:red_tulip",
+        "minecraft:orange_tulip",
+        "minecraft:white_tulip",
+        "minecraft:pink_tulip",
+        "minecraft:oxeye_daisy",
+        "minecraft:cornflower",
+        "minecraft:lily_of_the_valley",
+        "minecraft:wither_rose",
+        "minecraft:sunflower",
+        "minecraft:lilac",
+        "minecraft:rose_bush",
+        "minecraft:peony",
+        "minecraft:torchflower",
+        "minecraft:wildflowers",
+        "minecraft:pink_petals",
+        "minecraft:spore_blossom",
+        "minecraft:cactus_flower",
+    ]
+    let i: u64 = 0u64
+    while i < 22u64 {
+        if prim.id_hash_full(names[i]) == h {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn stack_is_flower(handle: marrow.StackHandle) -> bool needs { marrow.Data } {
+    if handle.amount <= 0i64 || handle.key.bits == 0u64 {
+        return false
+    }
+    let tags: [u64; 4] = [
+        prim.id_hash_full("minecraft:flowers"),
+        prim.id_hash_full("minecraft:small_flowers"),
+        prim.id_hash_full("minecraft:tall_flowers"),
+        prim.id_hash_full("beeings:flowers"),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if marrow.Data.tag_has(tags[i], handle.key) {
+            return true
+        }
+        i += 1u64
+    }
+    let id: u32 = resource.key_id(handle.key)
+    if marrow.Data.canonical_hash(1u8, id) is .Some(h) {
+        if is_known_flower_hash(h) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn player_holds_flower(player_id: u32) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let sel: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    let main_stack: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, sel.to_u16())
+    if stack_is_flower(main_stack) {
+        return true
+    }
+    let off_stack: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, 40u16)
+    stack_is_flower(off_stack)
+}
+
+priv fn player_holds_hash(player_id: u32, wanted_hash: u64) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let sel: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    let stacks: [marrow.StackHandle; 2] = [
+        marrow.WorldRead.player_slot_get(player_id, sel.to_u16()),
+        marrow.WorldRead.player_slot_get(player_id, 40u16),
+    ]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let sh: marrow.StackHandle = stacks[i]
+        if sh.amount > 0i64 && sh.key.bits != 0u64 {
+            let id: u32 = resource.key_id(sh.key)
+            if marrow.Data.canonical_hash(1u8, id) is .Some(h) {
+                if h == wanted_hash {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_player_entity(player_id: u32, dim: i32, pos: marrow.Vec3d) -> ai.EntityId needs { marrow.WorldRead } {
+    let ids: [ai.EntityId; 16] = [lib_entity_null(); 16]
+    let min_p: marrow.Vec3d = marrow.Vec3d { x: pos.x - 1.0f64, y: pos.y - 1.0f64, z: pos.z - 1.0f64 }
+    let max_p: marrow.Vec3d = marrow.Vec3d { x: pos.x + 1.0f64, y: pos.y + 2.5f64, z: pos.z + 1.0f64 }
+    let n: u32 = marrow.WorldRead.entity_query_box(dim, min_p, max_p, mut ids)
+    let bee_hash: u64 = prim.id_hash_full("minecraft:bee")
+    let player_hash: u64 = prim.id_hash_full("minecraft:player")
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 16u64 {
+        let eid: ai.EntityId = ids[i]
+        if eid.bits != 0u64 {
+            if marrow.WorldRead.entity_get(eid) is .Some(info) {
+                if info.type_hash != bee_hash && info.health > 0.0f32 {
+                    if info.type_hash == player_hash
+                        || (info.type_hash == 0u64
+                            && std.f64.abs(info.pos.x - pos.x) < 0.75f64
+                            && std.f64.abs(info.pos.z - pos.z) < 0.75f64)
+                    {
+                        return eid
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    lib_entity_null()
+}
+
+priv fn actor_name_for(actor_bits: u64, dim: i32, pos: marrow.Vec3d) -> str needs { marrow.WorldRead } {
+    if actor_bits == 0u64 {
+        return ""
+    }
+    let eid: ai.EntityId = ai.EntityId { bits: actor_bits }
+    if marrow.WorldRead.entity_get(eid) is .Some(info) {
+        if info.type_hash == prim.id_hash_full("minecraft:player") {
+            return "player"
+        }
+    }
+    "creature"
+}
+
+priv fn collect_bees_in_box(dim: i32, center: marrow.Vec3d, radius: f64) -> Vec<BeeCandidate> needs { marrow.WorldRead } {
+    let out: Vec<BeeCandidate> = Vec.new<BeeCandidate>()
+    if !std.f64.is_finite(radius) || radius <= 0.0f64 {
+        return out
+    }
+    let min_p: marrow.Vec3d = marrow.Vec3d {
+        x: center.x - radius
+        y: center.y - radius
+        z: center.z - radius
+    }
+    let max_p: marrow.Vec3d = marrow.Vec3d {
+        x: center.x + radius
+        y: center.y + radius
+        z: center.z + radius
+    }
+    let ids: [ai.EntityId; 64] = [lib_entity_null(); 64]
+    let n: u32 = marrow.WorldRead.entity_query_box(dim, min_p, max_p, mut ids)
+    let bee_hash: u64 = prim.id_hash_full("minecraft:bee")
+    let limit: u64 = if n.to_u64() < 64u64 { n.to_u64() } else { 64u64 }
+    let r2: f64 = radius * radius
+    let i: u64 = 0u64
+    while i < limit {
+        let eid: ai.EntityId = ids[i]
+        if eid.bits != 0u64 {
+            if marrow.WorldRead.entity_get(eid) is .Some(info) {
+                if info.type_hash == bee_hash && info.health > 0.0f32 {
+                    let dx: f64 = info.pos.x - center.x
+                    let dy: f64 = info.pos.y - center.y
+                    let dz: f64 = info.pos.z - center.z
+                    let d2: f64 = dx * dx + dy * dy + dz * dz
+                    if d2 <= r2 {
+                        out.push(BeeCandidate { id: eid, pos: info.pos, dist2: d2 })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn vec_u32_contains(xs: [u32], v: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn position_is_player(dim: i32, pos: marrow.Vec3d) -> bool needs { marrow.WorldRead } {
+    let players: [u32; 32] = [0u32; 32]
+    let n: u32 = marrow.WorldRead.player_list(mut players)
+    let lim: u64 = if n.to_u64() < 32u64 { n.to_u64() } else { 32u64 }
+    let i: u64 = 0u64
+    while i < lim {
+        let pid: u32 = players[i]
+        if marrow.WorldRead.player_dim(pid) == dim {
+            let p: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+            let dx: f64 = p.x - pos.x
+            let dy: f64 = p.y - pos.y
+            let dz: f64 = p.z - pos.z
+            if dx * dx + dy * dy + dz * dz < 1.0f64 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bubble_exists_for(bubbles: Vec<BeeBubble>, bee_bits: u64) -> bool {
+    let i: u64 = 0u64
+    while i < bubbles.len() {
+        if bubbles[i].bee_id.bits == bee_bits {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn beeings_enqueue(
+    mut st: BeeingsState,
+    kind: BeeEventKind,
+    bee_id: u64,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    actor_id: u64,
+    subject: str,
+    now_tick: u64,
+) -> bool needs { marrow.Core } {
+    if !st.cfg.enabled {
+        return false
+    }
+    let ambient: bool = !event_is_urgent(kind) && !event_is_soft(kind)
+    if !scheduler_can_react(st.server_scheduler, bee_id, now_tick, ambient) {
+        return false
+    }
+    let seed: u64 = lib_mix_u64(bee_id ^ (now_tick << 1u64) ^ ((dim.to_i64().to_u64()) << 7u64))
+    let roll: f64 = lib_roll(seed)
+    let roll2: f64 = lib_roll(seed ^ 0x5A5A5A5A5A5A5A5Au64)
+    let spread_opt: Option<Mood> = if ambient {
+        scheduler_sample_spread_mood(st.server_scheduler, dim, x, y, z, now_tick, st.cfg.clone(), roll2)
+    } else {
+        .None
+    }
+    let decision: MindDecision = mind_decide(kind, bee_id, subject, spread_opt, st.cfg.temperament, roll)
+    let urgent_flag: bool = decision.urgent || event_is_urgent(kind)
+    let req: QueuedReaction = QueuedReaction {
+        bee_id
+        dim
+        x
+        y
+        z
+        actor_id
+        kind
+        prompt: decision.prompt
+        prefill: decision.prefill
+        urgent: urgent_flag
+        enqueued_tick: now_tick
+    }
+    let ok: bool = scheduler_enqueue(mut st.server_scheduler, move req, st.cfg.clone())
+    if !ok {
+        return false
+    }
+    scheduler_record_reaction(mut st.server_scheduler, bee_id, now_tick, ambient, st.cfg.clone(), seed)
+    true
+}
+
+priv fn enqueue_from_candidates(
+    mut st: BeeingsState,
+    kind: BeeEventKind,
+    dim: i32,
+    cands: [BeeCandidate],
+    now_tick: u64,
+    actor_id: u64,
+    subject: str,
+) -> u32 needs { marrow.Core } {
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < cands.len() && count < EVENT_MAX_BEES {
+        let c: BeeCandidate = cands[i]
+        if beeings_enqueue(
+            mut st,
+            kind,
+            c.id.bits,
+            dim,
+            c.pos.x,
+            c.pos.y,
+            c.pos.z,
+            actor_id,
+            subject,
+            now_tick,
+        ) {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn enqueue_near_position(
+    mut st: BeeingsState,
+    kind: BeeEventKind,
+    dim: i32,
+    center: marrow.Vec3d,
+    now_tick: u64,
+    actor_id: u64,
+    subject: str,
+) needs { marrow.Core, marrow.WorldRead } {
+    let cands: Vec<BeeCandidate> = collect_bees_in_box(dim, center, st.cfg.radius)
+    let _n: u32 = enqueue_from_candidates(mut st, kind, dim, cands.view_of(), now_tick, actor_id, subject)
+}
+
+priv fn handle_block_change(mut st: BeeingsState, ch: marrow.BlockChange, now_tick: u64) needs { marrow.Core, marrow.WorldRead } {
+    let key: BlockCoordKey = BlockCoordKey { dim: ch.dim, x: ch.x, y: ch.y, z: ch.z }
+    let prev: u32 = st.tracked_blocks.lookup(key) ?? 0u32
+    let next: u32 = ch.state
+    st.tracked_blocks.insert(key, next)
+    if prev == next {
+        return
+    }
+    let prev_name: str = if prev != 0u32 { lib_block_name(prev) } else { "" }
+    let next_name: str = if next != 0u32 { lib_block_name(next) } else { "" }
+    let center: marrow.Vec3d = marrow.Vec3d {
+        x: ch.x.to_f64() + 0.5f64
+        y: ch.y.to_f64() + 0.5f64
+        z: ch.z.to_f64() + 0.5f64
+    }
+    let prev_hive: bool = !prev_name.is_empty() && block_name_is_hive(prev_name)
+    let next_hive: bool = !next_name.is_empty() && block_name_is_hive(next_name)
+    let prev_flower: bool = !prev_name.is_empty() && block_name_is_flower(prev_name)
+    let next_flower: bool = !next_name.is_empty() && block_name_is_flower(next_name)
+    if next_hive && !prev_hive {
+        enqueue_near_position(mut st, .HivePlaced, ch.dim, center, now_tick, 0u64, "beehive")
+        return
+    }
+    if prev_hive && block_name_is_air(next_name) && !next_hive {
+        enqueue_near_position(mut st, .HiveBroken, ch.dim, center, now_tick, 0u64, "")
+        return
+    }
+    if next_flower && !prev_flower {
+        enqueue_near_position(mut st, .FlowerPlanted, ch.dim, center, now_tick, 0u64, "flower")
+        return
+    }
+    if prev_flower && block_name_is_air(next_name) && !next_flower {
+        enqueue_near_position(mut st, .FlowerBroken, ch.dim, center, now_tick, 0u64, "flower")
+    }
+}
+
+priv fn normalize_day_time(raw: i64) -> i64 {
+    let t: i64 = raw % 24000i64
+    if t < 0i64 {
+        t + 24000i64
+    } else {
+        t
+    }
+}
+
+priv fn social_observe_bee(mut st: BeeingsState, cand: BeeCandidate, dim: i32, now_tick: u64) needs { marrow.Core, marrow.WorldRead } {
+    let now_ok: bool = scheduler_can_react(st.server_scheduler, cand.id.bits, now_tick, true)
+    if !now_ok {
+        return
+    }
+    let r: f64 = 6.0f64
+    let min_p: marrow.Vec3d = marrow.Vec3d { x: cand.pos.x - r, y: cand.pos.y - r, z: cand.pos.z - r }
+    let max_p: marrow.Vec3d = marrow.Vec3d { x: cand.pos.x + r, y: cand.pos.y + r, z: cand.pos.z + r }
+    let ids: [ai.EntityId; 32] = [lib_entity_null(); 32]
+    let n: u32 = marrow.WorldRead.entity_query_box(dim, min_p, max_p, mut ids)
+    let bee_hash: u64 = prim.id_hash_full("minecraft:bee")
+    let neighbour_count: u32 = 0u32
+    let neighbour_bits: u64 = 0u64
+    let creature_bits: u64 = 0u64
+    let lim: u64 = if n.to_u64() < 32u64 { n.to_u64() } else { 32u64 }
+    let i: u64 = 0u64
+    while i < lim {
+        let eid: ai.EntityId = ids[i]
+        if eid.bits != cand.id.bits && eid.bits != 0u64 {
+            if marrow.WorldRead.entity_get(eid) is .Some(info) {
+                if info.health > 0.0f32 {
+                    let dx: f64 = info.pos.x - cand.pos.x
+                    let dy: f64 = info.pos.y - cand.pos.y
+                    let dz: f64 = info.pos.z - cand.pos.z
+                    let d2: f64 = dx * dx + dy * dy + dz * dz
+                    if info.type_hash == bee_hash {
+                        if d2 <= 16.0f64 {
+                            neighbour_count += 1u32
+                            if neighbour_bits == 0u64 && d2 <= 4.0f64 {
+                                neighbour_bits = eid.bits
+                            }
+                        }
+                    } else if creature_bits == 0u64 && d2 <= 36.0f64
+                        && info.type_hash != prim.id_hash_full("minecraft:player")
+                        && !position_is_player(dim, info.pos)
+                    {
+                        creature_bits = eid.bits
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if creature_bits != 0u64 {
+        let name: str = actor_name_for(creature_bits, dim, cand.pos)
+        if beeings_enqueue(
+            mut st,
+            .CreatureArrived,
+            cand.id.bits,
+            dim,
+            cand.pos.x,
+            cand.pos.y,
+            cand.pos.z,
+            creature_bits,
+            name,
+            now_tick,
+        ) {
+            return
+        }
+    }
+    if neighbour_count >= 4u32 {
+        if beeings_enqueue(
+            mut st,
+            .BeeCrowd,
+            cand.id.bits,
+            dim,
+            cand.pos.x,
+            cand.pos.y,
+            cand.pos.z,
+            0u64,
+            "",
+            now_tick,
+        ) {
+            return
+        }
+    }
+    if neighbour_count >= 1u32 && neighbour_bits != 0u64 {
+        if beeings_enqueue(
+            mut st,
+            .BeeMeeting,
+            cand.id.bits,
+            dim,
+            cand.pos.x,
+            cand.pos.y,
+            cand.pos.z,
+            neighbour_bits,
+            "bee",
+            now_tick,
+        ) {
+            return
+        }
+    }
+    let roll: f64 = lib_roll(cand.id.bits ^ now_tick ^ 0xD1CEu64)
+    if roll < 0.05f64 {
+        let _ok: bool = beeings_enqueue(
+            mut st,
+            .Idle,
+            cand.id.bits,
+            dim,
+            cand.pos.x,
+            cand.pos.y,
+            cand.pos.z,
+            0u64,
+            "",
+            now_tick,
+        )
+    }
+}
+
+priv fn gen_options_for(seed: u64) -> GenOptions {
+    GenOptions {
+        max_tokens: 32u32
+        temperature: 0.8f32
+        top_k: 40u32
+        top_p: 0.95f32
+        repeat_penalty: 1.0f32
+        seed: seed
+    }
+}
+
+priv fn lib_mood_from_name(name: str) -> Option<Mood> {
+    if name == "happy" { .Some(Mood.Happy) }
+    else if name == "loving" { .Some(Mood.Loving) }
+    else if name == "playful" { .Some(Mood.Playful) }
+    else if name == "sleepy" { .Some(Mood.Sleepy) }
+    else if name == "curious" { .Some(Mood.Curious) }
+    else if name == "confused" { .Some(Mood.Confused) }
+    else if name == "scared" { .Some(Mood.Scared) }
+    else if name == "sad" { .Some(Mood.Sad) }
+    else if name == "angry" { .Some(Mood.Angry) }
+    else if name == "neutral" { .Some(Mood.Neutral) }
+    else { .None }
+}
+
+priv fn forced_mood_from_prefill(prefill: str) -> Option<Mood> {
+    if prefill.len() < 3u64 || prefill.byte(0u64) != '[' {
+        return .None
+    }
+    let n: u64 = prefill.len()
+    let scan: u64 = 1u64
+    while scan < n && prefill.byte(scan) != ':' {
+        scan += 1u64
+    }
+    if scan <= 1u64 || scan >= n {
+        return .None
+    }
+    lib_mood_from_name(prefill[1u64..scan])
+}
+
+priv fn duration_ms_from_cfg(cfg: BeeingsConfig) -> u32 {
+    let raw: f64 = cfg.bubble_duration_seconds * 1000.0f64
+    if !std.f64.is_finite(raw) || raw <= 0.0f64 {
+        return 4000u32
+    }
+    let wrapped: f64 = raw + 0.5f64
+    if wrapped >= 4_000_000_000.0f64 {
+        4_000_000_000u32
+    } else {
+        wrapped.floor().to_u32()
+    }
+}
+
+priv fn finalize_reaction(
+    mut st: BeeingsState,
+    req: QueuedReaction,
+    raw: str,
+    now_tick: u64,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let reply: BeeReply = reply_parse(raw)
+    let forced_opt: Option<Mood> = forced_mood_from_prefill(req.prefill)
+    if forced_opt is .Some(forced) {
+        if reply.mood != forced {
+            reply.mood = forced
+        }
+    }
+    let spec: BeeDirectiveSpec = mind_resolve_directive(req.kind, reply, st.cfg.behaviours)
+    let urgent: bool = req.urgent || event_is_urgent(req.kind)
+    if !reply.text.is_empty() || spec.action != ActionKind.None {
+        let packet: BubblePacket = BubblePacket {
+            bee_entity_bits: req.bee_id
+            mood_code: mood_to_wire(reply.mood)
+            intensity_code: intensity_to_wire(reply.intensity)
+            duration_ms: duration_ms_from_cfg(st.cfg.clone())
+            urgent
+            text: reply.text.clone()
+        }
+        let cx: i32 = std.f64.floor(req.x / 16.0f64).to_i32()
+        let cz: i32 = std.f64.floor(req.z / 16.0f64).to_i32()
+        let _sent: bool = send_bubble_tracking(req.dim, cx, cz, packet)
+    }
+    if spec.action != ActionKind.None && st.cfg.behaviours {
+        let actor_entity: ai.EntityId = ai.EntityId { bits: req.actor_id }
+        let spawn_pos: marrow.Vec3d = marrow.Vec3d { x: req.x, y: req.y, z: req.z }
+        let actor_pos_opt: Option<marrow.Vec3d> = if req.actor_id != 0u64 {
+            match marrow.WorldRead.entity_get(actor_entity) {
+                .Some(a) => .Some(a.pos),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let fallback_pos: marrow.Vec3d = match actor_pos_opt {
+            .Some(p) => p,
+            .None => spawn_pos,
+        }
+        let d_opt: Option<BeeDirectiveState> = directive_state_new(
+            ai.EntityId { bits: req.bee_id },
+            req.dim,
+            move spec,
+            actor_entity,
+            spawn_pos,
+            fallback_pos,
+        )
+        if d_opt is .Some(d) {
+            directives_replace(mut st.directives, move d)
+        }
+    }
+    scheduler_record_mood(
+        mut st.server_scheduler,
+        req.dim,
+        req.x,
+        req.y,
+        req.z,
+        reply.mood,
+        now_tick,
+    )
+}
+
+priv fn beeings_advance_session(mut eng: BeeEngine, mut sess: GenSession) -> GenStep needs { marrow.Core } {
+    let start_ns: u64 = marrow.Core.wall_time_ns()
+    let steps: u32 = 0u32
+    let looping: bool = true
+    while looping && steps < INFERENCE_MAX_STEPS_PER_TICK {
+        let step: GenStep = bee_engine_step(mut eng, mut sess, 1u32)
+        steps += 1u32
+        match step {
+            .Finished { text } => {
+                return .Finished { text }
+            },
+            .InProgress { generated_tokens: _ } => {
+                let now_ns: u64 = marrow.Core.wall_time_ns()
+                if now_ns > start_ns && now_ns - start_ns >= INFERENCE_BUDGET_NS {
+                    looping = false
+                }
+            },
+        }
+    }
+    .InProgress { generated_tokens: sess.generated_tokens }
+}
+
+priv fn server_try_start(mut st: BeeingsState, now_tick: u64) needs { marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if st.server_job is .Some(_) {
+        return
+    }
+    let popped_opt: Option<QueuedReaction> = scheduler_pop_ready(
+        mut st.server_scheduler,
+        now_tick,
+        st.cfg.clone(),
+    )
+    let .Some(req) = popped_opt else { return }
+    let seed: u64 = lib_mix_u64(req.bee_id ^ (now_tick << 3u64) ^ req.actor_id)
+    if st.engine is .None {
+        let raw: str = stub_brain_respond(req.prompt, req.prefill, seed)
+        finalize_reaction(mut st, req, raw, now_tick)
+        return
+    }
+    let eng_opt: Option<BeeEngine> = std.mem.replace<Option<BeeEngine>>(mut st.engine, .None)
+    let .Some(eng) = eng_opt else { return }
+    let opts: GenOptions = gen_options_for(seed)
+    let sess: GenSession = bee_engine_start_reply(eng, req.prompt, req.prefill, opts)
+    st.engine = .Some(move eng)
+    let urgent: bool = req.urgent
+    st.server_job = .Some(ActiveGen {
+        reaction: move req
+        session: .Some(move sess)
+        started_tick: now_tick
+        urgent: urgent
+    })
+}
+
+priv fn server_pump(mut st: BeeingsState, now_tick: u64) needs { marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    server_try_start(mut st, now_tick)
+    let job_opt: Option<ActiveGen> = std.mem.replace<Option<ActiveGen>>(mut st.server_job, .None)
+    let .Some(job_in) = job_opt else { return }
+    let job: ActiveGen = move job_in
+    if job.started_tick + 180u64 < now_tick {
+        return
+    }
+    let sess_opt: Option<GenSession> = std.mem.replace<Option<GenSession>>(mut job.session, .None)
+    let .Some(sess_in) = sess_opt else {
+        let seed: u64 = lib_mix_u64(job.reaction.bee_id ^ now_tick)
+        let raw: str = stub_brain_respond(job.reaction.prompt, job.reaction.prefill, seed)
+        finalize_reaction(mut st, job.reaction, raw, now_tick)
+        return
+    }
+    let sess: GenSession = move sess_in
+    let eng_opt: Option<BeeEngine> = std.mem.replace<Option<BeeEngine>>(mut st.engine, .None)
+    let .Some(eng_in) = eng_opt else {
+        let seed: u64 = lib_mix_u64(job.reaction.bee_id ^ now_tick)
+        let raw: str = stub_brain_respond(job.reaction.prompt, job.reaction.prefill, seed)
+        finalize_reaction(mut st, job.reaction, raw, now_tick)
+        return
+    }
+    let eng: BeeEngine = move eng_in
+    let step: GenStep = beeings_advance_session(mut eng, mut sess)
+    st.engine = .Some(move eng)
+    match step {
+        .Finished { text } => {
+            finalize_reaction(mut st, job.reaction, text, now_tick)
+        },
+        .InProgress { generated_tokens: _ } => {
+            let kept: ActiveGen = ActiveGen {
+                reaction: job.reaction
+                session: .Some(move sess)
+                started_tick: job.started_tick
+                urgent: job.urgent
+            }
+            st.server_job = .Some(move kept)
+        },
+    }
+}
+
+priv fn finalize_client_bubble(
+    mut st: BeeingsState,
+    bee_bits: u64,
+    dim: i32,
+    pos: marrow.Vec3d,
+    raw: str,
+    now_tick: u64,
+    now_ns: u64,
+) needs { marrow.Core } {
+    let reply: BeeReply = reply_parse(raw)
+    let duration_ns_raw: f64 = st.cfg.bubble_duration_seconds * 1_000_000_000.0f64
+    let duration_ns: u64 = if std.f64.is_finite(duration_ns_raw) && duration_ns_raw > 0.0f64 {
+        duration_ns_raw.floor().to_u64()
+    } else {
+        4_000_000_000u64
+    }
+    if !reply.text.is_empty() {
+        let b: BeeBubble = BeeBubble {
+            bee_id: ai.EntityId { bits: bee_bits }
+            text: reply.text
+            mood: reply.mood
+            intensity: reply.intensity
+            created_ns: now_ns
+            duration_ns: duration_ns
+            urgent: false
+            last_world_x: pos.x
+            last_world_y: pos.y
+            last_world_z: pos.z
+            dim: dim
+        }
+        let _added: bool = bubbles_add(mut st.bubbles, move b, st.cfg.max_bubbles_per_player)
+    }
+    let cooldown_s: f64 = st.cfg.cooldown_seconds
+    let cooldown_ticks: u64 = if std.f64.is_finite(cooldown_s) && cooldown_s > 0.0f64 {
+        let t: f64 = cooldown_s * 20.0f64
+        if t < 1.0f64 { 1u64 } else { t.floor().to_u64() }
+    } else {
+        1u64
+    }
+    let next: u64 = now_tick + cooldown_ticks
+    st.client_next_allowed.insert(bee_bits, next)
+}
+
+priv fn client_pump_job(mut st: BeeingsState, now_tick: u64, now_ns: u64) needs { marrow.Core } {
+    let job_opt: Option<ActiveGen> = std.mem.replace<Option<ActiveGen>>(mut st.client_job, .None)
+    let .Some(job_in) = job_opt else { return }
+    let job: ActiveGen = move job_in
+    if job.started_tick + 180u64 < now_tick {
+        return
+    }
+    let sess_opt: Option<GenSession> = std.mem.replace<Option<GenSession>>(mut job.session, .None)
+    let .Some(sess_in) = sess_opt else {
+        let set_b: u64 = job.reaction.enqueued_tick
+        let next: u64 = if set_b > 0u64 { set_b } else { now_tick + 20u64 }
+        st.client_next_allowed.insert(job.reaction.bee_id, next)
+        return
+    }
+    let sess: GenSession = move sess_in
+    let eng_opt: Option<BeeEngine> = std.mem.replace<Option<BeeEngine>>(mut st.engine, .None)
+    let .Some(eng_in) = eng_opt else {
+        let seed: u64 = lib_mix_u64(job.reaction.bee_id ^ now_tick)
+        let raw: str = stub_brain_respond(job.reaction.prompt, job.reaction.prefill, seed)
+        let pos: marrow.Vec3d = marrow.Vec3d { x: job.reaction.x, y: job.reaction.y, z: job.reaction.z }
+        finalize_client_bubble(mut st, job.reaction.bee_id, job.reaction.dim, pos, raw, now_tick, now_ns)
+        return
+    }
+    let eng: BeeEngine = move eng_in
+    let step: GenStep = beeings_advance_session(mut eng, mut sess)
+    st.engine = .Some(move eng)
+    match step {
+        .Finished { text } => {
+            let pos: marrow.Vec3d = marrow.Vec3d {
+                x: job.reaction.x
+                y: job.reaction.y
+                z: job.reaction.z
+            }
+            finalize_client_bubble(mut st, job.reaction.bee_id, job.reaction.dim, pos, text, now_tick, now_ns)
+        },
+        .InProgress { generated_tokens: _ } => {
+            let kept: ActiveGen = ActiveGen {
+                reaction: job.reaction
+                session: .Some(move sess)
+                started_tick: job.started_tick
+                urgent: job.urgent
+            }
+            st.client_job = .Some(move kept)
+        },
+    }
+}
+
+priv fn client_local_holds_flower() -> bool needs { marrow.WorldRead, marrow.Data } {
+    let players: [u32; 4] = [0u32; 4]
+    let n: u32 = marrow.WorldRead.player_list(mut players)
+    if n > 0u32 {
+        if player_holds_flower(players[0u64]) {
+            return true
+        }
+    }
+    player_holds_flower(0u32)
+}
+
+priv fn client_try_start(mut st: BeeingsState, now_tick: u64, now_ns: u64) needs { marrow.Core, marrow.WorldRead, marrow.Data, marrow.Assets } {
+    if st.client_job is .Some(_) {
+        return
+    }
+    if st.bubbles.len() >= st.cfg.max_bubbles_per_player.to_u64() {
+        return
+    }
+    let dim: i32 = marrow.WorldRead.player_dim(0u32)
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(0u32)
+    let cands: Vec<BeeCandidate> = collect_bees_in_box(dim, ppos, st.cfg.radius)
+    if cands.len() == 0u64 {
+        return
+    }
+    let in_rain: bool = if marrow.WorldRead.world_info(dim) is .Some(wi) {
+        wi.rain > 0.2f32
+    } else {
+        false
+    }
+    let is_night: bool = if marrow.WorldRead.world_info(dim) is .Some(wi) {
+        let dt: i64 = normalize_day_time(wi.day_time)
+        dt >= 13000i64 && dt < 23000i64
+    } else {
+        false
+    }
+    let near_flower: bool = client_local_holds_flower()
+    let near_bees: u32 = cands.len().to_u32()
+    let i: u64 = 0u64
+    while i < cands.len() && i < SWEEP_MAX_BEES {
+        let c: BeeCandidate = cands[i]
+        let allowed_at: u64 = st.client_next_allowed.lookup(c.id.bits) ?? 0u64
+        if now_tick >= allowed_at && !bubble_exists_for(st.bubbles, c.id.bits) {
+            let rng: u64 = lib_mix_u64(c.id.bits ^ now_tick ^ 0xBEE115u64)
+            let prompt: str = prompt_client_fallback(in_rain, is_night, near_flower, near_bees, rng)
+            if !prompt.is_empty() {
+                let seed: u64 = lib_mix_u64(rng ^ 0x5EEDu64)
+                if st.engine is .None {
+                    let raw: str = stub_brain_respond(prompt, "", seed)
+                    finalize_client_bubble(mut st, c.id.bits, dim, c.pos, raw, now_tick, now_ns)
+                    return
+                }
+                let eng_opt: Option<BeeEngine> = std.mem.replace<Option<BeeEngine>>(mut st.engine, .None)
+                let .Some(eng) = eng_opt else { return }
+                let opts: GenOptions = gen_options_for(seed)
+                let sess: GenSession = bee_engine_start_reply(eng, prompt, "", opts)
+                st.engine = .Some(move eng)
+                let req: QueuedReaction = QueuedReaction {
+                    bee_id: c.id.bits
+                    dim: dim
+                    x: c.pos.x
+                    y: c.pos.y
+                    z: c.pos.z
+                    actor_id: 0u64
+                    kind: BeeEventKind.Idle
+                    prompt: prompt
+                    prefill: ""
+                    urgent: false
+                    enqueued_tick: now_tick
+                }
+                st.client_job = .Some(ActiveGen {
+                    reaction: move req
+                    session: .Some(move sess)
+                    started_tick: now_tick
+                    urgent: false
+                })
+                return
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// `.Init` hook: claims resident state, loads config and bundled model, and applies client file overrides.
+pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.Files } {
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    live.cfg = config_load_marrow()
+    live.client_files_checked = false
+    if has_files_service() {
+        maybe_apply_files_config(mut live)
+    }
+    live.engine_model_loaded = ""
+    engine_sync(mut live)
+    marrow.Core.log(marrow.LogLevel.Info, "beeings initialized")
+}
+
+/// `.ConfigReload` hook: reloads config from `marrow.Save` (and client JSON override when available).
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets, marrow.Files } {
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    let old_kind: str = beeings_model_kind(live.cfg.model)
+    live.cfg = config_load_marrow()
+    live.client_files_checked = false
+    if has_files_service() {
+        maybe_apply_files_config(mut live)
+    }
+    let new_kind: str = beeings_model_kind(live.cfg.model)
+    if new_kind != old_kind || live.engine_model_loaded != new_kind {
+        live.engine_model_loaded = ""
+        engine_sync(mut live)
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "beeings config reloaded")
+}
+
+/// `.Shutdown` hook: drops resident Beeings state cleanly.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop<BeeingsState>()
+    marrow.Core.log(marrow.LogLevel.Info, "beeings shutdown")
+}
+
+/// `.WorldLoad` hook: resets world-scoped scheduler, directives, and block tracking state.
+pub fn on_world_load() needs { marrow.Core, marrow.WorldRead } {
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    let _old_sched: BeeScheduler = std.mem.replace<BeeScheduler>(mut live.server_scheduler, scheduler_new())
+    directives_clear(mut live.directives)
+    live.server_job = .None
+    live.block_cursor = 0u64
+    let draining: bool = true
+    let batches: u32 = 0u32
+    while draining && batches < 64u32 {
+        let buf: [marrow.BlockChange; 64] = [marrow.block_change_empty(); 64]
+        let n: u32 = marrow.WorldRead.block_changes(live.block_cursor, mut buf)
+        if n == 0u32 {
+            draining = false
+        } else {
+            let last: marrow.BlockChange = buf[n.to_u64() - 1u64]
+            live.block_cursor = last.seq
+            batches += 1u32
+        }
+    }
+    live.tracked_blocks.clear()
+    live.announced_players.clear()
+    live.weather_checked = false
+    live.weather_dim = 0i32
+    live.weather_was_rain = false
+    live.weather_was_night = false
+}
+
+/// `.CombatDamage` hook: enqueues urgent hurt reactions for damaged bees and nearby bees.
+pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead } {
+    let ev: marrow.CombatEvent = marrow.current_combat_event()
+    if ev.target_id == 0u64 || ev.amount <= 0.0f32 {
+        return
+    }
+    let target: ai.EntityId = ai.EntityId { bits: ev.target_id }
+    let info_opt: Option<marrow.EntityInfo> = marrow.WorldRead.entity_get(target)
+    let .Some(info) = info_opt else { return }
+    if info.type_hash != prim.id_hash_full("minecraft:bee") {
+        return
+    }
+    let subject: str = actor_name_for(ev.attacker_id, info.dim, info.pos)
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    if !live.cfg.enabled {
+        return
+    }
+    let now_tick: u64 = marrow.Core.tick()
+    let cands: Vec<BeeCandidate> = collect_bees_in_box(info.dim, info.pos, live.cfg.radius)
+    let _n: u32 = enqueue_from_candidates(
+        mut live,
+        .Hurt,
+        info.dim,
+        cands.view_of(),
+        now_tick,
+        ev.attacker_id,
+        subject,
+    )
+}
+
+/// `.BlockInteract` hook: detects honey harvests, campfire smoke, and flower interactions.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.Data } {
+    let ev: marrow.BlockEvent = marrow.current_block_event()
+    let raw_ev: marrow.EventContext = marrow.Core.event_context()
+    let item_hash: u64 = raw_ev.item_hash
+    let block_name: str = lib_block_name(ev.block_state_id)
+    let bottle_hash: u64 = prim.id_hash_full("minecraft:glass_bottle")
+    let shears_hash: u64 = prim.id_hash_full("minecraft:shears")
+    let harvest_item: bool = item_hash == bottle_hash
+        || item_hash == shears_hash
+        || ((item_hash == 0u64)
+            && (player_holds_hash(ev.player_id, bottle_hash) || player_holds_hash(ev.player_id, shears_hash)))
+    let lower_name: str = std.text.ascii_lower_str(block_name)
+    let is_honey_hive: bool = (lower_name.contains("bee_nest") || lower_name.contains("beehive"))
+        && lower_name.contains("honey_level=5")
+    let is_flower: bool = block_name_is_flower(block_name)
+        || is_known_flower_hash(item_hash)
+        || ((item_hash == 0u64) && player_holds_flower(ev.player_id))
+    if !is_honey_hive && !is_flower {
+        return
+    }
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    if !live.cfg.enabled {
+        return
+    }
+    let now_tick: u64 = marrow.Core.tick()
+    let center: marrow.Vec3d = marrow.Vec3d {
+        x: ev.x.to_f64() + 0.5f64
+        y: ev.y.to_f64() + 0.5f64
+        z: ev.z.to_f64() + 0.5f64
+    }
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(ev.player_id)
+    let actor_eid: ai.EntityId = find_player_entity(ev.player_id, ev.dim, ppos)
+    if is_honey_hive && harvest_item {
+        let smoked: bool = block_change_check_campfire(ev.dim, ev.x, ev.y, ev.z)
+        let kind: BeeEventKind = if smoked { .HoneyTakenSmoked } else { .HoneyTaken }
+        enqueue_near_position(mut live, kind, ev.dim, center, now_tick, actor_eid.bits, "hive")
+        return
+    }
+    if is_flower {
+        enqueue_near_position(mut live, .FlowerOffered, ev.dim, center, now_tick, actor_eid.bits, "flower")
+    }
+}
+
+priv fn block_change_check_campfire(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let dy: i32 = 1i32
+    while dy <= 5i32 {
+        let state: u32 = marrow.WorldRead.get_block(dim, x, y - dy, z)
+        if state != 0u32 {
+            let name: str = lib_block_name(state)
+            if block_name_campfire_lit(name) {
+                return true
+            }
+        }
+        dy += 1i32
+    }
+    false
+}
+
+/// `.ServerTick` hook: drains block changes, observes nearby bees, pumps inference, and steers directives.
+pub fn on_server_tick() needs { marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Data } {
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    if !live.cfg.enabled {
+        directives_clear(mut live.directives)
+        return
+    }
+    let wanted: str = beeings_model_kind(live.cfg.model)
+    if live.engine_model_loaded.is_empty() || live.engine_model_loaded != wanted {
+        engine_sync(mut live)
+    }
+    let now_tick: u64 = marrow.Core.tick()
+    directives_tick(mut live.directives, live.cfg.clone())
+    let processed: u32 = 0u32
+    let draining: bool = true
+    while draining && processed < BLOCK_CHANGES_PER_TICK {
+        let buf: [marrow.BlockChange; 64] = [marrow.block_change_empty(); 64]
+        let n: u32 = marrow.WorldRead.block_changes(live.block_cursor, mut buf)
+        if n == 0u32 {
+            draining = false
+        } else {
+            let i: u64 = 0u64
+            while i < n.to_u64() && processed < BLOCK_CHANGES_PER_TICK {
+                let ch: marrow.BlockChange = buf[i]
+                live.block_cursor = ch.seq
+                handle_block_change(mut live, ch, now_tick)
+                processed += 1u32
+                i += 1u64
+            }
+        }
+    }
+    let players: [u32; 32] = [0u32; 32]
+    let pcount: u32 = marrow.WorldRead.player_list(mut players)
+    let kept_ann: Vec<u32> = Vec.new<u32>()
+    let ai: u64 = 0u64
+    while ai < live.announced_players.len() {
+        let pid: u32 = live.announced_players[ai]
+        if vec_u32_contains(players[0u64..pcount.to_u64()], pid) {
+            kept_ann.push(pid)
+        }
+        ai += 1u64
+    }
+    let _old_ann: Vec<u32> = std.mem.replace<Vec<u32>>(mut live.announced_players, move kept_ann)
+    let pi0: u64 = 0u64
+    while pi0 < pcount.to_u64() {
+        let pid: u32 = players[pi0]
+        if !vec_u32_contains(live.announced_players.view_of(), pid) {
+            let pkt: AnnouncePacket = AnnouncePacket {
+                protocol_version: PROTOCOL_VERSION
+                enabled: true
+            }
+            let _sent: bool = send_announce_to_player(pid, pkt)
+            live.announced_players.push(pid)
+        }
+        pi0 += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < pcount.to_u64() {
+        let pid: u32 = players[pi]
+        let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        let pdim: i32 = marrow.WorldRead.player_dim(pid)
+        let bees: Vec<BeeCandidate> = collect_bees_in_box(pdim, ppos, live.cfg.player_range)
+        if marrow.WorldRead.world_info(pdim) is .Some(winfo) {
+            if live.weather_dim != pdim {
+                live.weather_dim = pdim
+                live.weather_was_rain = false
+                live.weather_was_night = false
+            }
+            live.weather_checked = true
+            let raining: bool = winfo.rain > 0.2f32
+            let dt: i64 = normalize_day_time(winfo.day_time)
+            let night: bool = dt >= 13000i64 && dt < 23000i64
+            if raining && !live.weather_was_rain {
+                let _n: u32 = enqueue_from_candidates(
+                    mut live,
+                    .Rain,
+                    pdim,
+                    bees.view_of(),
+                    now_tick,
+                    0u64,
+                    "",
+                )
+            }
+            if night && !live.weather_was_night {
+                let _n: u32 = enqueue_from_candidates(
+                    mut live,
+                    .Night,
+                    pdim,
+                    bees.view_of(),
+                    now_tick,
+                    0u64,
+                    "",
+                )
+            }
+            live.weather_was_rain = raining
+            live.weather_was_night = night
+        }
+        let held_flower: bool = player_holds_flower(pid)
+        let actor_eid: ai.EntityId = if held_flower {
+            find_player_entity(pid, pdim, ppos)
+        } else {
+            lib_entity_null()
+        }
+        let bi: u64 = 0u64
+        while bi < bees.len() && bi < SWEEP_MAX_BEES {
+            let b: BeeCandidate = bees[bi]
+            if held_flower && b.dist2 <= 25.0f64 {
+                let _ok: bool = beeings_enqueue(
+                    mut live,
+                    .FlowerOffered,
+                    b.id.bits,
+                    pdim,
+                    b.pos.x,
+                    b.pos.y,
+                    b.pos.z,
+                    actor_eid.bits,
+                    "flower",
+                    now_tick,
+                )
+            }
+            social_observe_bee(mut live, b, pdim, now_tick)
+            bi += 1u64
+        }
+        pi += 1u64
+    }
+    server_pump(mut live, now_tick)
+}
+
+/// `.NetC2s` hook: answers client hello packets with a Beeings announce packet.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net } {
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    let draining: bool = true
+    let count: u32 = 0u32
+    while draining && count < 32u32 {
+        let got: Option<(u32, HelloPacket)> = recv_hello()
+        let .Some(item) = got else {
+            draining = false
+            continue
+        }
+        let sender: u32 = item.0
+        let packet: HelloPacket = item.1
+        if hello_protocol_ok(packet) {
+            let pkt: AnnouncePacket = AnnouncePacket {
+                protocol_version: PROTOCOL_VERSION
+                enabled: live.cfg.enabled
+            }
+            let _sent: bool = send_announce_to_player(sender, pkt)
+            if !vec_u32_contains(live.announced_players.view_of(), sender) {
+                live.announced_players.push(sender)
+            }
+        }
+        count += 1u32
+    }
+}
+
+/// `.ClientTick` hook: sends hello once, expires bubbles, and runs local fallback inference.
+pub fn on_client_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Files, marrow.Save } {
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    if !live.client_files_checked && has_files_service() {
+        maybe_apply_files_config(mut live)
+    }
+    let wanted: str = beeings_model_kind(live.cfg.model)
+    if live.engine_model_loaded.is_empty() || live.engine_model_loaded != wanted {
+        engine_sync(mut live)
+    }
+    let now_tick: u64 = marrow.Core.tick()
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    live.client_ticks += 1u64
+    if !live.client_hello_sent {
+        let pkt: HelloPacket = HelloPacket { protocol_version: PROTOCOL_VERSION }
+        let _sent: bool = send_hello_to_server(pkt)
+        live.client_hello_sent = true
+    }
+    bubbles_expire(mut live.bubbles, now_ns)
+    if live.client_authoritative {
+        if live.client_job is .Some(_) {
+            live.client_job = .None
+        }
+        return
+    }
+    if !live.cfg.enabled {
+        return
+    }
+    client_pump_job(mut live, now_tick, now_ns)
+    if live.client_ticks >= CLIENT_FALLBACK_GRACE_TICKS {
+        client_try_start(mut live, now_tick, now_ns)
+    }
+}
+
+/// `.NetS2c` hook: handles announce and bubble packets from the server.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+    let opt: Option<marrow.StateLease<BeeingsState>> = state_claim_or_skip()
+    let .Some(lease) = opt else { return }
+    let marrow.StateLease { handle, value } = move lease
+    let live: BeeingsState = move value
+    defer state_release_live(handle, move live)
+    let now_ns: u64 = marrow.Core.wall_time_ns()
+    let ann_looping: bool = true
+    let ann_count: u32 = 0u32
+    while ann_looping && ann_count < 32u32 {
+        let got: Option<(u32, AnnouncePacket)> = recv_announce()
+        let .Some(item) = got else {
+            ann_looping = false
+            continue
+        }
+        let packet: AnnouncePacket = item.1
+        if announce_protocol_ok(packet) {
+            live.client_authoritative = true
+            live.client_job = .None
+        }
+        ann_count += 1u32
+    }
+    let bub_looping: bool = true
+    let bub_count: u32 = 0u32
+    while bub_looping && bub_count < 64u32 {
+        let got: Option<(u32, BubblePacket)> = recv_bubble()
+        let .Some(item) = got else {
+            bub_looping = false
+            continue
+        }
+        let packet: BubblePacket = item.1
+        live.client_authoritative = true
+        let bee_id: ai.EntityId = ai.EntityId { bits: packet.bee_entity_bits }
+        let info_opt: Option<marrow.EntityInfo> = marrow.WorldRead.entity_get(bee_id)
+        let wx: f64 = match info_opt {
+            .Some(e) => e.pos.x,
+            .None => 0.0f64,
+        }
+        let wy: f64 = match info_opt {
+            .Some(e) => e.pos.y,
+            .None => 0.0f64,
+        }
+        let wz: f64 = match info_opt {
+            .Some(e) => e.pos.z,
+            .None => 0.0f64,
+        }
+        let bdim: i32 = match info_opt {
+            .Some(e) => e.dim,
+            .None => marrow.WorldRead.player_dim(0u32),
+        }
+        let b: BeeBubble = BeeBubble {
+            bee_id: bee_id
+            text: packet.text
+            mood: mood_from_wire(packet.mood_code)
+            intensity: intensity_from_wire(packet.intensity_code)
+            created_ns: now_ns
+            duration_ns: packet.duration_ms.to_u64() * 1_000_000u64
+            urgent: packet.urgent
+            last_world_x: wx
+            last_world_y: wy
+            last_world_z: wz
+            dim: bdim
+        }
+        let _added: bool = bubbles_add(mut live.bubbles, move b, live.cfg.max_bubbles_per_player)
+        bub_count += 1u32
+    }
+}
+
+/// `.Hud2d` hook: renders active speech bubbles with a zero-allocation idle fast path.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead } {
+    match marrow.state_try_claim<BeeingsState>() {
+        .Ready { lease } => {
+            let marrow.StateLease { handle, value } = move lease
+            let live: BeeingsState = move value
+            defer state_release_live(handle, move live)
+            if !live.cfg.enabled {
+                return
+            }
+            if live.bubbles.len() == 0u64 {
+                return
+            }
+            if live.cfg.hide_bubbles_with_hud {
+                let hidden: bool = parse_bool_cfg(marrow.Core.cfg_get_str("hud.hidden", ""))
+                if hidden {
+                    return
+                }
+            }
+            let now_ns: u64 = marrow.Core.wall_time_ns()
+            bubbles_render(mut live.bubbles, live.cfg.clone(), now_ns)
+        },
+        .Busy => {},
+        .Missing => {},
+    }
 }

@@ -1,0 +1,278 @@
+namespace beeings
+
+/// Beeings network protocol version sent in hello and announce packets.
+pub const PROTOCOL_VERSION: u16 = 1u16
+
+/// Maximum UTF-8 byte length of a bubble text payload.
+pub const BUBBLE_TEXT_MAX_BYTES: u64 = 120u64
+
+/// Maximum UTF-8 byte length of a mood identifier.
+pub const MOOD_NAME_MAX_BYTES: u64 = 60u64
+
+/// Maximum wire size of a bubble packet in bytes.
+pub const BUBBLE_WIRE_MAX_BYTES: u64 = 137u64
+
+/// Wire size of an announce packet in bytes.
+pub const ANNOUNCE_WIRE_BYTES: u64 = 3u64
+
+/// Wire size of a hello packet in bytes.
+pub const HELLO_WIRE_BYTES: u64 = 2u64
+
+/// Wire header size of a bubble packet in bytes.
+pub const BUBBLE_WIRE_HEADER_BYTES: u64 = 17u64
+
+/// Server to client packet announcing that Beeings is active.
+pub struct AnnouncePacket {
+    /// Wire protocol version implemented by the server.
+    pub protocol_version: u16
+    /// True when Beeings reactions are enabled on the server.
+    pub enabled: bool
+}
+
+/// Server to client speech bubble payload for one bee.
+pub struct BubblePacket {
+    /// Raw packed bits of the target bee `ai.EntityId`.
+    pub bee_entity_bits: u64
+    /// Stable mood wire code (`mood_to_wire`).
+    pub mood_code: u8
+    /// Stable intensity wire code (`intensity_to_wire`).
+    pub intensity_code: u8
+    /// Bubble display duration in milliseconds.
+    pub duration_ms: u32
+    /// True for urgent events that bypass bubble caps.
+    pub urgent: bool
+    /// Display text without the leading mood tag.
+    pub text: str
+}
+
+/// Client to server handshake packet.
+pub struct HelloPacket {
+    /// Wire protocol version implemented by the client.
+    pub protocol_version: u16
+}
+
+/// Returns the hashed `beeings:announce` channel identifier.
+pub fn channel_announce() -> u64 {
+    marrow.channel_hash("beeings:announce")
+}
+
+/// Returns the hashed `beeings:bubble` channel identifier.
+pub fn channel_bubble() -> u64 {
+    marrow.channel_hash("beeings:bubble")
+}
+
+/// Returns the hashed `beeings:hello` channel identifier.
+pub fn channel_hello() -> u64 {
+    marrow.channel_hash("beeings:hello")
+}
+
+priv fn net_clip_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut: u64 = std.text.floor_char_boundary(s, max_bytes)
+    s[0u64..cut].clone()
+}
+
+priv fn net_protocol_supported(v: u16) -> bool {
+    v == PROTOCOL_VERSION
+}
+
+/// Encodes an announce packet into its compact little-endian wire form.
+pub fn encode_announce(p: AnnouncePacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ANNOUNCE_WIRE_BYTES)
+    b.push_u16_le(p.protocol_version)
+    b.push_byte(if p.enabled { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes an announce packet from wire bytes, rejecting malformed lengths and flags.
+pub fn decode_announce(src: [u8]) -> Option<AnnouncePacket> {
+    if src.len() != ANNOUNCE_WIRE_BYTES {
+        return .None
+    }
+    let lo: u64 = src[0u64].to_u64()
+    let hi: u64 = src[1u64].to_u64()
+    let version: u16 = (lo | (hi << 8u64)).to_u16()
+    let flag: u8 = src[2u64]
+    if flag > 1u8 {
+        return .None
+    }
+    .Some(AnnouncePacket {
+        protocol_version: version
+        enabled: flag == 1u8
+    })
+}
+
+/// Encodes a hello packet into its compact little-endian wire form.
+pub fn encode_hello(p: HelloPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HELLO_WIRE_BYTES)
+    b.push_u16_le(p.protocol_version)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a hello packet from wire bytes, rejecting malformed lengths.
+pub fn decode_hello(src: [u8]) -> Option<HelloPacket> {
+    if src.len() != HELLO_WIRE_BYTES {
+        return .None
+    }
+    let lo: u64 = src[0u64].to_u64()
+    let hi: u64 = src[1u64].to_u64()
+    let version: u16 = (lo | (hi << 8u64)).to_u16()
+    .Some(HelloPacket { protocol_version: version })
+}
+
+/// Encodes a bubble packet into its compact little-endian wire form, clamping text to 120 UTF-8 bytes.
+pub fn encode_bubble(p: BubblePacket) -> Vec<u8> {
+    let text: str = net_clip_utf8(p.text, BUBBLE_TEXT_MAX_BYTES)
+    let raw: [u8] = text
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BUBBLE_WIRE_HEADER_BYTES + raw.len())
+    b.push_u64_le(p.bee_entity_bits)
+    b.push_byte(p.mood_code)
+    b.push_byte(p.intensity_code)
+    b.push_u32_le(p.duration_ms)
+    b.push_byte(if p.urgent { 1u8 } else { 0u8 })
+    b.push_u16_le(raw.len().to_u16())
+    b.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a bubble packet from wire bytes with full bounds and UTF-8 validation.
+pub fn decode_bubble(src: [u8]) -> Option<BubblePacket> {
+    if src.len() < BUBBLE_WIRE_HEADER_BYTES {
+        return .None
+    }
+    let bits: u64 = net_read_u64_le(src, 0u64)
+    let mood_code: u8 = src[8u64]
+    let intensity_code: u8 = src[9u64]
+    let duration_ms: u32 = net_read_u32_le(src, 10u64)
+    let urgent_flag: u8 = src[14u64]
+    let text_len: u64 = net_read_u16_le(src, 15u64).to_u64()
+    if mood_code > 9u8 || intensity_code > 2u8 || urgent_flag > 1u8 {
+        return .None
+    }
+    if text_len > BUBBLE_TEXT_MAX_BYTES {
+        return .None
+    }
+    let want: u64 = BUBBLE_WIRE_HEADER_BYTES + text_len
+    if src.len() != want {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.with_capacity(text_len)
+    let i: u64 = 0u64
+    while i < text_len {
+        buf.push(src[BUBBLE_WIRE_HEADER_BYTES + i])
+        i += 1u64
+    }
+    let text: str = try {
+        std.text.from_utf8(buf)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(BubblePacket {
+        bee_entity_bits: bits
+        mood_code
+        intensity_code
+        duration_ms
+        urgent: urgent_flag == 1u8
+        text
+    })
+}
+
+priv fn net_read_u16_le(src: [u8], off: u64) -> u16 {
+    let lo: u64 = src[off].to_u64()
+    let hi: u64 = src[off + 1u64].to_u64()
+    (lo | (hi << 8u64)).to_u16()
+}
+
+priv fn net_read_u32_le(src: [u8], off: u64) -> u32 {
+    let v: u64 = src[off].to_u64()
+        | (src[off + 1u64].to_u64() << 8u64)
+        | (src[off + 2u64].to_u64() << 16u64)
+        | (src[off + 3u64].to_u64() << 24u64)
+    v.to_u32()
+}
+
+priv fn net_read_u64_le(src: [u8], off: u64) -> u64 {
+    let v: u64 = src[off].to_u64()
+        | (src[off + 1u64].to_u64() << 8u64)
+        | (src[off + 2u64].to_u64() << 16u64)
+        | (src[off + 3u64].to_u64() << 24u64)
+        | (src[off + 4u64].to_u64() << 32u64)
+        | (src[off + 5u64].to_u64() << 40u64)
+        | (src[off + 6u64].to_u64() << 48u64)
+        | (src[off + 7u64].to_u64() << 56u64)
+    v
+}
+
+/// Sends an announce packet to a specific player over `beeings:announce`.
+pub fn send_announce_to_player(player_id: u32, packet: AnnouncePacket) -> bool needs { marrow.Net } {
+    let bytes: Vec<u8> = encode_announce(packet)
+    marrow.Net.send_player(player_id, channel_announce(), bytes.view_of())
+}
+
+/// Sends a bubble packet to clients tracking the chunk at `(dim, cx, cz)` over `beeings:bubble`.
+pub fn send_bubble_tracking(
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    packet: BubblePacket,
+) -> bool needs { marrow.Net } {
+    let bytes: Vec<u8> = encode_bubble(packet)
+    marrow.Net.send_tracking(dim, cx, cz, channel_bubble(), bytes.view_of())
+}
+
+/// Sends a hello packet to the server over `beeings:hello`.
+pub fn send_hello_to_server(packet: HelloPacket) -> bool needs { marrow.Net } {
+    let bytes: Vec<u8> = encode_hello(packet)
+    marrow.Net.send_server(channel_hello(), bytes.view_of())
+}
+
+/// Receives and decodes the next hello packet from the client to server channel.
+pub fn recv_hello() -> Option<(u32, HelloPacket)> needs { marrow.Net } {
+    let buf: [u8; 64] = [0u8; 64]
+    let got: Option<(u32, u32)> = marrow.Net.recv(channel_hello(), mut buf)
+    let .Some((sender, len)) = got else { return .None }
+    if len.to_u64() > 64u64 {
+        return .None
+    }
+    let packet_opt: Option<HelloPacket> = decode_hello(buf[0u64..len.to_u64()])
+    let .Some(packet) = packet_opt else { return .None }
+    .Some((sender, packet))
+}
+
+/// Receives and decodes the next announce packet from the server to client channel.
+pub fn recv_announce() -> Option<(u32, AnnouncePacket)> needs { marrow.Net } {
+    let buf: [u8; 64] = [0u8; 64]
+    let got: Option<(u32, u32)> = marrow.Net.recv(channel_announce(), mut buf)
+    let .Some((sender, len)) = got else { return .None }
+    if len.to_u64() > 64u64 {
+        return .None
+    }
+    let packet_opt: Option<AnnouncePacket> = decode_announce(buf[0u64..len.to_u64()])
+    let .Some(packet) = packet_opt else { return .None }
+    .Some((sender, packet))
+}
+
+/// Receives and decodes the next bubble packet from the server to client channel.
+pub fn recv_bubble() -> Option<(u32, BubblePacket)> needs { marrow.Net } {
+    let buf: [u8; 256] = [0u8; 256]
+    let got: Option<(u32, u32)> = marrow.Net.recv(channel_bubble(), mut buf)
+    let .Some((sender, len)) = got else { return .None }
+    if len.to_u64() > 256u64 {
+        return .None
+    }
+    let packet_opt: Option<BubblePacket> = decode_bubble(buf[0u64..len.to_u64()])
+    let .Some(packet) = packet_opt else { return .None }
+    .Some((sender, packet))
+}
+
+/// Returns true when a decoded hello packet version matches this build.
+pub fn hello_protocol_ok(p: HelloPacket) -> bool {
+    net_protocol_supported(p.protocol_version)
+}
+
+/// Returns true when a decoded announce packet version matches this build and Beeings is enabled.
+pub fn announce_protocol_ok(p: AnnouncePacket) -> bool {
+    net_protocol_supported(p.protocol_version) && p.enabled
+}

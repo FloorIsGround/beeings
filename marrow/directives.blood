@@ -1,0 +1,587 @@
+namespace beeings
+
+/// Default tick duration for non-spin steering directives.
+pub const DIRECTIVE_DURATION_TICKS: u32 = 100u32
+
+/// Tick duration for the spin directive matching Java `SPIN_TICKS`.
+pub const DIRECTIVE_SPIN_TICKS: u32 = 60u32
+
+/// Degrees of yaw rotation applied per tick by the spin directive.
+pub const DIRECTIVE_SPIN_YAW_PER_TICK: f32 = 24.0f32
+
+/// Maximum number of simultaneously active per-bee directives.
+pub const DIRECTIVES_MAX_ACTIVE: u64 = 64u64
+
+/// Active steering directive attached to one live vanilla bee.
+pub struct BeeDirectiveState {
+    /// Target bee entity handle.
+    pub bee_id: ai.EntityId
+    /// Dimension containing the bee.
+    pub dim: i32
+    /// Resolved directive specification.
+    pub spec: BeeDirectiveSpec
+    /// Optional actor entity handle for follow, hover, flee, or sting.
+    pub actor_id: ai.EntityId
+    /// Anchor or target block position in world space.
+    pub target_pos: marrow.Vec3d
+    /// Remaining ticks before the directive expires.
+    pub remaining_ticks: u32
+    /// Accumulated spin yaw applied via `entity_set_pose`.
+    pub spin_yaw: f32
+}
+
+priv fn dir_block_name(state: u32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(state, mut buf)
+    if n <= 0i64 {
+        return ""
+    }
+    let take_raw: u64 = n.to_u64()
+    let take: u64 = if take_raw <= 256u64 { take_raw } else { 256u64 }
+    try {
+        std.text.from_utf8_slice(buf[0u64..take])?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Returns true when a block state name names a beehive or bee nest.
+pub fn block_name_is_hive(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    lower.contains("bee_nest") || lower.contains("beehive")
+}
+
+/// Returns true when a block state name names an air block.
+pub fn block_name_is_air(name: str) -> bool {
+    if name.is_empty() {
+        return true
+    }
+    let lower: str = std.text.ascii_lower_str(name)
+    lower == "minecraft:air" || lower == "air" || lower.contains(":air[")
+        || lower == "minecraft:cave_air" || lower == "minecraft:void_air"
+}
+
+/// Returns true when a block state name names a campfire block.
+pub fn block_name_is_campfire(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    lower.contains("campfire")
+}
+
+/// Returns true when a campfire block state name is explicitly lit.
+pub fn block_name_campfire_lit(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    if !lower.contains("campfire") {
+        return false
+    }
+    if lower.contains("lit=false") {
+        return false
+    }
+    if lower.contains("lit=true") {
+        return true
+    }
+    true
+}
+
+/// Returns true when a block state name names a known flower block.
+pub fn block_name_is_flower(name: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(name)
+    if lower.is_empty() {
+        return false
+    }
+    lower.contains("dandelion")
+        || lower.contains("poppy")
+        || lower.contains("orchid")
+        || lower.contains("allium")
+        || lower.contains("azure_bluet")
+        || lower.contains("tulip")
+        || lower.contains("oxeye_daisy")
+        || lower.contains("cornflower")
+        || lower.contains("lily_of_the_valley")
+        || lower.contains("wither_rose")
+        || lower.contains("sunflower")
+        || lower.contains("lilac")
+        || lower.contains("rose_bush")
+        || lower.contains("peony")
+        || lower.contains("torchflower")
+        || lower.contains("petals")
+        || lower.contains("wildflowers")
+        || lower.contains("spore_blossom")
+        || lower.contains("azalea")
+        || lower.contains("cactus_flower")
+        || lower.contains("eyeblossom")
+}
+
+/// Returns true when a block state name names a block matching a wanted display name.
+pub fn block_name_matches_wanted(name: str, wanted: str) -> bool {
+    if wanted.is_empty() {
+        return false
+    }
+    let lower_name: str = std.text.ascii_lower_str(name)
+    let raw_wanted: str = std.text.ascii_lower_str(wanted)
+    let norm: str = ""
+    let i: u64 = 0u64
+    while i < raw_wanted.len() {
+        let b: u8 = raw_wanted.byte(i)
+        if b == 32u8 {
+            norm.push_byte('_')
+        } else {
+            norm.push_byte(b)
+        }
+        i += 1u64
+    }
+    if norm.is_empty() {
+        return false
+    }
+    lower_name.contains(norm)
+}
+
+/// Finds the nearest loaded hive block within eight blocks of `center`.
+pub fn directives_find_hive(dim: i32, center: marrow.Vec3d) -> Option<marrow.Vec3d> needs { marrow.WorldRead } {
+    let cx: i32 = std.f64.floor(center.x).to_i32()
+    let cy: i32 = std.f64.floor(center.y).to_i32()
+    let cz: i32 = std.f64.floor(center.z).to_i32()
+    let best_opt: Option<marrow.Vec3d> = .None
+    let best_d2: f64 = 1.0e30f64
+    let dy: i32 = -4i32
+    while dy <= 4i32 {
+        let dz: i32 = -8i32
+        while dz <= 8i32 {
+            let dx: i32 = -8i32
+            while dx <= 8i32 {
+                let bx: i32 = cx + dx
+                let by: i32 = cy + dy
+                let bz: i32 = cz + dz
+                let state: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+                if state != 0u32 {
+                    let name: str = dir_block_name(state)
+                    if block_name_is_hive(name) {
+                        let px: f64 = bx.to_f64() + 0.5f64
+                        let py: f64 = by.to_f64() + 0.5f64
+                        let pz: f64 = bz.to_f64() + 0.5f64
+                        let ddx: f64 = px - center.x
+                        let ddy: f64 = py - center.y
+                        let ddz: f64 = pz - center.z
+                        let d2: f64 = ddx * ddx + ddy * ddy + ddz * ddz
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            best_opt = .Some(marrow.Vec3d { x: px, y: py, z: pz })
+                        }
+                    }
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+    best_opt
+}
+
+/// Finds the nearest block whose state name contains `wanted_name` within eight horizontal blocks.
+pub fn directives_find_block(
+    dim: i32,
+    center: marrow.Vec3d,
+    wanted_name: str,
+) -> Option<marrow.Vec3d> needs { marrow.WorldRead } {
+    if wanted_name.is_empty() {
+        return .None
+    }
+    let cx: i32 = std.f64.floor(center.x).to_i32()
+    let cy: i32 = std.f64.floor(center.y).to_i32()
+    let cz: i32 = std.f64.floor(center.z).to_i32()
+    let best_opt: Option<marrow.Vec3d> = .None
+    let best_d2: f64 = 1.0e30f64
+    let dy: i32 = -3i32
+    while dy <= 3i32 {
+        let dz: i32 = -8i32
+        while dz <= 8i32 {
+            let dx: i32 = -8i32
+            while dx <= 8i32 {
+                let bx: i32 = cx + dx
+                let by: i32 = cy + dy
+                let bz: i32 = cz + dz
+                let state: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+                if state != 0u32 {
+                    let name: str = dir_block_name(state)
+                    if block_name_matches_wanted(name, wanted_name) {
+                        let px: f64 = bx.to_f64() + 0.5f64
+                        let py: f64 = by.to_f64() + 0.5f64
+                        let pz: f64 = bz.to_f64() + 0.5f64
+                        let ddx: f64 = px - center.x
+                        let ddy: f64 = py - center.y
+                        let ddz: f64 = pz - center.z
+                        let d2: f64 = ddx * ddx + ddy * ddy + ddz * ddz
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            best_opt = .Some(marrow.Vec3d { x: px, y: py, z: pz })
+                        }
+                    }
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+    best_opt
+}
+
+/// Builds a directive state for a resolved spec, resolving block targets and hive anchors.
+pub fn directive_state_new(
+    bee_id: ai.EntityId,
+    dim: i32,
+    move spec: BeeDirectiveSpec,
+    actor_id: ai.EntityId,
+    spawn_pos: marrow.Vec3d,
+    fallback_pos: marrow.Vec3d,
+) -> Option<BeeDirectiveState> needs { marrow.WorldRead } {
+    let action: ActionKind = spec.action
+    if action == ActionKind.None {
+        return .None
+    }
+    let target: marrow.Vec3d = match action {
+        .FlyToBlock => {
+            let found: Option<marrow.Vec3d> = directives_find_block(dim, spawn_pos, spec.target_block_name)
+            let .Some(pos) = found else { return .None }
+            pos
+        },
+        .ReturnToHive => {
+            let hive: Option<marrow.Vec3d> = directives_find_hive(dim, spawn_pos)
+            match hive {
+                .Some(pos) => pos,
+                .None => spawn_pos,
+            }
+        },
+        _ => fallback_pos,
+    }
+    let ticks: u32 = if spec.duration_ticks > 0u32 {
+        spec.duration_ticks
+    } else if action == .Spin {
+        DIRECTIVE_SPIN_TICKS
+    } else {
+        DIRECTIVE_DURATION_TICKS
+    }
+    .Some(BeeDirectiveState {
+        bee_id
+        dim
+        spec
+        actor_id
+        target_pos: target
+        remaining_ticks: ticks
+        spin_yaw: 0.0f32
+    })
+}
+
+/// Inserts or replaces a bee's active directive, evicting the oldest when full.
+pub fn directives_replace(mut list: Vec<BeeDirectiveState>, move state_in: BeeDirectiveState) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].bee_id.bits == state_in.bee_id.bits {
+            let _old: BeeDirectiveState = try {
+                list.remove(i)?
+            } catch {
+                std.NotFound { .. } => break,
+            }
+            break
+        }
+        i += 1u64
+    }
+    if list.len() >= DIRECTIVES_MAX_ACTIVE {
+        let _evicted: bool = try {
+            let _oldest: BeeDirectiveState = list.remove(0u64)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+    }
+    list.push(move state_in)
+}
+
+/// Removes every active directive.
+pub fn directives_clear(mut list: Vec<BeeDirectiveState>) {
+    list.clear()
+}
+
+/// Returns the number of active directives.
+pub fn directives_count(list: Vec<BeeDirectiveState>) -> u64 {
+    list.len()
+}
+
+priv fn dir_clamp_vel(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        return 0.0f32
+    }
+    if v > 0.8f32 {
+        0.8f32
+    } else if v < -0.8f32 {
+        -0.8f32
+    } else {
+        v
+    }
+}
+
+priv fn dir_smooth(cur: f64, want: f32) -> f32 {
+    let c: f32 = cur.to_f32()
+    if !std.f32.is_finite(c) {
+        return dir_clamp_vel(want)
+    }
+    dir_clamp_vel(c * 0.35f32 + want * 0.65f32)
+}
+
+priv fn dir_wander_phase(bits: u64, tick: u64) -> f32 {
+    let seed: u64 = bits & 0xFFu64
+    let t: f64 = tick.to_f64() * 0.12f64
+    let s: f64 = seed.to_f64() * 0.37f64
+    (t + s).sin().to_f32()
+}
+
+/// Advances every active directive, steering live bees and expiring stale entries.
+pub fn directives_tick(
+    mut list: Vec<BeeDirectiveState>,
+    cfg: BeeingsConfig,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !cfg.behaviours {
+        list.clear()
+        return
+    }
+    let tick: u64 = marrow.Core.tick()
+    let bee_hash: u64 = prim.id_hash_full("minecraft:bee")
+    let sting_hash: u64 = prim.id_hash_full("minecraft:sting")
+    let pending: u64 = list.len()
+    let visited: u64 = 0u64
+    while visited < pending {
+        visited += 1u64
+        let pop_opt: Option<BeeDirectiveState> = try {
+            .Some(list.pop()?)
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let .Some(popped) = pop_opt else { break }
+        let d: BeeDirectiveState = move popped
+        if d.remaining_ticks == 0u32 {
+            continue
+        }
+        let info_opt: Option<marrow.EntityInfo> = marrow.WorldRead.entity_get(d.bee_id)
+        let .Some(info) = info_opt else { continue }
+        if info.type_hash != bee_hash || info.health <= 0.0f32 || info.dim != d.dim {
+            continue
+        }
+        let has_actor: bool = d.actor_id.bits != 0u64
+        let actor_opt: Option<marrow.EntityInfo> = if has_actor {
+            marrow.WorldRead.entity_get(d.actor_id)
+        } else {
+            .None
+        }
+        let actor_pos: marrow.Vec3d = match actor_opt {
+            .Some(a) => a.pos,
+            .None => d.target_pos,
+        }
+        let px: f32 = info.pos.x.to_f32()
+        let py: f32 = info.pos.y.to_f32()
+        let pz: f32 = info.pos.z.to_f32()
+        let d_mut: BeeDirectiveState = move d
+        let keep: bool = true
+        let vx: f32 = 0.0f32
+        let vy: f32 = 0.0f32
+        let vz: f32 = 0.0f32
+        match d_mut.spec.action {
+            .Follow => {
+                if has_actor && actor_opt is .None {
+                    keep = false
+                } else {
+                    let tx: f32 = actor_pos.x.to_f32()
+                    let ty: f32 = (actor_pos.y + 0.8f64).to_f32()
+                    let tz: f32 = actor_pos.z.to_f32()
+                    let dx: f32 = tx - px
+                    let dy: f32 = ty - py
+                    let dz: f32 = tz - pz
+                    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    if dist > 0.001f32 {
+                        let inv: f32 = 1.0f32 / dist
+                        let want: f32 = if dist > 2.5f32 {
+                            0.28f32
+                        } else if dist < 1.5f32 {
+                            -0.16f32
+                        } else {
+                            0.0f32
+                        }
+                        vx = dir_smooth(info.vel.x, dx * inv * want)
+                        vy = dir_smooth(info.vel.y, dy * inv * want)
+                        vz = dir_smooth(info.vel.z, dz * inv * want)
+                    }
+                }
+            },
+            .Hover => {
+                if has_actor && actor_opt is .None {
+                    keep = false
+                } else {
+                    let ax: f32 = actor_pos.x.to_f32()
+                    let ay: f32 = (actor_pos.y + 1.5f64).to_f32()
+                    let az: f32 = actor_pos.z.to_f32()
+                    let rx: f32 = px - ax
+                    let rz: f32 = pz - az
+                    let horiz: f32 = std.f32.sqrt(rx * rx + rz * rz)
+                    let bob: f32 = dir_wander_phase(d_mut.bee_id.bits, tick) * 0.25f32
+                    let ring: f32 = 1.5f32
+                    let tx: f32 = if horiz > 0.05f32 { ax + (rx / horiz) * ring } else { ax + ring }
+                    let tz: f32 = if horiz > 0.05f32 { az + (rz / horiz) * ring } else { az }
+                    let ty: f32 = ay + bob
+                    let dx: f32 = tx - px
+                    let dy: f32 = ty - py
+                    let dz: f32 = tz - pz
+                    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    if dist > 0.001f32 {
+                        let inv: f32 = 1.0f32 / dist
+                        let want: f32 = if dist > 0.4f32 { 0.22f32 } else { 0.0f32 }
+                        vx = dir_smooth(info.vel.x, dx * inv * want)
+                        vy = dir_smooth(info.vel.y, dy * inv * want + bob * 0.1f32)
+                        vz = dir_smooth(info.vel.z, dz * inv * want)
+                    } else {
+                        vy = 0.04f32
+                    }
+                }
+            },
+            .Flee => {
+                if has_actor && actor_opt is .None {
+                    keep = false
+                } else {
+                    let dx: f32 = px - actor_pos.x.to_f32()
+                    let dy: f32 = (py + 0.5f32) - actor_pos.y.to_f32()
+                    let dz: f32 = pz - actor_pos.z.to_f32()
+                    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    if dist > 0.001f32 {
+                        let inv: f32 = 1.0f32 / dist
+                        vx = dir_smooth(info.vel.x, dx * inv * 0.38f32)
+                        vy = dir_smooth(info.vel.y, dy * inv * 0.22f32 + 0.06f32)
+                        vz = dir_smooth(info.vel.z, dz * inv * 0.38f32)
+                    } else {
+                        vy = 0.2f32
+                    }
+                }
+            },
+            .ReturnToHive => {
+                let dx: f32 = d_mut.target_pos.x.to_f32() - px
+                let dy: f32 = (d_mut.target_pos.y + 0.5f64).to_f32() - py
+                let dz: f32 = d_mut.target_pos.z.to_f32() - pz
+                let dist: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                if dist > 1.5f32 {
+                    let inv: f32 = 1.0f32 / dist
+                    vx = dir_smooth(info.vel.x, dx * inv * 0.26f32)
+                    vy = dir_smooth(info.vel.y, dy * inv * 0.26f32)
+                    vz = dir_smooth(info.vel.z, dz * inv * 0.26f32)
+                } else {
+                    let bob: f32 = dir_wander_phase(d_mut.bee_id.bits, tick) * 0.05f32
+                    vy = dir_smooth(info.vel.y, bob)
+                }
+            },
+            .Wander => {
+                let phase: f32 = dir_wander_phase(d_mut.bee_id.bits, tick) * 3.14159f32
+                let cx: f32 = std.f32.cos(phase) * 0.16f32
+                let cz: f32 = std.f32.sin(phase) * 0.16f32
+                let cy: f32 = dir_wander_phase(d_mut.bee_id.bits ^ 0x55u64, tick) * 0.06f32
+                let tx: f32 = d_mut.target_pos.x.to_f32()
+                let tz: f32 = d_mut.target_pos.z.to_f32()
+                let dx: f32 = tx - px
+                let dz: f32 = tz - pz
+                let dist: f32 = std.f32.sqrt(dx * dx + dz * dz)
+                let pull_x: f32 = if dist > 5.0f32 { (dx / dist) * 0.12f32 } else { 0.0f32 }
+                let pull_z: f32 = if dist > 5.0f32 { (dz / dist) * 0.12f32 } else { 0.0f32 }
+                vx = dir_smooth(info.vel.x, cx + pull_x)
+                vy = dir_smooth(info.vel.y, cy)
+                vz = dir_smooth(info.vel.z, cz + pull_z)
+            },
+            .Spin => {
+                d_mut.spin_yaw += DIRECTIVE_SPIN_YAW_PER_TICK
+                let yaw: f32 = normalize_degrees(d_mut.spin_yaw)
+                let _pos_ok: bool = marrow.WorldWrite.entity_set_pose(
+                    d_mut.bee_id,
+                    info.pos.x,
+                    info.pos.y,
+                    info.pos.z,
+                    yaw,
+                    info.pitch,
+                )
+                vy = dir_smooth(info.vel.y, 0.06f32)
+            },
+            .FlyToBlock => {
+                let dx: f32 = d_mut.target_pos.x.to_f32() - px
+                let dy: f32 = d_mut.target_pos.y.to_f32() - py
+                let dz: f32 = d_mut.target_pos.z.to_f32() - pz
+                let dist2: f32 = dx * dx + dy * dy + dz * dz
+                if dist2 <= 1.5625f32 {
+                    keep = false
+                } else {
+                    let dist: f32 = std.f32.sqrt(dist2)
+                    let inv: f32 = 1.0f32 / dist
+                    vx = dir_smooth(info.vel.x, dx * inv * 0.30f32)
+                    vy = dir_smooth(info.vel.y, dy * inv * 0.30f32)
+                    vz = dir_smooth(info.vel.z, dz * inv * 0.30f32)
+                }
+            },
+            .Sting => {
+                if has_actor && actor_opt is .None {
+                    keep = false
+                } else {
+                    let tx: f32 = actor_pos.x.to_f32()
+                    let ty: f32 = (actor_pos.y + 0.7f64).to_f32()
+                    let tz: f32 = actor_pos.z.to_f32()
+                    let dx: f32 = tx - px
+                    let dy: f32 = ty - py
+                    let dz: f32 = tz - pz
+                    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    if has_actor && d_mut.spec.trigger_anger && dist <= 1.8f32 {
+                        let _hit: marrow.DamageEvent = marrow.WorldWrite.apply_damage(
+                            d_mut.actor_id,
+                            sting_hash,
+                            1.0f32,
+                            d_mut.bee_id,
+                        )
+                        d_mut.spec.trigger_anger = false
+                    }
+                    if dist > 0.001f32 {
+                        let inv: f32 = 1.0f32 / dist
+                        vx = dir_smooth(info.vel.x, dx * inv * 0.45f32)
+                        vy = dir_smooth(info.vel.y, dy * inv * 0.45f32)
+                        vz = dir_smooth(info.vel.z, dz * inv * 0.45f32)
+                    }
+                }
+            },
+            .None => {
+                keep = false
+            },
+        }
+        if !keep {
+            continue
+        }
+        if d_mut.spec.action != .Spin {
+            let _set: bool = marrow.WorldWrite.entity_set_velocity(
+                d_mut.bee_id,
+                dir_clamp_vel(vx),
+                dir_clamp_vel(vy),
+                dir_clamp_vel(vz),
+            )
+        } else {
+            let _set: bool = marrow.WorldWrite.entity_set_velocity(
+                d_mut.bee_id,
+                0.0f32,
+                dir_clamp_vel(vy),
+                0.0f32,
+            )
+        }
+        d_mut.remaining_ticks -= 1u32
+        if d_mut.remaining_ticks > 0u32 {
+            list.push(move d_mut)
+        }
+    }
+}
+
+priv fn normalize_degrees(deg: f32) -> f32 {
+    let v: f32 = deg
+    while v >= 360.0f32 {
+        v -= 360.0f32
+    }
+    while v <= -360.0f32 {
+        v += 360.0f32
+    }
+    v
+}

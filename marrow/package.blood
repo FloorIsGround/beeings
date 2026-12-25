@@ -9,6 +9,5 @@ Package {
         Dep { name: "math", caps: [] },
         Dep { name: "ai", caps: [] },
         Dep { name: "resource", caps: [] },
-        Dep { name: "content", caps: [] },
     ]
 }

@@ -6,6 +6,6 @@ Mod {
     side: .Both
     mc: ["26.4.1"]
     caps: [.Assets, .Hud, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]
-    hooks: [.Init]
+    hooks: [.Init, .Shutdown, .ConfigReload, .ServerTick, .ClientTick, .Hud2d, .BlockInteract, .CombatDamage, .WorldLoad, .NetC2s, .NetS2c]
     deps: []
 }
