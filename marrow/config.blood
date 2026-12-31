@@ -203,31 +203,16 @@ priv fn json_skip_ws(s: str, mut i: u64) {
     }
 }
 
-priv fn json_hex_value(b: u8) -> i32 {
-    if b >= '0' && b <= '9' {
-        (b - '0').to_i32()
-    } else if b >= 'a' && b <= 'f' {
-        ((b - 'a') + 10u8).to_i32()
-    } else if b >= 'A' && b <= 'F' {
-        ((b - 'A') + 10u8).to_i32()
-    } else {
-        -1i32
-    }
-}
-
 priv fn json_parse_hex4(s: str, at: u64) -> Option<u32> {
     if at + 4u64 > s.len() {
         return .None
     }
-    let v0: i32 = json_hex_value(s.byte(at))
-    let v1: i32 = json_hex_value(s.byte(at + 1u64))
-    let v2: i32 = json_hex_value(s.byte(at + 2u64))
-    let v3: i32 = json_hex_value(s.byte(at + 3u64))
-    if v0 < 0i32 || v1 < 0i32 || v2 < 0i32 || v3 < 0i32 {
-        return .None
-    }
+    let .Some(v0) = prim.hex_nibble(s.byte(at)) else { return .None }
+    let .Some(v1) = prim.hex_nibble(s.byte(at + 1u64)) else { return .None }
+    let .Some(v2) = prim.hex_nibble(s.byte(at + 2u64)) else { return .None }
+    let .Some(v3) = prim.hex_nibble(s.byte(at + 3u64)) else { return .None }
     .Some(
-        (v0 * 4096i32 + v1 * 256i32 + v2 * 16i32 + v3).to_u32(),
+        (v0.to_u32() << 12u32) | (v1.to_u32() << 8u32) | (v2.to_u32() << 4u32) | v3.to_u32(),
     )
 }
 
@@ -726,4 +711,100 @@ pub fn config_save_marrow(cfg: BeeingsConfig) needs { marrow.Save } {
     marrow.Save.cfg_set(CFG_KEY_MAX_BUBBLES_PER_PLAYER, "${c.max_bubbles_per_player}")
     marrow.Save.cfg_set(CFG_KEY_MOOD_SPREAD_CHANCE, "${c.mood_spread_chance}")
     marrow.Save.cfg_set(CFG_KEY_MODEL, c.model)
+}
+
+/// Declarative Marrow native config screen schema backed by `config/beeings.bcfg`.
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.for_mod("beeings")
+    s.add(
+        content.CfgField.flag("enabled", true)
+            .common()
+            .with_label("Enabled")
+            .with_tooltip("Master enable switch for bee moods, reactions, and speech bubbles."),
+    )
+    s.add(
+        content.CfgField.choice("model", [MODEL_12M, MODEL_1M, MODEL_STUB], MODEL_12M)
+            .common()
+            .with_label("BeeLLM Model")
+            .with_tooltip("Bundled on-device BeeLLM model: 12m (richer), 1m (lighter), or stub."),
+    )
+    s.add(
+        content.CfgField.flag("behaviours", true)
+            .common()
+            .with_label("Behaviours")
+            .with_tooltip("Let bees follow, hover, spin, visit flowers, or sting based on mood."),
+    )
+    s.add(
+        content.CfgField.choice("bubble_style", [BUBBLE_STYLE_OUTLINE, BUBBLE_STYLE_PLATE], BUBBLE_STYLE_OUTLINE)
+            .client()
+            .with_label("Bubble Style")
+            .with_tooltip("Draw floating speech bubbles as outlined text or on a dark plate."),
+    )
+    s.add(
+        content.CfgField.flag("hide_bubbles_with_hud", false)
+            .client()
+            .with_label("Hide Bubbles With HUD")
+            .with_tooltip("Hide speech bubbles when pressing F1 to hide the HUD."),
+    )
+    s.add(
+        content.CfgField.float("bubble_duration_seconds", 0.5f64, 60.0f64, 4.0f64)
+            .common()
+            .with_label("Bubble Duration (s)")
+            .with_tooltip("How long each speech bubble remains visible in seconds."),
+    )
+    s.add(
+        content.CfgField.int("max_bubbles_per_player", 1i64, 64i64, 3i64)
+            .common()
+            .with_label("Max Bubbles Per Player")
+            .with_tooltip("Maximum simultaneous speech bubbles shown near one player."),
+    )
+    s.add(
+        content.CfgField.float("radius", 1.0f64, 64.0f64, 16.0f64)
+            .common()
+            .with_label("Reaction Radius")
+            .with_tooltip("Distance in blocks within which bees react to events and bubbles render."),
+    )
+    s.add(
+        content.CfgField.float("player_range", 4.0f64, 128.0f64, 24.0f64)
+            .server()
+            .with_label("Player Range")
+            .with_tooltip("Range in blocks around players where bees are observed."),
+    )
+    s.add(
+        content.CfgField.float("temperament", 0.0f64, 1.0f64, 0.3f64)
+            .server()
+            .with_label("Temperament")
+            .with_tooltip("Chance a bee overrides soft mood rules and improvises freely (0..1)."),
+    )
+    s.add(
+        content.CfgField.float("cooldown_seconds", 0.0f64, 300.0f64, 6.0f64)
+            .server()
+            .with_label("Reaction Cooldown (s)")
+            .with_tooltip("Minimum seconds between non-urgent reactions per bee."),
+    )
+    s.add(
+        content.CfgField.float("ambient_cooldown_seconds", 0.0f64, 3600.0f64, 25.0f64)
+            .common()
+            .with_label("Ambient Cooldown (s)")
+            .with_tooltip("Minimum seconds between ambient idle, rain, or night remarks."),
+    )
+    s.add(
+        content.CfgField.float("max_replies_per_second", 0.0f64, 200.0f64, 0.0f64)
+            .server()
+            .with_label("Max Replies Per Second")
+            .with_tooltip("Global reply rate limit (0 picks the automatic budget for the active model)."),
+    )
+    s.add(
+        content.CfgField.int("max_queued_jobs", 1i64, 16i64, 2i64)
+            .server()
+            .with_label("Max Queued Jobs")
+            .with_tooltip("Maximum pending background inference requests queued per server."),
+    )
+    s.add(
+        content.CfgField.float("mood_spread_chance", 0.0f64, 1.0f64, 0.2f64)
+            .server()
+            .with_label("Mood Spread Chance")
+            .with_tooltip("Chance an ambient remark picks up a nearby bee's mood (0..1)."),
+    )
+    s
 }

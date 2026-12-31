@@ -1,6 +1,6 @@
 # Beeings for Marrow (Blood / `.clot`)
 
-Beeings ships a native **Marrow** port for **Minecraft 26.4.1**, written in **Blood 0.0.22** against the **Marrow v0.3.9** SDK. The port lives in [`marrow/`](../marrow) and is packaged as one immutable, BLAKE3-verified `.clot` image: `build/release/beeings-marrow-0.1.0+26.4.1.clot`.
+Beeings ships a native **Marrow** port for **Minecraft 26.4.1**, written in **Blood 0.0.28** against the **Marrow v0.3.26–v0.3.28** SDK. The port lives in [`marrow/`](../marrow) and is packaged as one immutable, BLAKE3-verified `.clot` image: `build/release/beeings-marrow-0.1.1+26.4.1.clot`.
 
 It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge editions. Bees have moods and react to damage, hive and flower placement or breaks, honey harvests (smoked or unsmoked), offered flowers, nearby creatures and bees, rain, night, and idle moments with mood-tinted speech bubbles rendered natively with Minecraft's live font. The bundled BeeLLM models run off-thread in pure Blood via Marrow background jobs, with no external server, API keys, or separate model downloads.
 
@@ -9,16 +9,15 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 | Item | Value |
 | --- | --- |
 | Target Minecraft | `26.4.1` |
-| Marrow SDK | `v0.3.9` (`sdk: "^0.3.9"`) |
-| Blood language | `0.0.22` |
+| Marrow SDK | `v0.3.28` (`sdk: "^0.3.26"`) |
+| Blood language | `0.0.28` |
 | Runtime | JDK 25 (Marrow FFM host) |
 | Mod id / namespace | `beeings` |
-| Side | `.Both` (`has_jobs: true`) |
-| Mod version | `0.1.0` (`beeings-marrow-0.1.0+26.4.1.clot`) |
-| Release artifact | `build/release/beeings-marrow-0.1.0+26.4.1.clot` |
-| Native config | `config/beeings.bcfg` (`marrow.Save`) |
-| Client JSON compatibility | `config/beeings/beeings.json` (`marrow.Files`) |
-| Bundled models | `BeeLLM-2.0-1M-Mood.gguf` (1.16 MiB), `BeeLLM-2.0-12M-Mood.gguf` (12.19 MiB) |
+| Side | `.Both` (`has_jobs: true`, `has_config_screen: true`) |
+| Mod version | `0.1.1` (`beeings-marrow-0.1.1+26.4.1.clot`) |
+| Release artifact | `build/release/beeings-marrow-0.1.1+26.4.1.clot` |
+| Native config | `config/beeings.bcfg` (`marrow.Save` + native `config_schema()` UI) |
+| Bundled models | `beellm-2.0-1m-mood.bin` (1.16 MiB), `beellm-2.0-12m-mood.bin` (12.19 MiB) |
 
 ## Architecture
 
@@ -26,8 +25,8 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 
 | Path | Role |
 | --- | --- |
-| [`marrow/package.blood`](../marrow/package.blood) | Blood package descriptor with `caps: []` (zero OS/FFI in mod code) and `unloaded: ["marrow.blood"]` |
-| [`marrow/marrow.blood`](../marrow/marrow.blood) | Declarative Marrow `Mod { ... }` manifest (`sdk: "^0.3.9"`, `has_jobs: true`, explicit capabilities and hooks) |
+| [`marrow/package.blood`](../marrow/package.blood) | Blood package descriptor with `caps: []`, `test_caps: []` (zero OS/FFI in mod or packaged tests), and `unloaded: ["marrow.blood"]` |
+| [`marrow/marrow.blood`](../marrow/marrow.blood) | Declarative Marrow `Mod { ... }` manifest (`sdk: "^0.3.26"`, `has_jobs: true`, `has_config_screen: true`, explicit capabilities and hooks) |
 | [`marrow/lib.blood`](../marrow/lib.blood) | Mod entrypoint, domain-scoped `ServerState`/`ClientState`, stateful `on_job` inference worker, hooks, and config |
 | [`marrow/net.blood`](../marrow/net.blood) | Wire codecs and `marrow.Net` channel helpers for `beeings:announce`, `beeings:bubble`, `beeings:spin`, and `beeings:hello` |
 | [`marrow/reactions.blood`](../marrow/reactions.blood) | Per-bee reaction tracking, player sweeps, flower/creature/weather/social observation, anger filtering, and job dispatch |
@@ -38,16 +37,17 @@ It keeps the same player-facing behavior as the Fabric, NeoForge, and Forge edit
 | [`marrow/tokenizer.blood`](../marrow/tokenizer.blood) | SentencePiece/SPM vocabulary, merge encoding, and decoding |
 | [`marrow/llama.blood`](../marrow/llama.blood) | Llama model loading, RoPE, KV cache, sequential and batched prefill forward passes |
 | [`marrow/engine.blood`](../marrow/engine.blood) | `BeeEngine`, sampling options, prefix cache, synchronous replies, and cancellable incremental sessions |
-| [`marrow/config.blood`](../marrow/config.blood) | `BeeingsConfig`, defaults, bounds clamping, legacy JSON parser, and `marrow.Save` `.bcfg` load/save |
+| [`marrow/config.blood`](../marrow/config.blood) | `BeeingsConfig`, defaults, bounds clamping, `marrow.Save` `.bcfg` load/save, and declarative `config_schema()` for Marrow's built-in config screen |
 | [`marrow/reply.blood`](../marrow/reply.blood) | `Mood`, `Intensity`, `BeeReply`, tag parsing, wire codes, colors, and prefill text |
 | [`marrow/mind.blood`](../marrow/mind.blood) | Event kinds, action lexicon, temperament bias, event policy, and directive resolution |
 | [`marrow/prompts.blood`](../marrow/prompts.blood) | Server event prompts, client-fallback prompt, and canned `stub` brain replies |
 | [`marrow/scheduler.blood`](../marrow/scheduler.blood) | Per-bee cooldowns, server-wide reply rate budget, and per-player bubble budget |
-| [`marrow/engine_tests.blood`](../marrow/engine_tests.blood) | Engine unit tests and 20-prompt golden-parity tests for both bundled models |
+| [`marrow/engine_tests.blood`](../marrow/engine_tests.blood) | Pure engine unit tests (FP16, Q8_0, synthetic GGUF, sampler) |
 | [`marrow/mind_tests.blood`](../marrow/mind_tests.blood) | Config, reply, mind, prompt, and scheduler tests |
-| [`marrow/reaction_tests.blood`](../marrow/reaction_tests.blood) | Reaction sweeps, flower offering, social/weather events, directives, and off-thread job tests |
-| [`marrow/mod_tests.blood`](../marrow/mod_tests.blood) | End-to-end `marrow.SimHost` tests covering domain state isolation, vanilla block hooks, `beehive_info`, `bee_info`, `entity_move_to`, `entity_set_anger`, `on_job`, and `@budget` |
+| [`marrow/reaction_tests.blood`](../marrow/reaction_tests.blood) | Reaction sweeps, flower offering, social/weather events, and directives tests |
+| [`marrow/mod_tests.blood`](../marrow/mod_tests.blood) | End-to-end `marrow.SimHost` tests covering domain state isolation, dedicated-server init, vanilla block hooks, `beehive_info`, `bee_info`, `entity_move_to`, `entity_set_anger`, `on_job`, `config_schema()`, and `@budget` |
 | [`marrow/bubble_tests.blood`](../marrow/bubble_tests.blood) | Palette, wrapping, `world_text_draw_outlined` commands, nametag lift, `POSE_PART_ROOT` spins, and F1 tests |
+| [`marrow-tests/golden_tests.blood`](../marrow-tests/golden_tests.blood) | Sibling host-FS test package verifying 20/20 golden parity on both bundled BeeLLM models and real-1M `on_job` asset streaming |
 | [`marrow/assets/beeings/icon.png`](../marrow/assets/beeings/icon.png) | Mod icon packed into the `.clot` asset VFS |
 
 The bundled model files under `src/main/resources/beeings/models/` are staged into the `.clot` asset VFS under `assets/beeings/` during packaging, together with `icon.png`. No Minecraft font bitmaps or Mojang assets are bundled.
@@ -60,23 +60,25 @@ The bundled model files under `src/main/resources/beeings/models/` are staged in
 Package {
     name: "beeings"
     caps: []
-    test_caps: [.Fs, .Env]
+    test_caps: []
     unloaded: ["marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
         Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
         Dep { name: "math", caps: [] },
         Dep { name: "ai", caps: [] },
         Dep { name: "resource", caps: [] },
+        Dep { name: "content", caps: [] },
     ]
 }
 ```
 
-- `caps: []` means the mod itself has zero OS syscall or FFI access. All filesystem and network behavior goes through the Marrow host.
-- `test_caps: [.Fs, .Env]` is used only by the `blood test` harness so the golden-parity and `SimHost` tests can read repository models and golden TSV files.
+- `caps: []` and `test_caps: []` mean the shipped mod passes `marrow check --strict-wiring --sandbox --blood` with zero violations and zero OS syscall or FFI access.
+- Repository-local GGUF golden-parity tests live in the sibling `marrow-tests/` package (outside `marrow/`, never packed into `.marrow`).
 - `unloaded: ["marrow.blood"]` excludes the declarative manifest from Blood compilation.
 
-Runtime privileges are separate, explicit engine capabilities declared in `marrow/marrow.blood`: a standalone `.Both` mod for `mc: ["26.4.1"]` with `sdk: "^0.3.9"`, `has_jobs: true`, `deps: []`, and `caps: [.Assets, .Net, .Render, .Save, .WorldRead, .WorldWrite, .Files]`.
+Runtime privileges are separate, explicit engine capabilities declared in `marrow/marrow.blood`: a standalone `.Both` mod for `mc: ["26.4.1"]` with `sdk: "^0.3.26"`, `has_jobs: true`, `has_config_screen: true`, `deps: []`, and `caps: [.Assets, .Net, .Render, .Save, .WorldRead, .WorldWrite]` (zero sensitive `.Files` permissions).
 
 | Capability | Service | Use in Beeings |
 | --- | --- | --- |
@@ -86,9 +88,8 @@ Runtime privileges are separate, explicit engine capabilities declared in `marro
 | `.Save` | `marrow.Save` | Persist and load native configuration in `config/beeings.bcfg` |
 | `.WorldRead` | `marrow.WorldRead` | Query nearby bees/entities, `beehive_info`, `bee_info`, `entity_anger`, `entity_display_name`, `entity_custom_name`, `block_state_prop`, weather/time, and held items |
 | `.WorldWrite` | `marrow.WorldWrite` | Native vanilla mob navigation (`entity_move_to`, `entity_stop_navigation`, `entity_look_at`), vanilla anger (`entity_set_anger`), and gentle flee velocity nudges |
-| `.Files` | `marrow.Files` | Read client-side legacy `config/beeings/beeings.json` compatibility file |
 
-State is split cleanly by Marrow v0.3.9 domain handles (`marrow.state_claim_server<ServerState>` in `STATE_DOMAIN_SERVER` vs `marrow.state_claim_client<ClientState>` in `STATE_DOMAIN_CLIENT`), so singleplayer integrated server ticks and client render/tick hooks never contend on a shared state lock.
+State is split cleanly by Marrow domain handles (`marrow.state_claim_server<ServerState>` in `STATE_DOMAIN_SERVER` vs `marrow.state_claim_client<ClientState>` in `STATE_DOMAIN_CLIENT`, skipped on dedicated servers), so singleplayer integrated server ticks and client render/tick hooks never contend on a shared state lock.
 
 ### Pure-Blood Inference Engine and Off-Thread `on_job` Worker
 
@@ -156,9 +157,7 @@ Speech bubbles are rendered in `on_world_render_instanced()` via `marrow.WorldTe
 
 ## Configuration
 
-Marrow uses the native `marrow.Save` configuration store at `<gameDir>/config/beeings.bcfg`. Keys are scoped with the `beeings.` prefix, loaded before `on_init()`, written atomically with debounced flush, and refreshed on `on_config_reload`.
-
-For compatibility with the Java editions, the client also reads a legacy `<gameDir>/config/beeings/beeings.json` through `marrow.Files` (client-only, read-only, rooted at `<gameDir>/config/beeings/`).
+Marrow uses the native `marrow.Save` configuration store at `<gameDir>/config/beeings.bcfg`, exposed directly in-game through Marrow's built-in config screen (`pub fn config_schema() -> content.CfgSchema` with `has_config_screen: true`). Keys are scoped with the `beeings.` prefix, loaded before `on_init()`, written atomically with debounced flush, and refreshed live on `on_config_reload` without requiring sensitive `.Files` permissions.
 
 | JSON key | `.bcfg` key | Default | Bounds / options | Effect |
 | --- | --- | --- | --- | --- |
@@ -182,8 +181,8 @@ For compatibility with the Java editions, the client also reads a legacy `<gameD
 
 ### Prerequisites
 
-- **Blood 0.0.22** available as `blood` on `PATH` (with Clang 16+ or `BLOOD_CC` wrapper).
-- **Marrow v0.3.9** CLI and SDK (`marrow` on `PATH`, or `MARROW_BIN` / `MARROW_SDK`).
+- **Blood 0.0.28** available as `blood` on `PATH` (with Clang 16+ or `BLOOD_CC` wrapper).
+- **Marrow v0.3.28** CLI and SDK (`marrow` on `PATH`, or `MARROW_BIN` / `MARROW_SDK`).
 - **JDK 25** for running Minecraft 26.4.1 with Marrow.
 
 ### Check, Test, Package, and Live Headless E2E
@@ -191,14 +190,13 @@ For compatibility with the Java editions, the client also reads a legacy `<gameD
 Run from the repository root:
 
 ```sh
-# 1. Validate DAG, manifest, capabilities, and hook wiring.
-marrow check marrow
+# 1. Validate DAG, manifest, strict-wiring, sandbox, and Blood compilation.
+marrow check marrow --strict-wiring --sandbox --blood
 
-# 2. Run all Blood unit, golden-parity (20/20 on 1M & 12M), and SimHost tests.
-export BEEINGS_REPO_ROOT="$PWD"
+# 2. Run pure unit and SimHost tests inside marrow/.
 marrow test marrow
 
-# 3. Build, test, fuse (--release), and inspect the release .clot package.
+# 3. Build, run all pure + sibling golden-parity (20/20 on 1M & 12M) tests, fuse (--release), and inspect the .clot.
 ./tools/build-marrow.sh
 
 # 4. Pack registry code + assets layers, round-trip verify registry CI fusion, and emit mods/beeings.json.
@@ -208,7 +206,7 @@ marrow test marrow
 ./tools/smoke-marrow.sh
 ```
 
-`./tools/pack-marrow.sh` stages the bundled BeeLLM weights under Marrow's sanctioned binary-data path (`assets/beeings/data/BeeLLM-2.0-*-Mood.bin`), produces the reproducible `beeings-<ver>.marrow` code archive and hash-named `beeings-assets-<blake3>.zip` layer, round-trip verifies `marrow fuse --compile --release --no-export-content`, and writes a ready-to-submit `build/release/marrow-pack/beeings-registry-entry.json` for [MarrowMC/registry](https://github.com/MarrowMC/registry). Separate GitHub Actions workflows (`.github/workflows/marrow-ci.yml` and `.github/workflows/marrow-release.yml` on `marrow-v*` tags) run the full check, test, fuse, and pack pipeline independently of the Java workflows.
+`./tools/pack-marrow.sh` stages the bundled BeeLLM weights under Marrow's sanctioned lowercase binary-data path (`assets/beeings/data/beellm-2.0-*-mood.bin`), produces the reproducible `beeings-<ver>.marrow` code archive and hash-named `beeings-assets-<blake3>.zip` layer, round-trip verifies `marrow fuse --compile --release --no-export-content`, and writes a ready-to-submit `build/release/marrow-pack/beeings-registry-entry.json` for [MarrowMC/registry](https://github.com/MarrowMC/registry). Separate GitHub Actions workflows (`.github/workflows/marrow-ci.yml` and `.github/workflows/marrow-release.yml` on `marrow-v*` tags) run the full check, test, fuse, and pack pipeline independently of the Java workflows.
 
 `./tools/smoke-marrow.sh` boots a real headless Minecraft `26.4.1` client via `marrow mc-driver` (with `SDL_VIDEO_DRIVER=offscreen` and `ALSOFT_DRIVERS=null`), spawns bees in a superflat test arena, verifies real 12M `on_job` inference logs (`CreatureArrived`, `FlowerOffered`, `Hurt`) with zero warnings/traps, and verifies rendered bubble pixels across four captured PNGs (`01_bees_ambient.png`, `02_flower_offered.png`, `03_f1_bubbles_visible.png`, `04_angry_reaction.png`).
 
@@ -220,14 +218,14 @@ marrow dev beeings --game-dir /path/to/minecraft-26.4.1-game-dir
 
 ## Installing on Minecraft 26.4.1 (PrismLauncher + Marrow)
 
-Marrow runs on unmodified vanilla Minecraft 26.4.1 with JDK 25 and does not use Fabric, NeoForge, Forge, or Mixin. Always keep `marrow-agent-core.jar`, `marrow-bridge-core.jar`, `libmarrow.so`, and the fused `.clot` from the same Marrow release (`v0.3.9`).
+Marrow runs on unmodified vanilla Minecraft 26.4.1 with JDK 25 and does not use Fabric, NeoForge, Forge, or Mixin. Always keep `marrow-agent-core.jar`, `marrow-bridge-core.jar`, `libmarrow.so`, and the fused `.clot` from the same Marrow release (`v0.3.28`).
 
 ### Client (PrismLauncher)
 
 ```sh
 marrow install --prism 26.4.1 --create
 marrow install --prism /path/to/prism-instance --mc 26.4.1 \
-  --clot /path/to/beeings-marrow-0.1.0+26.4.1.clot
+  --clot /path/to/beeings-marrow-0.1.1+26.4.1.clot
 ```
 
 ### Dedicated Server
@@ -237,7 +235,7 @@ java -Xss8m --enable-native-access=ALL-UNNAMED \
   -javaagent:marrow-agent-core.jar \
   -Dmarrow.server=true -Dmarrow.mc=26.4.1 \
   -Dmarrow.dll=libmarrow.so \
-  -Dmarrow.clot=beeings-marrow-0.1.0+26.4.1.clot \
+  -Dmarrow.clot=beeings-marrow-0.1.1+26.4.1.clot \
   -jar server.jar nogui
 ```
 
@@ -256,7 +254,7 @@ All six upstream primitives tracked in [MarrowMC/marrow#592](https://github.com/
 
 Minor differences from the mixin editions:
 
-- **Client-only JSON compatibility:** `marrow.Files` is client-only and read-only, so `config/beeings/beeings.json` compatibility applies to clients; dedicated servers use `config/beeings.bcfg` via `marrow.Save`.
+- **Native `.bcfg` config screen:** Both clients and dedicated servers use `config/beeings.bcfg` via `marrow.Save` and Marrow's native `config_schema()` UI (`has_config_screen: true`), requiring no `.Files` filesystem capability.
 - **Singleplayer bubble follow:** In singleplayer, mirrored entity positions update from server ticks, so bubbles smooth-follow at 1/3 per client tick to match Minecraft's client entity interpolation.
 
 ## Credits & Licensing

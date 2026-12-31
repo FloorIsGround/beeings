@@ -1,6 +1,8 @@
 namespace beeings
 
-// Unit and golden-parity tests for the pure-Blood Beeings inference engine.
+// Pure unit tests for the Blood Beeings inference engine (GGUF, Q8_0, FP16, sampler).
+// Host-filesystem golden-parity tests live in the sibling `marrow-tests/` package so `marrow/`
+// stays 100% sandbox-clean (`test_caps: []`, zero `std.sys`).
 
 @derive(Show)
 priv struct TestError {
@@ -12,53 +14,6 @@ priv fn expect_ok<T: ?Discard>(move res: Result<T, str>) -> T fails { TestError 
         .Ok(v) => move v,
         .Err(msg) => { dbg(msg.clone()); fail TestError { msg: msg } }
     }
-}
-
-priv fn read_asset(rel: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    match std.sys.Env.var("BEEINGS_REPO_ROOT") {
-        .Some(root) => {
-            let p = std.path.join(root, rel)
-            if std.sys.Fs.exists(p)? {
-                return std.sys.Fs.read(p)?
-            }
-        }
-        .None => {}
-    }
-    let p_dot = std.path.join(".", rel)
-    if std.sys.Fs.exists(p_dot)? {
-        return std.sys.Fs.read(p_dot)?
-    }
-    let p_up = std.path.join("..", rel)
-    if std.sys.Fs.exists(p_up)? {
-        return std.sys.Fs.read(p_up)?
-    }
-    if std.sys.Env.var("BEEINGS_REPO_ROOT").is_none() {
-        return std.sys.Fs.read("BEEINGS_REPO_ROOT not set and asset not found")?
-    }
-    std.sys.Fs.read(std.path.join(".", rel))?
-}
-
-priv fn load_repo_engine(rel: str) -> Result<BeeEngine, str> needs { std.sys.Fs, std.sys.Env } {
-    let raw = try {
-        read_asset(rel)?
-    } catch {
-        std.sys.IoError { .. } => return .Err("failed to read model asset; set BEEINGS_REPO_ROOT")
-    }
-    bee_engine_load_bytes(raw)
-}
-
-priv fn read_repo_text(rel: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    let raw = try {
-        read_asset(rel)?
-    } catch {
-        std.sys.IoError { .. } => return .Err("failed to read golden asset; set BEEINGS_REPO_ROOT")
-    }
-    let text = try {
-        std.text.from_utf8(raw)?
-    } catch {
-        std.Malformed { .. } => return .Err("golden file is not valid UTF-8")
-    }
-    .Ok(text)
 }
 
 test "f16_to_f32 matches IEEE-754 half conversion for every bit pattern" {
@@ -334,116 +289,6 @@ test "synthetic GGUF parses metadata, alignment, F32, F16, and Q8_0" {
     // Metadata arrays.
     let arr = expect_ok(g.get_i32s("meta.arr"))?
     assert arr.len() == 3u64 && arr[0u64] == 10i32 && arr[1u64] == -20i32 && arr[2u64] == 30i32
-}
-
-priv fn golden_rows(text: str) -> Vec<(str, Vec<u32>, str)> {
-    let rows: Vec<(str, Vec<u32>, str)> = Vec.new()
-    let lines = text.lines()
-    for line in lines {
-        if line.len() == 0u64 || line.starts_with("#") {
-            continue
-        }
-        let cols = line.split("\t")
-        assert cols.len() == 3u64
-        let ids: Vec<u32> = Vec.new()
-        let parts = cols[1u64].split(",")
-        for part in parts {
-            let id = std.text.parse_u64(part) ?? 0u64
-            ids.push(id.to_u32())
-        }
-        rows.push((cols[0u64].clone(), ids, cols[2u64].clone()))
-    }
-    rows
-}
-
-test "golden parity 1M model tokenization and greedy replies" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let eng = expect_ok(load_repo_engine("src/main/resources/beeings/models/BeeLLM-2.0-1M-Mood.gguf"))?
-        let tsv = expect_ok(read_repo_text("src/test/resources/golden/BeeLLM-2.0-1M-Mood.tsv"))?
-        let rows = golden_rows(tsv)
-        assert rows.len() == 20u64
-        let passed_ids: u64 = 0u64
-        let passed_replies: u64 = 0u64
-        for row in rows {
-            let prompt = row.0
-            let want_ids = row.1
-            let want_reply = row.2
-            let got_ids = bee_engine_encode_chat_prompt(eng, prompt, "")
-            assert got_ids.len() == want_ids.len()
-            let i: u64 = 0u64
-            while i < want_ids.len() {
-                assert got_ids[i] == want_ids[i]
-                i += 1u64
-            }
-            passed_ids += 1u64
-            let got_reply = bee_engine_reply(mut eng, prompt, "", gen_options_greedy(48u32))
-            assert got_reply == want_reply
-            passed_replies += 1u64
-        }
-        assert passed_ids == 20u64
-        assert passed_replies == 20u64
-    }
-
-}
-
-test "golden parity 12M model tokenization and greedy replies" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let eng = expect_ok(load_repo_engine("src/main/resources/beeings/models/BeeLLM-2.0-12M-Mood.gguf"))?
-        let tsv = expect_ok(read_repo_text("src/test/resources/golden/BeeLLM-2.0-12M-Mood.tsv"))?
-        let rows = golden_rows(tsv)
-        assert rows.len() == 20u64
-        let passed_ids: u64 = 0u64
-        let passed_replies: u64 = 0u64
-        for row in rows {
-            let prompt = row.0
-            let want_ids = row.1
-            let want_reply = row.2
-            let got_ids = bee_engine_encode_chat_prompt(eng, prompt, "")
-            assert got_ids.len() == want_ids.len()
-            let i: u64 = 0u64
-            while i < want_ids.len() {
-                assert got_ids[i] == want_ids[i]
-                i += 1u64
-            }
-            passed_ids += 1u64
-            let got_reply = bee_engine_reply(mut eng, prompt, "", gen_options_greedy(48u32))
-            assert got_reply == want_reply
-            passed_replies += 1u64
-        }
-        assert passed_ids == 20u64
-        assert passed_replies == 20u64
-    }
-
-}
-
-test "prefix cache hit equals cold miss and incremental step(1) equals synchronous reply" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let eng = expect_ok(load_repo_engine("src/main/resources/beeings/models/BeeLLM-2.0-1M-Mood.gguf"))?
-        let opts = gen_options_greedy(12u32)
-        let prompt = "*gives you a flower*"
-        bee_engine_clear_prefix_cache(mut eng)
-        let cold = bee_engine_reply(mut eng, prompt, "", opts)
-        let hits = bee_engine_prefix_cache_len(eng)
-        assert hits > 0u64
-        let hit = bee_engine_reply(mut eng, prompt, "", opts)
-        assert cold == hit
-        let sync = bee_engine_reply(mut eng, "*buzzes around*", "", opts)
-        let sess = bee_engine_start_reply(eng, "*buzzes around*", "", opts)
-        let done = false
-        let inc: str = ""
-        while !done {
-            let step = bee_engine_step(mut eng, mut sess, 1u32)
-            match step {
-                .Finished { text } => {
-                    inc = text
-                    done = true
-                }
-                .InProgress { generated_tokens: _ } => {}
-            }
-        }
-        assert inc == sync
-    }
-
 }
 
 test "sampler honors greedy ties, repeat penalty, seeded determinism, and utf8 trimming" {

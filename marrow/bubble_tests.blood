@@ -67,9 +67,9 @@ test "bubbles_render_emits_outlined_and_plate_world_text_and_respects_custom_nam
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     marrow.sim_register_def(s, 4u8, prim.id_hash_full("minecraft:bee"), 77u32)
-    let bee_id: ai.EntityId = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| -> ai.EntityId {
-        ai.EntityWorld.spawn(mut st.entities, 77u32, 0i32, 2.0f64, 64.0f64, 4.0f64, 0.35f32, 0.6f32, 10.0f32)
-    })
+    let bee_id: ai.EntityId = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.spawn_entity(77u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 4.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    }
     marrow.sim_set_camera_pose(s, marrow.CameraPose {
         x: 0.0f64
         y: 65.0f64
@@ -133,9 +133,9 @@ test "spins_apply_poses_sets_pose_part_root_yaw" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
     marrow.sim_register_def(s, 4u8, prim.id_hash_full("minecraft:bee"), 77u32)
-    let bee_id: ai.EntityId = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| -> ai.EntityId {
-        ai.EntityWorld.spawn(mut st.entities, 77u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.35f32, 0.6f32, 10.0f32)
-    })
+    let bee_id: ai.EntityId = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.spawn_entity(77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.35f32, 0.6f32, 10.0f32)
+    }
     let spins: Vec<BeeSpin> = Vec.new<BeeSpin>()
     spins_add(mut spins, bee_id, 1_000_000_000u64, 3_000_000_000u64)
     provide { marrow.SimHost(s) } {

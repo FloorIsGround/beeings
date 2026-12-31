@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds, tests, fuses, and inspects the Blood/Marrow Beeings .clot package.
+# Builds, checks (strict-wiring + sandbox), tests (pure unit + golden parity), fuses, and inspects
+# the Blood/Marrow Beeings .clot package.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,6 +13,9 @@ export BEEINGS_REPO_ROOT="${BEEINGS_REPO_ROOT:-$ROOT_DIR}"
 if [[ -n "${MARROW_SDK}" ]]; then
     export MARROW_SDK
 fi
+
+MOD_VERSION="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' "$ROOT_DIR/marrow/marrow.blood" | head -n1)"
+MC_VERSION="$(sed -nE 's/^[[:space:]]*mc:[[:space:]]*\["([^"]+)".*/\1/p' "$ROOT_DIR/marrow/marrow.blood" | head -n1)"
 
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/beeings-marrow-assets.XXXXXX")"
 trap 'rm -rf "$STAGING"' EXIT
@@ -35,17 +39,16 @@ fi
 
 MODELS_DIR="$ROOT_DIR/src/main/resources/beeings/models"
 mkdir -p "$STAGING/assets/beeings/data"
-cp "$MODELS_DIR/BeeLLM-2.0-12M-Mood.gguf" "$STAGING/assets/beeings/data/BeeLLM-2.0-12M-Mood.bin"
-cp "$MODELS_DIR/BeeLLM-2.0-1M-Mood.gguf" "$STAGING/assets/beeings/data/BeeLLM-2.0-1M-Mood.bin"
-cp "$MODELS_DIR/BeeLLM-LICENSE.txt" "$STAGING/assets/beeings/data/BeeLLM-LICENSE.txt"
-cp "$MODELS_DIR/NOTICE.txt" "$STAGING/assets/beeings/data/NOTICE.txt"
-cp "$ROOT_DIR/LICENSE" "$STAGING/assets/beeings/LICENSE_beeings"
+cp "$MODELS_DIR/BeeLLM-2.0-12M-Mood.gguf" "$STAGING/assets/beeings/data/beellm-2.0-12m-mood.bin"
+cp "$MODELS_DIR/BeeLLM-2.0-1M-Mood.gguf" "$STAGING/assets/beeings/data/beellm-2.0-1m-mood.bin"
+cp "$MODELS_DIR/BeeLLM-LICENSE.txt" "$STAGING/assets/beeings/data/beellm-license.txt"
+cp "$MODELS_DIR/NOTICE.txt" "$STAGING/assets/beeings/data/notice.txt"
 
 OUT_DIR="$ROOT_DIR/build/release"
-OUT_CLOT="$OUT_DIR/beeings-marrow-0.1.0+26.4.1.clot"
+OUT_CLOT="$OUT_DIR/beeings-marrow-${MOD_VERSION}+${MC_VERSION}.clot"
 mkdir -p "$OUT_DIR"
 
-"$MARROW_BIN" check "$ROOT_DIR/marrow"
+"$MARROW_BIN" check "$ROOT_DIR/marrow" --strict-wiring --sandbox --blood --db "$STAGING/check-db"
 
 TEST_ARGS=(test "$ROOT_DIR/marrow" --db "$STAGING/blood-db")
 if [[ -n "${MARROW_SDK}" ]]; then
@@ -53,7 +56,30 @@ if [[ -n "${MARROW_SDK}" ]]; then
 fi
 "$MARROW_BIN" "${TEST_ARGS[@]}"
 
-FUSE_ARGS=(fuse "$ROOT_DIR/marrow" -o "$OUT_CLOT" --mc 26.4.1 --compile --release --assets-dir "$STAGING")
+# Run the sibling host-FS golden-parity + real-1M-model SimHost suite (`marrow-tests/`).
+SDK_ROOT="${MARROW_SDK:-${XDG_DATA_HOME:-$HOME/.local/share}/marrow/sdk}"
+if [[ -d "$ROOT_DIR/marrow-tests" && -d "$SDK_ROOT/packages" ]]; then
+    WS="$STAGING/golden-ws"
+    mkdir -p "$WS"
+    cp -R "$SDK_ROOT/packages" "$WS/packages"
+    cp -R "$ROOT_DIR/marrow" "$WS/beeings"
+    sed -i 's|unloaded: \["marrow.blood"\]|unloaded: ["beeings/marrow.blood"]|' "$WS/beeings/package.blood"
+    cp -R "$ROOT_DIR/marrow-tests" "$WS/beeings_golden_tests"
+    python3 - "$SDK_ROOT/workspace.blood" "$WS/workspace.blood" <<'PY'
+import pathlib, re, sys
+src = pathlib.Path(sys.argv[1]).read_text()
+members = [
+    m for m in re.findall(r'"([^"]+)"', src)
+    if m.startswith(("packages/core/", "packages/engine/", "packages/game/")) or m == "packages/sdk"
+]
+members += ["beeings", "beeings_golden_tests"]
+lines = ["Workspace {", "    members: ["] + [f'        "{m}",' for m in members] + ["    ]", "}"]
+pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n")
+PY
+    (cd "$WS" && blood test beeings_golden_tests --db "$STAGING/golden-db")
+fi
+
+FUSE_ARGS=(fuse "$ROOT_DIR/marrow" -o "$OUT_CLOT" --mc "$MC_VERSION" --compile --release --assets-dir "$STAGING")
 if [[ -n "${MARROW_SDK}" ]]; then
     FUSE_ARGS+=(--sdk "$MARROW_SDK")
 fi

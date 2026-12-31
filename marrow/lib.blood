@@ -1,10 +1,11 @@
 namespace beeings
 
-// Beeings Marrow v0.3.9 entrypoint:
+// Beeings Marrow v0.3.26+ entrypoint:
 // - Domain-scoped state handles (`STATE_DOMAIN_SERVER` vs `STATE_DOMAIN_CLIENT`)
 // - Off-thread stateful GGUF LLM inference in `on_job` (`marrow.job_state_claim` + `Assets.read_asset_range`)
 // - Native 3D outlined Minecraft-font bubbles (`Gpu.world_text_draw_outlined`) & `POSE_PART_ROOT` spins
 // - Direct vanilla `on_block_place`, `on_block_break`, `on_block_interact` (`WorldRead.beehive_info`)
+// - Native Marrow config screen (`config_schema()`) persisted via `marrow.Save` (`config/beeings.bcfg`)
 
 /// Number of client ticks to wait for a server announce before starting local fallback.
 pub const CLIENT_FALLBACK_GRACE_TICKS: u64 = 60u64
@@ -29,11 +30,8 @@ priv const MODEL_CODE_12M: u8 = 2u8
 /// Maximum simultaneous background inference jobs queued by the server.
 priv const SERVER_MAX_PENDING_JOBS: u64 = 4u64
 
-/// Capability bit for the client-only `marrow.Files` service on the host service mask.
-priv const SVC_BIT_FILES_MASK: u64 = 1u64 << 15u64
-
-/// Maximum bytes accepted from the client config override JSON file.
-priv const FILES_CONFIG_MAX_BYTES: u64 = 8192u64
+/// Capability bit for `SVC_BIT_GPU` (`1 << 6`), present on clients and absent on dedicated servers.
+priv const SVC_BIT_GPU_MASK: u64 = 1u64 << 6u64
 
 /// Bees considered for one local fallback remark.
 priv const CLIENT_MAX_BEES: u64 = 8u64
@@ -94,8 +92,6 @@ pub struct ClientState {
     pub hello_sent: bool
     /// True when the server announced Beeings is enabled (or delivered a bubble).
     pub server_authoritative: bool
-    /// True once optional `beeings.json` override via `marrow.Files` was checked.
-    pub files_checked: bool
     /// Last seen world identity fingerprint for automatic client reset on world switch.
     pub world_sig: u64
     /// Active 3D world-space speech bubbles.
@@ -127,24 +123,11 @@ priv fn client_state_new() -> ClientState {
         client_ticks: 0u64
         hello_sent: false
         server_authoritative: false
-        files_checked: false
         world_sig: 0u64
         bubbles: Vec.new<BeeBubble>()
         spins: Vec.new<BeeSpin>()
         pending_job: .None
         next_allowed: Map.new<u64, u64>()
-    }
-}
-
-priv fn release_server(handle: u64, move live: ServerState) {
-    if handle != 0u64 {
-        marrow.state_release<ServerState>(marrow.StateLease { handle, value: move live })
-    }
-}
-
-priv fn release_client(handle: u64, move live: ClientState) {
-    if handle != 0u64 {
-        marrow.state_release<ClientState>(marrow.StateLease { handle, value: move live })
     }
 }
 
@@ -157,8 +140,8 @@ priv fn parse_bool_cfg(raw: str) -> bool {
         || std.text.eq_ignore_ascii_case(t, "yes")
 }
 
-priv fn has_files_service() -> bool needs { marrow.Core } {
-    (marrow.Core.host_caps_mask() & SVC_BIT_FILES_MASK) != 0u64
+priv fn has_client_side() -> bool needs { marrow.Core } {
+    (marrow.Core.host_caps_mask() & SVC_BIT_GPU_MASK) != 0u64
 }
 
 priv fn beeings_model_kind(model: str) -> str {
@@ -248,9 +231,9 @@ priv fn decode_infer_job(src: [u8]) -> Option<(str, u64, str, str)> {
         return .None
     }
     let model_kind: str = model_code_to_kind(src[0u64])
-    let seed: u64 = net_read_u64_le(src, 1u64)
-    let p_len: u64 = net_read_u32_le(src, 9u64).to_u64()
-    let pf_len: u64 = net_read_u32_le(src, 13u64).to_u64()
+    let seed: u64 = wire.get_u64_le(src, 1u64)
+    let p_len: u64 = wire.get_u32_le(src, 9u64).to_u64()
+    let pf_len: u64 = wire.get_u32_le(src, 13u64).to_u64()
     if 17u64 + p_len + pf_len != src.len() {
         return .None
     }
@@ -285,18 +268,18 @@ priv fn worker_ensure_engine(mut wst: WorkerEngineState, wanted: str) needs { ma
     }
     let raw_opt: Option<Vec<u8>> = if wanted == MODEL_1M {
         load_model_asset(
-            "assets/beeings/data/BeeLLM-2.0-1M-Mood.bin",
-            "assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf",
+            "assets/beeings/data/beellm-2.0-1m-mood.bin",
+            "assets/beeings/models/beellm-2.0-1m-mood.gguf",
         )
     } else {
         match load_model_asset(
-            "assets/beeings/data/BeeLLM-2.0-12M-Mood.bin",
-            "assets/beeings/models/BeeLLM-2.0-12M-Mood.gguf",
+            "assets/beeings/data/beellm-2.0-12m-mood.bin",
+            "assets/beeings/models/beellm-2.0-12m-mood.gguf",
         ) {
             .Some(raw) => .Some(move raw),
             .None => load_model_asset(
-                "assets/beeings/data/BeeLLM-2.0-1M-Mood.bin",
-                "assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf",
+                "assets/beeings/data/beellm-2.0-1m-mood.bin",
+                "assets/beeings/models/beellm-2.0-1m-mood.gguf",
             ),
         }
     }
@@ -338,14 +321,12 @@ pub fn on_job(kind: u32, input: [u8]) -> Vec<u8> needs { marrow.Core, marrow.Ass
         let .Some(lease) = marrow.job_state_claim<WorkerEngineState>(worker_engine_state_new) else {
             return Vec.new<u8>()
         }
-        let marrow.JobStateLease { handle, value } = move lease
-        let live: WorkerEngineState = move value
-        defer marrow.job_state_release<WorkerEngineState>(marrow.JobStateLease { handle, value: move live })
-        worker_ensure_engine(mut live, wanted)
+        defer marrow.job_state_release<WorkerEngineState>(move lease)
+        worker_ensure_engine(mut lease.value, wanted)
         if marrow.JobCtx.cancelled() {
             return Vec.new<u8>()
         }
-        let eng_opt: Option<BeeEngine> = std.mem.replace<Option<BeeEngine>>(mut live.engine, .None)
+        let eng_opt: Option<BeeEngine> = std.mem.replace<Option<BeeEngine>>(mut lease.value.engine, .None)
         match eng_opt {
             .Some(eng) => {
                 let engine: BeeEngine = move eng
@@ -364,7 +345,7 @@ pub fn on_job(kind: u32, input: [u8]) -> Vec<u8> needs { marrow.Core, marrow.Ass
                     }
                     step_i += 1u32
                 }
-                live.engine = .Some(move engine)
+                lease.value.engine = .Some(move engine)
                 out_text
             },
             .None => stub_brain_respond(prompt, prefill, seed),
@@ -403,28 +384,6 @@ priv fn bubble_exists_for(bubbles: Vec<BeeBubble>, bee_bits: u64) -> bool {
     false
 }
 
-priv fn maybe_apply_files_config(mut st: ClientState) needs { marrow.Core, marrow.Files, marrow.Save } {
-    if st.files_checked {
-        return
-    }
-    st.files_checked = true
-    let buf: [u8; 8192] = [0u8; 8192]
-    let n: i64 = marrow.Files.read("beeings.json", mut buf)
-    if n <= 0i64 || n.to_u64() > FILES_CONFIG_MAX_BYTES {
-        return
-    }
-    let text_opt: Option<str> = try {
-        .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-    let .Some(text) = text_opt else { return }
-    let ov: BeeingsConfig = config_from_json(text)
-    st.cfg = ov
-    config_save_marrow(st.cfg)
-    marrow.Core.log(marrow.LogLevel.Info, "beeings applied config override from beeings.json")
-}
-
 /// `.Init` hook: initializes domain-scoped server & client states and loads/writes `config/beeings.bcfg`.
 pub fn on_init() needs { marrow.Core, marrow.Save } {
     let cfg: BeeingsConfig = config_load_marrow()
@@ -432,18 +391,13 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
         config_save_marrow(cfg)
     }
     if marrow.state_claim_server<ServerState>(server_state_new) is .Some(lease) {
-        let marrow.StateLease { handle, value } = move lease
-        let live: ServerState = move value
-        defer release_server(handle, move live)
-        live.cfg = cfg.clone()
-        live.announced_players.clear()
+        defer marrow.state_release<ServerState>(move lease)
+        lease.value.cfg = cfg.clone()
+        lease.value.announced_players.clear()
     }
-    if marrow.state_claim_client<ClientState>(client_state_new) is .Some(lease) {
-        let marrow.StateLease { handle, value } = move lease
-        let live: ClientState = move value
-        defer release_client(handle, move live)
-        live.cfg = cfg.clone()
-        live.files_checked = false
+    if has_client_side() && marrow.state_claim_client<ClientState>(client_state_new) is .Some(lease) {
+        defer marrow.state_release<ClientState>(move lease)
+        lease.value.cfg = cfg.clone()
     }
     marrow.Core.log(marrow.LogLevel.Info, "beeings initialized")
 }
@@ -453,23 +407,18 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
     let fresh: BeeingsConfig = config_load_marrow()
     let changed: bool = false
     if marrow.state_claim_server<ServerState>(server_state_new) is .Some(lease) {
-        let marrow.StateLease { handle, value } = move lease
-        let live: ServerState = move value
-        defer release_server(handle, move live)
-        if !config_equals(fresh, live.cfg) {
-            live.cfg = fresh.clone()
-            live.announced_players.clear()
-            live.model_load_logged = false
+        defer marrow.state_release<ServerState>(move lease)
+        if !config_equals(fresh, lease.value.cfg) {
+            lease.value.cfg = fresh.clone()
+            lease.value.announced_players.clear()
+            lease.value.model_load_logged = false
             changed = true
         }
     }
-    if marrow.state_claim_client<ClientState>(client_state_new) is .Some(lease) {
-        let marrow.StateLease { handle, value } = move lease
-        let live: ClientState = move value
-        defer release_client(handle, move live)
-        if !config_equals(fresh, live.cfg) {
-            live.cfg = fresh.clone()
-            live.files_checked = false
+    if has_client_side() && marrow.state_claim_client<ClientState>(client_state_new) is .Some(lease) {
+        defer marrow.state_release<ClientState>(move lease)
+        if !config_equals(fresh, lease.value.cfg) {
+            lease.value.cfg = fresh.clone()
             changed = true
         }
     }
@@ -478,22 +427,21 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
     }
 }
 
-/// `.Shutdown` hook: drops server, client, and background job worker states cleanly.
+/// `.Shutdown` hook: drops server and client domain states cleanly (the runtime drains job state).
 pub fn on_shutdown() needs { marrow.Core } {
     marrow.state_drop_server<ServerState>()
-    marrow.state_drop_client<ClientState>()
-    marrow.job_state_drop<WorkerEngineState>()
+    if has_client_side() {
+        marrow.state_drop_client<ClientState>()
+    }
     marrow.Core.log(marrow.LogLevel.Info, "beeings shutdown")
 }
 
 /// `.WorldLoad` hook: resets world-scoped server state and cancels stale background inference jobs.
 pub fn on_world_load() needs { marrow.Core } {
     let .Some(lease) = marrow.state_claim_server<ServerState>(server_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ServerState = move value
-    defer release_server(handle, move live)
+    defer marrow.state_release<ServerState>(move lease)
     let job_ids: Vec<u64> = Vec.new<u64>()
-    live.host_job_to_reply.for_each(|k: u64, _v: u64| {
+    lease.value.host_job_to_reply.for_each(|k: u64, _v: u64| {
         job_ids.push(k)
     })
     let i: u64 = 0u64
@@ -501,11 +449,11 @@ pub fn on_world_load() needs { marrow.Core } {
         let _c: bool = marrow.Core.job_cancel(job_ids[i])
         i += 1u64
     }
-    live.reply_to_host_job.clear()
-    live.host_job_to_reply.clear()
-    live.reactions = reactions_new()
-    directives_clear(mut live.directives)
-    live.announced_players.clear()
+    lease.value.reply_to_host_job.clear()
+    lease.value.host_job_to_reply.clear()
+    lease.value.reactions = reactions_new()
+    directives_clear(mut lease.value.directives)
+    lease.value.announced_players.clear()
 }
 
 priv fn beeings_nearby(
@@ -545,10 +493,8 @@ pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead } {
     }
     let actor: u64 = react_actor_of(ev.attacker_id)
     let .Some(lease) = marrow.state_claim_server<ServerState>(server_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ServerState = move value
-    defer release_server(handle, move live)
-    beeings_nearby(mut live, .Hurt, info.dim, info.pos, actor, "")
+    defer marrow.state_release<ServerState>(move lease)
+    beeings_nearby(mut lease.value, .Hurt, info.dim, info.pos, actor, "")
 }
 
 priv fn event_block_name(ev: marrow.BlockEvent) -> str needs { marrow.WorldRead } {
@@ -584,10 +530,8 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead } {
     }
     let .Some(kind) = kind_opt else { return }
     let .Some(lease) = marrow.state_claim_server<ServerState>(server_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ServerState = move value
-    defer release_server(handle, move live)
-    beeings_nearby(mut live, kind, ev.dim, block_center(ev), player_actor(ev.player_id), block_display_name(name))
+    defer marrow.state_release<ServerState>(move lease)
+    beeings_nearby(mut lease.value, kind, ev.dim, block_center(ev), player_actor(ev.player_id), block_display_name(name))
 }
 
 /// `.BlockBreak` hook: directly observes vanilla hive and flower breaking with exact actor attribution.
@@ -606,10 +550,8 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead } {
     }
     let .Some(kind) = kind_opt else { return }
     let .Some(lease) = marrow.state_claim_server<ServerState>(server_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ServerState = move value
-    defer release_server(handle, move live)
-    beeings_nearby(mut live, kind, ev.dim, block_center(ev), player_actor(ev.player_id), block_display_name(name))
+    defer marrow.state_release<ServerState>(move lease)
+    beeings_nearby(mut lease.value, kind, ev.dim, block_center(ev), player_actor(ev.player_id), block_display_name(name))
 }
 
 priv fn campfire_lit_below(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
@@ -676,10 +618,8 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.Data } 
     }
     let kind: BeeEventKind = if sedated { .HoneyTakenSmoked } else { .HoneyTaken }
     let .Some(lease) = marrow.state_claim_server<ServerState>(server_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ServerState = move value
-    defer release_server(handle, move live)
-    beeings_nearby(mut live, kind, ev.dim, block_center(ev), player_actor(ev.player_id), block_display_name(block_name))
+    defer marrow.state_release<ServerState>(move lease)
+    beeings_nearby(mut lease.value, kind, ev.dim, block_center(ev), player_actor(ev.player_id), block_display_name(block_name))
 }
 
 priv fn take_job_result(host_job_id: u64, out_len: u32) -> Option<(bool, str)> needs { marrow.Core } {
@@ -787,35 +727,31 @@ priv fn server_drain_hello(mut st: ServerState) needs { marrow.Net } {
 /// `.ServerTick` hook: answers clients, polls/submits off-thread `on_job` replies, sweeps bees, and steers directives.
 pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Data } {
     let .Some(lease) = marrow.state_claim_server<ServerState>(server_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ServerState = move value
-    defer release_server(handle, move live)
-    server_drain_hello(mut live)
+    defer marrow.state_release<ServerState>(move lease)
+    server_drain_hello(mut lease.value)
     let ids: [u32; 64] = [0u32; 64]
     let count: u64 = std.num.min(marrow.WorldRead.player_list(mut ids).to_u64(), 64u64)
     let players: [u32] = ids[0u64..count]
-    server_announce(mut live, players)
-    if !live.cfg.enabled {
-        directives_clear(mut live.directives)
-        live.reactions = reactions_new()
-        live.reply_to_host_job.clear()
-        live.host_job_to_reply.clear()
+    server_announce(mut lease.value, players)
+    if !lease.value.cfg.enabled {
+        directives_clear(mut lease.value.directives)
+        lease.value.reactions = reactions_new()
+        lease.value.reply_to_host_job.clear()
+        lease.value.host_job_to_reply.clear()
         return
     }
-    live.server_ticks += 1u64
-    server_poll_jobs(mut live)
-    directives_tick(mut live.directives, live.cfg, live.server_ticks)
-    reactions_tick(mut live.reactions, players, live.cfg, live.server_ticks)
-    server_submit_jobs(mut live)
+    lease.value.server_ticks += 1u64
+    server_poll_jobs(mut lease.value)
+    directives_tick(mut lease.value.directives, lease.value.cfg, lease.value.server_ticks)
+    reactions_tick(mut lease.value.reactions, players, lease.value.cfg, lease.value.server_ticks)
+    server_submit_jobs(mut lease.value)
 }
 
 /// `.NetC2s` hook: answers client hello packets with a Beeings announce packet.
 pub fn on_net_c2s() needs { marrow.Core, marrow.Net } {
     let .Some(lease) = marrow.state_claim_server<ServerState>(server_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ServerState = move value
-    defer release_server(handle, move live)
-    server_drain_hello(mut live)
+    defer marrow.state_release<ServerState>(move lease)
+    server_drain_hello(mut lease.value)
 }
 
 priv fn finalize_client_bubble(
@@ -984,78 +920,69 @@ priv fn world_identity_sig(id: marrow.WorldIdentity) -> u64 {
 }
 
 /// `.ClientTick` hook: receives bubbles & spins, tracks world changes, follows bees, and runs vanilla-server fallback.
-pub fn on_client_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Data, marrow.Files, marrow.Save } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Data } {
     let .Some(lease) = marrow.state_claim_client<ClientState>(client_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ClientState = move value
-    defer release_client(handle, move live)
-    if !live.files_checked && has_files_service() {
-        maybe_apply_files_config(mut live)
-    }
+    defer marrow.state_release<ClientState>(move lease)
     let wid: marrow.WorldIdentity = marrow.WorldRead.world_identity()
     let sig: u64 = world_identity_sig(wid)
-    if live.world_sig != 0u64 && sig != 0u64 && sig != live.world_sig {
-        bubbles_clear(mut live.bubbles)
-        live.spins.clear()
-        live.pending_job = .None
-        live.hello_sent = false
-        live.server_authoritative = false
-        live.client_ticks = 0u64
-        live.next_allowed.clear()
+    if lease.value.world_sig != 0u64 && sig != 0u64 && sig != lease.value.world_sig {
+        bubbles_clear(mut lease.value.bubbles)
+        lease.value.spins.clear()
+        lease.value.pending_job = .None
+        lease.value.hello_sent = false
+        lease.value.server_authoritative = false
+        lease.value.client_ticks = 0u64
+        lease.value.next_allowed.clear()
     }
     if sig != 0u64 {
-        live.world_sig = sig
+        lease.value.world_sig = sig
     }
     let now_ns: u64 = marrow.Core.wall_time_ns()
-    live.client_ticks += 1u64
-    if !live.hello_sent {
+    lease.value.client_ticks += 1u64
+    if !lease.value.hello_sent {
         let _sent: bool = send_hello_to_server(HelloPacket { protocol_version: PROTOCOL_VERSION })
-        live.hello_sent = true
+        lease.value.hello_sent = true
     }
-    client_drain_packets(mut live)
-    bubbles_expire(mut live.bubbles, now_ns)
-    spins_expire(mut live.spins, now_ns)
+    client_drain_packets(mut lease.value)
+    bubbles_expire(mut lease.value.bubbles, now_ns)
+    spins_expire(mut lease.value.spins, now_ns)
     let integrated: bool = wid.source == marrow.WORLD_SOURCE_LOCAL
-    bubbles_follow(mut live.bubbles, if integrated { BUBBLE_FOLLOW_SERVER } else { BUBBLE_FOLLOW_CLIENT })
-    if live.server_authoritative || integrated || !live.cfg.enabled {
-        live.pending_job = .None
+    bubbles_follow(mut lease.value.bubbles, if integrated { BUBBLE_FOLLOW_SERVER } else { BUBBLE_FOLLOW_CLIENT })
+    if lease.value.server_authoritative || integrated || !lease.value.cfg.enabled {
+        lease.value.pending_job = .None
         return
     }
-    client_poll_job(mut live, now_ns)
-    if live.client_ticks >= CLIENT_FALLBACK_GRACE_TICKS {
-        client_try_start(mut live, now_ns)
+    client_poll_job(mut lease.value, now_ns)
+    if lease.value.client_ticks >= CLIENT_FALLBACK_GRACE_TICKS {
+        client_try_start(mut lease.value, now_ns)
     }
 }
 
 /// `.NetS2c` hook: immediately handles announce, bubble, and spin packets from the server.
 pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
     let .Some(lease) = marrow.state_claim_client<ClientState>(client_state_new) else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ClientState = move value
-    defer release_client(handle, move live)
-    client_drain_packets(mut live)
+    defer marrow.state_release<ClientState>(move lease)
+    client_drain_packets(mut lease.value)
 }
 
 /// `.WorldRenderInstanced` hook: applies smooth `POSE_PART_ROOT` spins and draws outlined 3D world-space bubbles.
 /// Unlike HUD hooks, runs while F1 hides the HUD unless `hide_bubbles_with_hud` is enabled.
 pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     let .Ready { lease } = marrow.state_try_claim_client<ClientState>() else { return }
-    let marrow.StateLease { handle, value } = move lease
-    let live: ClientState = move value
-    defer release_client(handle, move live)
-    if !live.cfg.enabled {
+    defer marrow.state_release<ClientState>(move lease)
+    if !lease.value.cfg.enabled {
         return
     }
     let now_ns: u64 = marrow.Core.wall_time_ns()
-    if !live.spins.is_empty() {
-        spins_apply_poses(live.spins, now_ns)
+    if !lease.value.spins.is_empty() {
+        spins_apply_poses(lease.value.spins, now_ns)
     }
-    if live.bubbles.is_empty() {
+    if lease.value.bubbles.is_empty() {
         return
     }
-    if live.cfg.hide_bubbles_with_hud && parse_bool_cfg(marrow.Core.cfg_get_str("hud.hidden", "")) {
+    if lease.value.cfg.hide_bubbles_with_hud && parse_bool_cfg(marrow.Core.cfg_get_str("hud.hidden", "")) {
         return
     }
-    let style: str = live.cfg.bubble_style.clone()
-    bubbles_render(mut live.bubbles, style, live.cfg.radius, now_ns)
+    let style: str = lease.value.cfg.bubble_style.clone()
+    bubbles_render(mut lease.value.bubbles, style, lease.value.cfg.radius, now_ns)
 }

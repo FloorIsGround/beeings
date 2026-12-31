@@ -50,10 +50,12 @@ cp "$ROOT_DIR/src/main/resources/beeings/models/NOTICE.txt" "$MOD_STAGE/NOTICE.t
 
 MODELS_DIR="$ROOT_DIR/src/main/resources/beeings/models"
 mkdir -p "$MOD_STAGE/assets/beeings/data"
-cp "$MODELS_DIR/BeeLLM-2.0-12M-Mood.gguf" "$MOD_STAGE/assets/beeings/data/BeeLLM-2.0-12M-Mood.bin"
-cp "$MODELS_DIR/BeeLLM-2.0-1M-Mood.gguf" "$MOD_STAGE/assets/beeings/data/BeeLLM-2.0-1M-Mood.bin"
-cp "$MODELS_DIR/BeeLLM-LICENSE.txt" "$MOD_STAGE/assets/beeings/data/BeeLLM-LICENSE.txt"
-cp "$MODELS_DIR/NOTICE.txt" "$MOD_STAGE/assets/beeings/data/NOTICE.txt"
+cp "$MODELS_DIR/BeeLLM-2.0-12M-Mood.gguf" "$MOD_STAGE/assets/beeings/data/beellm-2.0-12m-mood.bin"
+cp "$MODELS_DIR/BeeLLM-2.0-1M-Mood.gguf" "$MOD_STAGE/assets/beeings/data/beellm-2.0-1m-mood.bin"
+cp "$MODELS_DIR/BeeLLM-LICENSE.txt" "$MOD_STAGE/assets/beeings/data/beellm-license.txt"
+cp "$MODELS_DIR/NOTICE.txt" "$MOD_STAGE/assets/beeings/data/notice.txt"
+
+"$MARROW_BIN" check "$MOD_STAGE" --strict-wiring --sandbox --blood --db "$STAGING/check-db"
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
@@ -112,7 +114,7 @@ entry = {
     "owners": [repo.split("/")[0]],
     "author": repo.split("/")[0],
     "official": False,
-    "license": "MIT",
+    "license": "MIT AND Apache-2.0",
     "side": "both",
     "repo": f"https://github.com/{repo}",
     "cover": None,
@@ -122,7 +124,7 @@ entry = {
             "version": version,
             "mc": mc,
             "released": datetime.date.today().isoformat(),
-            "caps": ["Assets", "Net", "Render", "Save", "WorldRead", "WorldWrite", "Files"],
+            "caps": ["Assets", "Net", "Render", "Save", "WorldRead", "WorldWrite"],
             "needs_pc_access": False,
             "layers": layers,
         }

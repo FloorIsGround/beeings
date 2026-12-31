@@ -62,10 +62,8 @@ priv fn rt_ticks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ticks: u32
 priv fn rt_with<T>(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, f: (mut ServerState) -> T) -> Option<T> {
     provide { marrow.SimHost(s) } {
         let .Ready { lease } = marrow.state_try_claim_server<ServerState>() else { return .None }
-        let marrow.StateLease { handle, value } = move lease
-        let live: ServerState = move value
-        let out: T = f(mut live)
-        release_server(handle, move live)
+        defer marrow.state_release<ServerState>(move lease)
+        let out: T = f(mut lease.value)
         .Some(move out)
     }
 }
@@ -73,10 +71,8 @@ priv fn rt_with<T>(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, f: (mut 
 priv fn rt_with_client<T>(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, f: (mut ClientState) -> T) -> Option<T> {
     provide { marrow.SimHost(s) } {
         let .Ready { lease } = marrow.state_try_claim_client<ClientState>() else { return .None }
-        let marrow.StateLease { handle, value } = move lease
-        let live: ClientState = move value
-        let out: T = f(mut live)
-        release_client(handle, move live)
+        defer marrow.state_release<ClientState>(move lease)
+        let out: T = f(mut lease.value)
         .Some(move out)
     }
 }
@@ -501,53 +497,6 @@ test "ticks_drain_packets_when_net_hooks_were_missed" {
     rt_ticks(s, 1u32)
     // One answer to the hello and one greeting for the player who joined.
     assert mt_sent_count(s, channel_announce()) == before + 2u64
-    rt_close(move s)
-}
-
-test "background_job_runs_without_blocking_client_render_or_world_unload" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    let raw_opt: Option<Vec<u8>> = provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        try {
-            .Some(mt_read_repo_file("src/main/resources/beeings/models/BeeLLM-2.0-1M-Mood.gguf")?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-    }
-    let .Some(raw) = raw_opt else { assert false; return }
-    mt_cfg_set(s, "beeings.model", "1m")
-    mt_register_bee_def(s)
-    mt_noon(s)
-    mt_load_chunks(s)
-    let _p: ai.EntityId = marrow.sim_add_player(s, RT_PLAYER, 0i32, rt_at(0.0f64, 0.0f64))
-    rt_set_mode(s, marrow.GAME_MODE_SURVIVAL)
-    let asset: u64 = prim.id_hash_full("assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf")
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 1_000_000u64
-        st.assets.insert(asset, raw.clone())
-    })
-    let bee: ai.EntityId = rt_bee(s, 0.0f64, 5.0f64)
-    provide { marrow.SimHost(s) } { on_init() }
-    mt_camera(s, 65.0f64, 0.0f32)
-    mt_push_bubble(s, bee, Mood.Happy, "bzz", false)
-    rt_hurt(s, bee, rt_player_entity(s).bits)
-    let i: u32 = 0u32
-    while i < 12u32 {
-        provide { marrow.SimHost(s) } { on_server_tick() }
-        mt_advance_tick(s, 1_000_000u64)
-        i += 1u32
-    }
-    // Client renders bubbles freely while server inference job is queued in background pool.
-    mt_render(s)
-    assert mt_draw_count(s) == 1u64
-    let stats: marrow.JobStats = provide { marrow.SimHost(s) } { marrow.Core.job_stats() }
-    assert stats.mod_queued >= 1u32
-    // World unload cancels queued server jobs cleanly.
-    provide { marrow.SimHost(s) } { on_world_load() }
-    let after_load: Option<u64> = rt_with<u64>(s, |mut st: ServerState| -> u64 {
-        reactions_in_flight(st.reactions)
-    })
-    assert after_load is .Some(0u64)
     rt_close(move s)
 }
 

@@ -15,7 +15,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MARROW_BIN="${MARROW_BIN:-marrow}"
 PRISM_DIR="${MARROW_PRISM_DIR:-$HOME/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher}"
-CLOT="$ROOT_DIR/build/release/beeings-marrow-0.1.0+26.4.1.clot"
+MOD_VERSION="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' "$ROOT_DIR/marrow/marrow.blood" | head -n1)"
+MC_VERSION="$(sed -nE 's/^[[:space:]]*mc:[[:space:]]*\["([^"]+)".*/\1/p' "$ROOT_DIR/marrow/marrow.blood" | head -n1)"
+CLOT="$ROOT_DIR/build/release/beeings-marrow-${MOD_VERSION}+${MC_VERSION}.clot"
 SCENARIO="$ROOT_DIR/tools/marrow-e2e-scenario.json"
 OUT_DIR="$ROOT_DIR/build/smoke/marrow"
 

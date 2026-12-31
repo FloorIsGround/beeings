@@ -1,0 +1,11 @@
+Package {
+    name: "beeings_golden_tests"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "beeings", caps: [] },
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "prim", caps: [] },
+        Dep { name: "ai", caps: [] },
+    ]
+}

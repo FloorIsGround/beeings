@@ -107,9 +107,7 @@ pub fn decode_announce(src: [u8]) -> Option<AnnouncePacket> {
     if src.len() != ANNOUNCE_WIRE_BYTES {
         return .None
     }
-    let lo: u64 = src[0u64].to_u64()
-    let hi: u64 = src[1u64].to_u64()
-    let version: u16 = (lo | (hi << 8u64)).to_u16()
+    let version: u16 = wire.get_u16_le(src, 0u64)
     let flag: u8 = src[2u64]
     if flag > 1u8 {
         return .None
@@ -132,9 +130,7 @@ pub fn decode_hello(src: [u8]) -> Option<HelloPacket> {
     if src.len() != HELLO_WIRE_BYTES {
         return .None
     }
-    let lo: u64 = src[0u64].to_u64()
-    let hi: u64 = src[1u64].to_u64()
-    let version: u16 = (lo | (hi << 8u64)).to_u16()
+    let version: u16 = wire.get_u16_le(src, 0u64)
     .Some(HelloPacket { protocol_version: version })
 }
 
@@ -158,10 +154,10 @@ pub fn decode_bubble(src: [u8]) -> Option<BubblePacket> {
     if src.len() < BUBBLE_WIRE_HEADER_BYTES {
         return .None
     }
-    let bits: u64 = net_read_u64_le(src, 0u64)
+    let bits: u64 = wire.get_u64_le(src, 0u64)
     let mood_code: u8 = src[8u64]
     let intensity_code: u8 = src[9u64]
-    let raw_duration_ms: u32 = net_read_u32_le(src, 10u64)
+    let raw_duration_ms: u32 = wire.get_u32_le(src, 10u64)
     let duration_ms: u32 = if raw_duration_ms < 500u32 {
         500u32
     } else if raw_duration_ms > 60_000u32 {
@@ -170,7 +166,7 @@ pub fn decode_bubble(src: [u8]) -> Option<BubblePacket> {
         raw_duration_ms
     }
     let urgent_flag: u8 = src[14u64]
-    let text_len: u64 = net_read_u16_le(src, 15u64).to_u64()
+    let text_len: u64 = wire.get_u16_le(src, 15u64).to_u64()
     if bits == 0u64 || mood_code > 9u8 || intensity_code > 2u8 || urgent_flag > 1u8 {
         return .None
     }
@@ -200,32 +196,6 @@ pub fn decode_bubble(src: [u8]) -> Option<BubblePacket> {
         urgent: urgent_flag == 1u8
         text
     })
-}
-
-priv fn net_read_u16_le(src: [u8], off: u64) -> u16 {
-    let lo: u64 = src[off].to_u64()
-    let hi: u64 = src[off + 1u64].to_u64()
-    (lo | (hi << 8u64)).to_u16()
-}
-
-priv fn net_read_u32_le(src: [u8], off: u64) -> u32 {
-    let v: u64 = src[off].to_u64()
-        | (src[off + 1u64].to_u64() << 8u64)
-        | (src[off + 2u64].to_u64() << 16u64)
-        | (src[off + 3u64].to_u64() << 24u64)
-    v.to_u32()
-}
-
-priv fn net_read_u64_le(src: [u8], off: u64) -> u64 {
-    let v: u64 = src[off].to_u64()
-        | (src[off + 1u64].to_u64() << 8u64)
-        | (src[off + 2u64].to_u64() << 16u64)
-        | (src[off + 3u64].to_u64() << 24u64)
-        | (src[off + 4u64].to_u64() << 32u64)
-        | (src[off + 5u64].to_u64() << 40u64)
-        | (src[off + 6u64].to_u64() << 48u64)
-        | (src[off + 7u64].to_u64() << 56u64)
-    v
 }
 
 /// Sends an announce packet to a specific player over `beeings:announce`.
@@ -308,11 +278,11 @@ pub fn decode_spin(src: [u8]) -> Option<SpinPacket> {
     if src.len() != SPIN_WIRE_BYTES {
         return .None
     }
-    let bits: u64 = net_read_u64_le(src, 0u64)
+    let bits: u64 = wire.get_u64_le(src, 0u64)
     if bits == 0u64 {
         return .None
     }
-    let raw_ms: u32 = net_read_u32_le(src, 8u64)
+    let raw_ms: u32 = wire.get_u32_le(src, 8u64)
     let duration_ms: u32 = if raw_ms < 500u32 {
         500u32
     } else if raw_ms > 15_000u32 {

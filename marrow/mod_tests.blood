@@ -1,29 +1,12 @@
 namespace beeings
 
-// End-to-end SimHost tests for the Marrow v0.3.9 integration layer:
-// - Off-thread stateful `on_job` inference + `Assets.read_asset_range` + `marrow.job_state_claim`
+// End-to-end SimHost tests for the Marrow v0.3.26+ integration layer:
+// - Off-thread stateful `on_job` inference + `marrow.job_state_claim` lease reuse
 // - Domain-scoped `STATE_DOMAIN_SERVER` & `STATE_DOMAIN_CLIENT` state handles
 // - Native 3D outlined Minecraft-font bubbles (`Gpu.world_text_draw_outlined`) & `POSE_PART_ROOT` spins
 // - Direct vanilla `on_block_place`, `on_block_break`, `on_block_interact` (`WorldRead.beehive_info`)
 // - Native vanilla mob navigation (`entity_move_to`, `entity_look_at`, `entity_stop_navigation`),
-//   `bee_info` remembered hives, and `entity_set_anger`
-
-priv fn mt_read_repo_file(rel: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    match std.sys.Env.var("BEEINGS_REPO_ROOT") {
-        .Some(root) => {
-            let p = std.path.join(root, rel)
-            if std.sys.Fs.exists(p)? {
-                return std.sys.Fs.read(p)?
-            }
-        },
-        .None => {},
-    }
-    let p_dot = std.path.join(".", rel)
-    if std.sys.Fs.exists(p_dot)? {
-        return std.sys.Fs.read(p_dot)?
-    }
-    std.sys.Fs.read(std.path.join("..", rel))?
-}
+//   `bee_info` remembered hives, `entity_set_anger`, and native `config_schema()`
 
 priv fn mt_cfg_set(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str, val: str) {
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
@@ -49,9 +32,9 @@ priv fn mt_spawn_entity(
     height: f32,
     hp: f32,
 ) -> ai.EntityId {
-    let eid: ai.EntityId = std.sync.Shared.with_mutex<marrow.SimState, ai.EntityId>(s, |mut st: marrow.SimState| -> ai.EntityId {
-        ai.EntityWorld.spawn(mut st.entities, def_id, dim, pos.x, pos.y, pos.z, half_w, height, hp)
-    })
+    let eid: ai.EntityId = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, hp)
+    }
     if def_id == 77u32 {
         marrow.sim_set_bee_info(s, eid, .Some(marrow.bee_info_empty()))
         let det: marrow.EntityDetails = marrow.entity_details_empty()
@@ -283,87 +266,51 @@ test "beeings_net_codec_roundtrip_and_bounds" {
     assert got2.text.len() <= 120u64 && got2.text.len() > 0u64
 }
 
-test "beeings_stateful_on_job_loads_real_1m_model_via_read_asset_range" {
+test "beeings_stateful_on_job_reclaims_job_state_lease_across_calls" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
-    let model_rel: str = "src/main/resources/beeings/models/BeeLLM-2.0-1M-Mood.gguf"
-    let raw_opt: Option<Vec<u8>> = provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        try {
-            .Some(mt_read_repo_file(model_rel)?)
-        } catch {
-            std.sys.IoError { .. } => .None,
+    // Repeated `on_job` calls with missing model assets still claim and release `JobStateLease`
+    // cleanly without leaking or trapping, and cleanly fall back to stub replies.
+    let p1: Vec<u8> = encode_infer_job(MODEL_1M, 11u64, "*holds out a dandelion*", "[happy:")
+    let p2: Vec<u8> = encode_infer_job(MODEL_1M, 22u64, "*swats at you*", "[angry:")
+    provide { marrow.SimHost(s) } {
+        provide { marrow.JobCtx = marrow.SimJobCtx(false) } {
+            let r1: Vec<u8> = on_job(JOB_KIND_SERVER_INFER, p1.view_of())
+            let r2: Vec<u8> = on_job(JOB_KIND_SERVER_INFER, p2.view_of())
+            assert r1.len() > 1u64 && r1[0u64] == 0u8
+            assert r2.len() > 1u64 && r2[0u64] == 0u8
         }
-    }
-    let .Some(raw) = raw_opt else { assert false; return }
-    mt_cfg_set(s, "beeings.model", "1m")
-    mt_cfg_set(s, "beeings.cooldown_seconds", "0")
-    mt_cfg_set(s, "beeings.max_replies_per_second", "20")
-    mt_register_bee_def(s)
-    let asset_key: u64 = prim.id_hash_full("assets/beeings/models/BeeLLM-2.0-1M-Mood.gguf")
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
-        st.frame = 1u64
-        st.time_ns = 10_000_000u64
-        st.assets.insert(asset_key, raw.clone())
-    })
-    let player_eid: ai.EntityId = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 })
-    let bee_id: ai.EntityId = mt_spawn_entity(s, 77u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.35f32, 0.6f32, 10.0f32)
-    provide { marrow.SimHost(s) } { on_init() }
-    marrow.sim_set_combat_info(s, marrow.CombatEventInfo {
-        attacker_id: player_eid.bits
-        target_id: bee_id.bits
-        weapon_hash: 0u64
-        damage_in: 2.0f32
-        flags: 0u32
-    })
-    provide { marrow.SimHost(s) } { on_combat_damage() }
-    let before: u64 = mt_sent_count(s, channel_bubble())
-    // Server ticks submit the prompt to `Core.job_submit` (never blocking the tick thread).
-    let i: u32 = 0u32
-    let ran_total: u32 = 0u32
-    while i < 15u32 && mt_sent_count(s, channel_bubble()) == before {
-        provide { marrow.SimHost(s) } { on_server_tick() }
-        ran_total += mt_run_jobs(s)
-        mt_advance_tick(s, 5_000_000u64)
-        i += 1u32
-    }
-    assert ran_total >= 1u32
-    assert mt_sent_count(s, channel_bubble()) > before
-    let .Some(pkt) = mt_bubble_payload(s) else { assert false; return }
-    assert pkt.bee_entity_bits == bee_id.bits
-    assert pkt.urgent
-    assert pkt.mood_code == mood_to_wire(Mood.Angry)
-    assert !pkt.text.is_empty()
-
-    // Persistent `WorkerEngineState` stays loaded across subsequent jobs (second job reuses the engine).
-    let job_state_set: bool = provide { marrow.SimHost(s) } {
         match marrow.job_state_try_claim<WorkerEngineState>() {
             .Ready { lease } => {
-                let ok: bool = lease.value.loaded_model == MODEL_1M && lease.value.engine is .Some(_)
+                assert lease.value.loaded_model == MODEL_1M
                 marrow.job_state_release<WorkerEngineState>(move lease)
-                ok
             },
-            _ => false,
+            _ => assert false,
         }
+        on_shutdown()
     }
-    assert job_state_set
+}
 
-    // Reload config to stub model and verify immediate reply.
-    provide { marrow.SimHost(s) } {
-        marrow.Save.cfg_set("beeings.model", "stub")
-        on_config_reload()
-    }
-    let count_now: u64 = mt_sent_count(s, channel_bubble())
-    marrow.sim_set_combat_info(s, marrow.CombatEventInfo {
-        attacker_id: player_eid.bits
-        target_id: bee_id.bits
-        weapon_hash: 0u64
-        damage_in: 2.0f32
-        flags: 0u32
-    })
-    provide { marrow.SimHost(s) } { on_combat_damage() }
-    mt_run_server_ticks(s, 10u32)
-    assert mt_sent_count(s, channel_bubble()) > count_now
-    provide { marrow.SimHost(s) } { on_shutdown() }
+test "beeings_config_schema_roundtrips_and_matches_defaults" {
+    let schema: content.CfgSchema = config_schema()
+    assert schema.mod_id == "beeings"
+    assert schema.len() == 15u64
+    let encoded_res: Result<Vec<u8>, content.ContentError> = content.encode_cfg_schema(schema)
+    let .Ok { value: raw } = encoded_res else { assert false; return }
+    let decoded_res: Result<content.CfgSchema, content.ContentError> = content.decode_cfg_schema(raw.view_of())
+    let .Ok { value: dec } = decoded_res else { assert false; return }
+    assert dec.len() == 15u64
+    let store: content.CfgStore = content.CfgStore.from_schema(dec)
+    let def: BeeingsConfig = config_default()
+    assert (content.CfgStore.get_bool(store, dec, "enabled") ?? false) == def.enabled
+    assert (content.CfgStore.get_bool(store, dec, "behaviours") ?? false) == def.behaviours
+    assert (content.CfgStore.get_str(store, dec, "model") ?? "") == def.model
+    assert (content.CfgStore.get_str(store, dec, "bubble_style") ?? "") == def.bubble_style
+    assert (content.CfgStore.get_bool(store, dec, "hide_bubbles_with_hud") ?? true) == def.hide_bubbles_with_hud
+    assert (content.CfgStore.get_int(store, dec, "max_queued_jobs") ?? 0i64) == def.max_queued_jobs.to_i64()
+    assert (content.CfgStore.get_int(store, dec, "max_bubbles_per_player") ?? 0i64) == def.max_bubbles_per_player.to_i64()
+    assert mt_near64(content.CfgStore.get_float(store, dec, "radius") ?? 0.0f64, def.radius)
+    assert mt_near64(content.CfgStore.get_float(store, dec, "temperament") ?? 0.0f64, def.temperament)
 }
 
 test "beeings_block_interact_uses_beehive_info_smoked_and_unsmoked" {
@@ -650,21 +597,42 @@ test "beeings_domain_state_isolation_idle_render_zero_alloc_and_shutdown" {
     provide { marrow.SimHost(s) } { on_world_render_instanced() }
 }
 
-test "beeings_net_hello_announce_and_files_config_override" {
+test "beeings_dedicated_server_init_skips_client_domain" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
-    let cfg_bytes: Vec<u8> = std.bytes.of_str("{\"model\":\"stub\",\"enabled\":false}")
-    assert marrow.sim_put_file(s, "beeings.json", cfg_bytes.view_of(), 1u64)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~(1u64 << 6u64))
+    })
     provide { marrow.SimHost(s) } {
         on_init()
-        on_client_tick()
+        let srv_h: u64 = marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_SERVER)
+        let cli_h: u64 = marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_CLIENT)
+        assert srv_h != 0u64 && cli_h == 0u64
+        marrow.Save.cfg_set("beeings.model", "stub")
+        on_config_reload()
+        assert marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_CLIENT) == 0u64
+        on_shutdown()
+        assert marrow.Core.state_handle_get_domain(marrow.STATE_DOMAIN_SERVER) == 0u64
     }
-    let migrated: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
-        (st.config.lookup("beeings.enabled") ?? "") == "false"
-            && (st.config.lookup("beeings.model") ?? "") == "stub"
-    })
-    assert migrated
-    let _removed: bool = marrow.sim_remove_file(s, "beeings.json")
+}
+
+test "beeings_net_hello_announce_and_config_reload" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        on_init()
+        marrow.Save.cfg_set("beeings.enabled", "false")
+        marrow.Save.cfg_set("beeings.model", "stub")
+        on_config_reload()
+    }
+    let hello_wire_off: Vec<u8> = encode_hello(HelloPacket { protocol_version: PROTOCOL_VERSION })
+    marrow.sim_push_packet(s, channel_hello(), 7u32, hello_wire_off.view_of())
+    provide { marrow.SimHost(s) } { on_net_c2s() }
+    assert mt_sent_count(s, channel_announce()) == 1u64
+    let .Some(ann_off_wire) = mt_last_sent_payload(s, channel_announce()) else { assert false; return }
+    let .Some(ann_off) = decode_announce(ann_off_wire.view_of()) else { assert false; return }
+    assert !ann_off.enabled
+
     provide { marrow.SimHost(s) } {
         marrow.Save.cfg_set("beeings.enabled", "true")
         marrow.Save.cfg_set("beeings.model", "stub")
@@ -673,7 +641,7 @@ test "beeings_net_hello_announce_and_files_config_override" {
     let hello_wire: Vec<u8> = encode_hello(HelloPacket { protocol_version: PROTOCOL_VERSION })
     marrow.sim_push_packet(s, channel_hello(), 8u32, hello_wire.view_of())
     provide { marrow.SimHost(s) } { on_net_c2s() }
-    assert mt_sent_count(s, channel_announce()) == 1u64
+    assert mt_sent_count(s, channel_announce()) == 2u64
     let .Some(ann_wire) = mt_last_sent_payload(s, channel_announce()) else { assert false; return }
     let .Some(ann_pkt) = decode_announce(ann_wire.view_of()) else { assert false; return }
     assert ann_pkt.enabled
